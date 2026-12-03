@@ -17295,6 +17295,7 @@ show_cli_help() {
     echo -e "    ${GREEN}stop${NC}               Stop the proxy"
     echo -e "    ${GREEN}restart${NC}            Restart the proxy"
     echo -e "    ${GREEN}status${NC}             Show proxy status"
+    echo -e "    ${GREEN}web status${NC}         Inspect configured WEB listeners and profiles"
     echo ""
     echo -e "  ${BOLD}Secret Management:${NC}"
     echo -e "    ${GREEN}secret add${NC} <label>      Add a new secret"
@@ -17815,6 +17816,15 @@ cli_main() {
                 show_status_json
             else
                 show_status
+            fi
+            ;;
+
+        web)
+            if [ "$#" -eq 1 ] && [ "$1" = "status" ]; then
+                show_web_status
+            else
+                log_error "Usage: mtproxymax web status"
+                return 1
             fi
             ;;
 
@@ -20344,6 +20354,7 @@ show_main_menu() {
         draw_box_line "  ${BRIGHT_CYAN}[7]${NC}  Logs & Traffic" "$w"
         draw_box_line "  ${BRIGHT_CYAN}[8]${NC}  Info & Help" "$w"
         draw_box_line "  ${BRIGHT_CYAN}[9]${NC}  About & Update" "$w"
+        draw_box_line "  ${BRIGHT_CYAN}[w]${NC}  WEB Proxy" "$w"
         draw_box_line "  ${BRIGHT_CYAN}[e]${NC}  Enterprise Commercial & Shield Suite" "$w"
         draw_box_line "  ${BRIGHT_CYAN}[p]${NC}  Performance & Self-Healing Suite" "$w"
         draw_box_line "  ${BRIGHT_CYAN}[r]${NC}  Replication" "$w"
@@ -20368,6 +20379,7 @@ show_main_menu() {
             7) show_traffic_menu ;;
             8) show_info_menu ;;
             9) show_about ;;
+            w|W) clear_screen; draw_header "WEB PROXY"; show_web_status || true; press_any_key ;;
             e|E) show_enterprise_menu ;;
             p|P) show_performance_menu ;;
             r|R) show_replication_menu ;;
@@ -20376,6 +20388,105 @@ show_main_menu() {
             *) ;;
         esac
     done
+}
+
+show_web_status() {
+    local config="${CONFIG_DIR}/config.toml"
+    if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+        log_error "Cannot read Telemt configuration: $config"
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_error "WEB status requires Python 3.11+ or Python 3 with tomli."
+        return 1
+    fi
+
+    python3 -I - "$config" <<'PY'
+import sys
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        sys.exit("WEB status requires Python 3.11+ or Python 3 with tomli.")
+
+
+def display(value, default):
+    if isinstance(value, str) and value and value.isprintable():
+        return value
+    return default
+
+
+def array(value):
+    if not isinstance(value, list):
+        raise ValueError
+    return value
+
+
+def describe(config):
+    web = config.get("web", {})
+    server_listeners = array(config.get("server", {}).get("listeners", []))
+    listeners = [listener for listener in server_listeners
+                 if listener.get("transport") == "web"]
+    if not web and not listeners:
+        return ["WEB proxy is not configured."]
+
+    enabled = web.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError
+    lines = ["WEB proxy configuration (on disk)",
+             f"  Enabled: {'yes' if enabled else 'no'}",
+             f"  Carrier: {display(web.get('carrier'), '(engine default)')}"]
+    carriers = array(web.get("carriers", []))
+    if carriers:
+        candidates = ", ".join(display(carrier, "(invalid)") for carrier in carriers)
+        lines.append(f"  Carrier candidates: {candidates}")
+
+    if not listeners:
+        lines.append("  WEB listener: none configured")
+    for listener in listeners:
+        address = display(listener.get("ip"), "(engine default)")
+        raw_port = listener.get("port")
+        port = raw_port if type(raw_port) is int and 0 < raw_port <= 65535 else "(unspecified)"
+        endpoint = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+        lines.append(f"  WEB listener: {endpoint}")
+
+    users = config.get("access", {}).get("users", {})
+    if not isinstance(users, dict):
+        raise ValueError
+    vhosts = array(web.get("vhosts", []))
+    if not vhosts:
+        lines.append("  WEB vhost: none configured")
+    for vhost in vhosts:
+        hosts = array(vhost.get("hosts", [vhost.get("host")]))
+        names = ", ".join(display(host, "(invalid)") for host in hosts) or "(unspecified)"
+        base = display(vhost.get("base_path"), "")
+        lines.append(f"  WEB vhost: {names}  path=/{base}")
+        for profile in array(vhost.get("profiles", [])):
+            user = display(profile.get("user"), "(unspecified)")
+            mode = display(profile.get("secret_mode"), "(engine default)")
+            account = "present" if user in users else "missing"
+            lines.append(f"    Profile: {user}  secret mode={mode}  access user={account}")
+
+    return lines
+
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        config = tomllib.load(source)
+except OSError:
+    sys.exit("Cannot read Telemt configuration.")
+except ValueError:
+    # Parse errors may include source text from the credential-bearing file.
+    sys.exit("Cannot parse Telemt configuration as TOML.")
+
+try:
+    print("\n".join(describe(config)))
+except (AttributeError, TypeError, ValueError):
+    sys.exit("Unexpected WEB structure in Telemt configuration.")
+PY
 }
 
 show_proxy_menu() {
