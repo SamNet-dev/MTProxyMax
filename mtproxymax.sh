@@ -906,6 +906,14 @@ save_secrets() {
     fi
 
     chmod 600 "$tmp"
+    local web_state="${CONFIG_DIR}/.web-import.json"
+    if [ -e "$web_state" ] || [ -L "$web_state" ]; then
+        if ! _telemt_web_config check-native "$tmp" "$web_state"; then
+            rm -f "$tmp"
+            load_secrets
+            return 1
+        fi
+    fi
     mv "$tmp" "$SECRETS_FILE"
 }
 
@@ -1554,8 +1562,26 @@ TOML_EOF
     # config with an empty file, and the mode is set explicitly because `>`
     # creates with the umask when the destination does not exist yet.
     [ -f "$tmp" ] || { log_error "Config generation produced no output"; return 1; }
-    cat "$tmp" > "$dest" && chmod 644 "$dest" && rm -f "$tmp"
+    local result=0
+    if [ "$dest" = "${CONFIG_DIR}/config.toml" ]; then
+        _publish_primary_telemt_config "$tmp" "$dest" || result=$?
+    else
+        { cat "$tmp" > "$dest" && chmod 644 "$dest"; } || result=$?
+    fi
+    rm -f "$tmp"
+    return "$result"
 }
+
+_publish_primary_telemt_config() (
+    umask 077
+    exec 8>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    local candidate="$1" dest="$2" state="${CONFIG_DIR}/.web-import.json"
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        _telemt_web_config merge "$candidate" "$state" || return 1
+    fi
+    cat "$candidate" > "$dest" && chmod 644 "$dest"
+)
 
 # Get comma-separated quoted list of enabled labels for config
 get_enabled_labels_quoted() {
@@ -2063,11 +2089,11 @@ secret_add() {
     SECRETS_AD_TAGS+=("")
 
     # Save
-    save_secrets
+    save_secrets || return 1
 
     # Hot-reload config (no restart, no dropped connections)
     if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
 
     local full_secret
@@ -9412,7 +9438,7 @@ run_proxy_container() {
     fi
 
     # Generate config
-    generate_telemt_config
+    generate_telemt_config || return 1
 
     # Check port availability
     if ! is_port_available "$PROXY_PORT"; then
@@ -17296,6 +17322,7 @@ show_cli_help() {
     echo -e "    ${GREEN}restart${NC}            Restart the proxy"
     echo -e "    ${GREEN}status${NC}             Show proxy status"
     echo -e "    ${GREEN}web status${NC}         Inspect configured WEB listeners and profiles"
+    echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
     echo ""
     echo -e "  ${BOLD}Secret Management:${NC}"
     echo -e "    ${GREEN}secret add${NC} <label>      Add a new secret"
@@ -17820,12 +17847,12 @@ cli_main() {
             ;;
 
         web)
-            if [ "$#" -eq 1 ] && [ "$1" = "status" ]; then
-                show_web_status
-            else
-                log_error "Usage: mtproxymax web status"
-                return 1
-            fi
+            case "$*" in
+                status) show_web_status ;;
+                import) check_root; import_web_config import ;;
+                'import --dry-run') import_web_config preview ;;
+                *) log_error "Usage: mtproxymax web status | web import [--dry-run]"; return 1 ;;
+            esac
             ;;
 
         secret)
@@ -20379,7 +20406,7 @@ show_main_menu() {
             7) show_traffic_menu ;;
             8) show_info_menu ;;
             9) show_about ;;
-            w|W) clear_screen; draw_header "WEB PROXY"; show_web_status || true; press_any_key ;;
+            w|W) show_web_menu ;;
             e|E) show_enterprise_menu ;;
             p|P) show_performance_menu ;;
             r|R) show_replication_menu ;;
@@ -20390,19 +20417,61 @@ show_main_menu() {
     done
 }
 
+show_web_menu() {
+    local choice
+    while true; do
+        clear_screen
+        draw_header "WEB PROXY"
+        show_web_status || true
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [0] Back\n'
+        choice=$(read_choice "Choice" "0")
+        case "$choice" in
+            1) import_web_config preview || true; press_any_key ;;
+            2) check_root; import_web_config import || true; press_any_key ;;
+            0|"") return ;;
+        esac
+    done
+}
+
 show_web_status() {
-    local config="${CONFIG_DIR}/config.toml"
-    if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+    _telemt_web_config status "${CONFIG_DIR}/config.toml" || return 1
+    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+        printf '  Import snapshot: saved\n'
+    fi
+}
+
+import_web_config() (
+    umask 077
+    local action="$1" config="${CONFIG_DIR}/config.toml" baseline
+    if [ ! -r "$config" ]; then
         log_error "Cannot read Telemt configuration: $config"
         return 1
     fi
+    exec 8>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+
+    load_settings
+    load_secrets
+    load_upstreams
+    baseline=$(mktemp "${CONFIG_DIR}/.web-baseline.XXXXXX") || return 1
+    trap 'rm -f -- "$baseline"' EXIT
+    generate_telemt_config "$baseline" || return 1
+    _telemt_web_config "$action" "$config" "${CONFIG_DIR}/.web-import.json" "$baseline"
+)
+
+_telemt_web_config() {
     if ! command -v python3 >/dev/null 2>&1; then
         log_error "WEB status requires Python 3.11+ or Python 3 with tomli."
         return 1
     fi
 
-    python3 -I - "$config" <<'PY'
+    python3 -I - "$@" <<'PY'
+import json
+import os
+import re
 import sys
+import tempfile
+from pathlib import Path
 
 try:
     import tomllib
@@ -20473,18 +20542,154 @@ def describe(config):
     return lines
 
 
-try:
-    with open(sys.argv[1], "rb") as source:
-        config = tomllib.load(source)
-except OSError:
-    sys.exit("Cannot read Telemt configuration.")
-except ValueError:
-    # Parse errors may include source text from the credential-bearing file.
-    sys.exit("Cannot parse Telemt configuration as TOML.")
+class ConfigError(Exception):
+    pass
+
+
+def load_config(text):
+    try:
+        return tomllib.loads(text)
+    except ValueError:
+        # A parser error can contain source text from the credential-bearing file.
+        raise ConfigError("Cannot parse Telemt configuration as TOML.") from None
+
+
+def web_users(config):
+    web = config.get("web", {})
+    profiles = [profile for vhost in array(web.get("vhosts", []))
+                for profile in array(vhost.get("profiles", []))]
+    listeners = array(config.get("server", {}).get("listeners", []))
+    if not profiles or not any(listener.get("transport") == "web" for listener in listeners):
+        raise ConfigError("Import requires a WEB listener and at least one WEB profile.")
+
+    users = config.get("access", {}).get("users", {})
+    credentials = {}
+    for profile in profiles:
+        user = profile.get("user")
+        key = users.get(user)
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", key):
+            raise ConfigError("A WEB profile references a missing or invalid access user.")
+        credentials[user] = key
+    return credentials
+
+
+def apply_changes(imported, baseline, generated):
+    # Apply only manager changes since import. Manual fields and tables in the
+    # imported config survive regeneration, including per-user access settings.
+    result = imported.copy()
+    for key in dict.fromkeys((*baseline, *generated)):
+        old = baseline.get(key)
+        new = generated.get(key)
+        if old == new:
+            continue
+        current = imported.get(key)
+        table_change = isinstance(old, dict) or isinstance(new, dict)
+        if table_change and all(value is None or isinstance(value, dict) for value in (current, old, new)):
+            merged = apply_changes(current or {}, old or {}, new or {})
+            if merged or key in generated:
+                result[key] = merged
+            else:
+                result.pop(key, None)
+        elif key in generated:
+            result[key] = new
+        else:
+            result.pop(key, None)
+    return result
+
+
+def write_snapshot(path, snapshot):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".web-import.", delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        with temporary.open("w", encoding="utf-8") as output:
+            json.dump(snapshot, output)
+            output.flush()
+            os.fsync(output.fileno())
+        # Publish once, after the complete private file has been written.
+        os.link(temporary, path)
+    finally:
+        temporary.unlink()
+
+
+def read_snapshot(path):
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    if snapshot.get("version") != 1:
+        raise ConfigError("Unsupported WEB import snapshot format.")
+    return load_config(snapshot["config"]), load_config(snapshot["baseline"])
+
+
+def check_native_users(secrets, state):
+    imported, baseline = read_snapshot(state)
+    protected = web_users(imported)
+    previous = baseline.get("access", {}).get("users", {})
+    retained = set()
+    for line in secrets.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        label, key, _, enabled, _ = line.split("|", 4)
+        if label not in protected:
+            continue
+        if label not in previous or (key if enabled == "true" else None) != previous[label]:
+            raise ConfigError("A native secret conflicts with an imported WEB access user.")
+        retained.add(label)
+    # A previously shared native account also cannot be removed through this store.
+    if (protected.keys() & previous.keys()) - retained:
+        raise ConfigError("A native secret belongs to an imported WEB access user.")
+
+
+def run(action, config_path, *args):
+    text = config_path.read_text(encoding="utf-8")
+    if action == "check-native":
+        check_native_users(text, Path(args[0]))
+        return
+
+    config = load_config(text)
+    if action == "status":
+        print("\n".join(describe(config)))
+        return
+
+    try:
+        import tomli_w
+    except ImportError:
+        raise ConfigError("WEB import requires the Python tomli-w package (python3-tomli-w).") from None
+
+    state = Path(args[0])
+    if action == "merge":
+        imported, baseline = read_snapshot(state)
+        merged = apply_changes(imported, baseline, config)
+        if web_users(merged) != web_users(imported):
+            raise ConfigError("A native configuration change conflicts with imported WEB credentials.")
+        rendered = tomli_w.dumps(merged)
+        load_config(rendered)
+        config_path.write_text(rendered, encoding="utf-8")
+        return
+
+    if state.exists() or state.is_symlink():
+        raise ConfigError("WEB configuration has already been imported.")
+    web_users(config)
+    baseline = Path(args[1]).read_text(encoding="utf-8")
+    load_config(baseline)
+    load_config(tomli_w.dumps(config))
+    if action == "preview":
+        print("\n".join(describe(config)))
+        print("Import will preserve the existing WEB configuration and credentials.")
+        return
+
+    write_snapshot(state, {"version": 1, "config": text, "baseline": baseline})
+    print("WEB configuration imported. The running proxy was not reloaded.")
+
 
 try:
-    print("\n".join(describe(config)))
-except (AttributeError, TypeError, ValueError):
+    run(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])
+except ConfigError as error:
+    sys.exit(str(error))
+except FileExistsError:
+    sys.exit("WEB configuration has already been imported.")
+except OSError:
+    sys.exit("Cannot read Telemt configuration." if sys.argv[1] == "status"
+             else "Cannot read or write WEB configuration state.")
+except (AttributeError, KeyError, TypeError, ValueError):
     sys.exit("Unexpected WEB structure in Telemt configuration.")
 PY
 }

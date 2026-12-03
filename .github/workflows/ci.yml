@@ -72,7 +72,8 @@ jobs:
         # real, unfixed defect — delete the entry when the underlying bug is fixed.
         include:
           - image: debian:12
-            install: 'apt-get update -qq && apt-get install -y -qq bash diffutils'
+            # Run the optional WEB discovery and import tests in this lane.
+            install: 'apt-get update -qq && apt-get install -y -qq bash diffutils python3-tomli-w'
             quarantine: 'test_client_mss.sh'
           - image: ubuntu:22.04
             install: 'apt-get update -qq && apt-get install -y -qq bash diffutils'
