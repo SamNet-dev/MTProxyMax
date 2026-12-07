@@ -49,7 +49,9 @@ jobs:
       # without -S to see them. Tighten this to `warning` once the backlog is worked down.
       - name: shellcheck (errors only)
         run: |
-          shellcheck -S error mtproxymax.sh install.sh tests/*.sh tests/integration/*.sh
+          # The monolithic manager exceeds hosted runner resources with dataflow analysis.
+          shellcheck --extended-analysis=false -S error mtproxymax.sh
+          shellcheck -S error install.sh tests/*.sh tests/integration/*.sh
 
   unit-tests:
     name: Unit tests (${{ matrix.image }})
