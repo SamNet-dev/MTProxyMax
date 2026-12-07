@@ -1578,7 +1578,10 @@ _publish_primary_telemt_config() (
     _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
     local candidate="$1" dest="$2" state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$state" ] || [ -L "$state" ]; then
+        chmod 600 "$candidate" || return 1
         _telemt_web_config merge "$candidate" "$state" || return 1
+        cat "$candidate" > "$dest"
+        return $?
     fi
     cat "$candidate" > "$dest" && chmod 644 "$dest"
 )
@@ -2183,7 +2186,7 @@ secret_remove() {
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
-    save_secrets
+    save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
@@ -20461,7 +20464,7 @@ import_web_config() (
 
 _telemt_web_config() {
     if ! command -v python3 >/dev/null 2>&1; then
-        log_error "WEB status requires Python 3.11+ or Python 3 with tomli."
+        log_error "WEB configuration requires python3. Use Python 3.11+ or install tomli for older Python."
         return 1
     fi
 
@@ -20479,7 +20482,7 @@ except ImportError:
     try:
         import tomli as tomllib
     except ImportError:
-        sys.exit("WEB status requires Python 3.11+ or Python 3 with tomli.")
+        sys.exit("WEB configuration requires tomllib. Use Python 3.11+ or install tomli (python3-tomli on Debian/Ubuntu, py3-tomli on Alpine).")
 
 
 def display(value, default):
@@ -20652,7 +20655,7 @@ def run(action, config_path, *args):
     try:
         import tomli_w
     except ImportError:
-        raise ConfigError("WEB import requires the Python tomli-w package (python3-tomli-w).") from None
+        raise ConfigError("WEB import and regeneration require tomli-w (python3-tomli-w on Debian/Ubuntu, py3-tomli-w on Alpine).") from None
 
     state = Path(args[0])
     if action == "merge":

@@ -29,6 +29,7 @@ web_key=22222222222222222222222222222222
 new_key=33333333333333333333333333333333
 
 secret_add native "$native_key" true > /dev/null
+secret_add native-spare 44444444444444444444444444444444 true > /dev/null
 generate_telemt_config
 # Simulate manual Telemt settings on the deployed primary instance.
 sed 's/^use_middle_proxy = true$/use_middle_proxy = false/' "$config" > "$test_dir/manual.toml"
@@ -69,6 +70,8 @@ echo '  PASS  import refuses a dangling WEB profile before writing state'
 sed "/^\[access.users\]/a web-test = \"$web_key\"" "$config" > "$test_dir/manual.toml"
 cat "$test_dir/manual.toml" > "$config"
 cp "$config" "$test_dir/before.toml"
+chmod 640 "$config"
+config_inode=$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).stat().st_ino)' "$config")
 
 output=$(cli_main web import --dry-run)
 [[ "$output" == *'Profile: web-test'* && "$output" != *"$web_key"* ]]
@@ -88,7 +91,9 @@ echo '  PASS  preview and import leave the live config intact and preserve the o
 # The ordinary CLI path updates secrets.conf and then regenerates config.toml.
 cli_main secret add new-native "$new_key" > /dev/null
 generate_telemt_config "$CONFIG_DIR/config-8443.toml"
-python3 -I - "$test_dir" <<'PY'
+cp "$config" "$test_dir/with-native.toml"
+cli_main secret remove new-native </dev/null >/dev/null
+python3 -I - "$test_dir" "$config_inode" <<'PY'
 import os
 import sys
 from pathlib import Path
@@ -102,6 +107,8 @@ root = Path(sys.argv[1])
 primary = root / "mtproxy"
 if os.name != "nt":
     assert (primary / ".web-import.json").stat().st_mode & 0o777 == 0o600
+    assert (primary / "config.toml").stat().st_mode & 0o777 == 0o640
+assert (primary / "config.toml").stat().st_ino == int(sys.argv[2])
 
 before = tomllib.loads((root / "before.toml").read_text(encoding="utf-8"))
 after = tomllib.loads((primary / "config.toml").read_text(encoding="utf-8"))
@@ -109,10 +116,13 @@ instance = tomllib.loads((primary / "config-8443.toml").read_text(encoding="utf-
 assert after["web"] == before["web"]
 assert after["server"] == before["server"]
 assert not after["general"]["use_middle_proxy"]
-assert after["access"]["users"] == {**before["access"]["users"], "new-native": "3" * 32}
+added = tomllib.loads((root / "with-native.toml").read_text(encoding="utf-8"))
+assert added["web"] == before["web"] and added["server"] == before["server"]
+assert added["access"]["users"] == {**before["access"]["users"], "new-native": "3" * 32}
+assert after["access"]["users"] == before["access"]["users"]
 assert "web" not in instance and "web-test" not in instance["access"]["users"]
 PY
-echo '  PASS  normal native user creation keeps the WEB link identity and manual settings'
+echo '  PASS  native user creation and removal preserve WEB identity, inode and permissions'
 
 # A conflicting primary render or a corrupt snapshot must leave the live config readable.
 cp "$config" "$test_dir/active.toml"
@@ -133,6 +143,11 @@ if generate_telemt_config > /dev/null 2>&1; then
 fi
 cmp "$config" "$test_dir/active.toml"
 printf 'broken snapshot\n' > "$state"
+if cli_main secret remove native </dev/null >/dev/null 2>&1; then
+    echo 'Native user removal unexpectedly succeeded with corrupt WEB state' >&2
+    exit 1
+fi
+cmp "$SECRETS_FILE" "$test_dir/secrets.before"
 if generate_telemt_config > /dev/null 2>&1; then
     echo 'A corrupt WEB snapshot unexpectedly allowed a live rewrite' >&2
     exit 1
