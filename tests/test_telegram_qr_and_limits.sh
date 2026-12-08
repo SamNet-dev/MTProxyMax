@@ -66,6 +66,7 @@ for _fn in _tg_security_log _esc _cb_label_ok _cb_enc _cb_dec _process_cmd \
            send_proxy_qr send_proxy_qr_to; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$FNS"
 done
+awk '/^_send_link_qr_photo\(\)/,/^\)$/' "$DAEMON" >> "$FNS"
 awk '/^# >>> TG_MENU_BEGIN$/,/^# <<< TG_MENU_END$/' "$DAEMON" >> "$FNS"
 assert_eq "extraction is valid bash" 0 "$(bash -n "$FNS" 2>/dev/null; echo $?)"
 

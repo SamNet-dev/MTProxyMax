@@ -154,3 +154,93 @@ if generate_telemt_config > /dev/null 2>&1; then
 fi
 cmp "$config" "$test_dir/active.toml"
 echo '  PASS  conflicting credentials and corrupt state cannot overwrite the live config'
+
+# User mutations work against the existing import format and keep the live inode.
+cp "$test_dir/state.json" "$state"
+is_proxy_running() { return 0; }
+_engine_config_in_sync() { return 0; }
+docker() { [ "$*" = "kill -s SIGHUP $CONTAINER_NAME" ] && [ "${TEST_WEB_RELOAD_FAIL:-0}" = 0 ]; }
+_fetch_metrics() { return 1; }
+
+original_link=$(cli_main web link web-test)
+[[ "$original_link" == 'tg://webproxy?server=proxy.example.com%2Ftelegram%2Fweb&secret='* ]]
+cli_main web add web-next proxy.example.com
+next_link=$(cli_main web link web-next)
+if cli_main secret add web-next "$native_key" >/dev/null 2>&1; then
+    echo 'Native user creation unexpectedly claimed the new WEB name' >&2
+    exit 1
+fi
+if cli_main web add web-next >/dev/null 2>&1; then
+    echo 'WEB user creation unexpectedly reused a name' >&2
+    exit 1
+fi
+if cli_main web rotate native >/dev/null 2>&1 || cli_main web remove native >/dev/null 2>&1; then
+    echo 'WEB operation unexpectedly changed an EE credential' >&2
+    exit 1
+fi
+cli_main web setlimit web-test quota 5G
+cli_main web setlimit web-test ips 3
+cli_main web setlimit web-test expires 2032-05-01
+[[ "$(cli_main web info web-test)" == 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||' ]]
+cli_main web disable web-test
+generate_telemt_config
+[[ "$(cli_main web users)" == *'web-test|disabled'* ]]
+[[ "$(cli_main traffic)" == *'[WEB, disabled]'* ]]
+cli_main web enable web-test
+[[ "$(cli_main web users)" == *'web-test|enabled'* ]]
+echo '  PASS  WEB access, quotas and traffic reporting use the imported profiles'
+
+cp "$config" "$test_dir/pre-mutation.toml"
+export TEST_WEB_RELOAD_FAIL=1
+for action in rotate remove; do
+    if cli_main web "$action" web-test >/dev/null 2>&1; then
+        echo "WEB $action unexpectedly succeeded after a failed reload" >&2
+        exit 1
+    fi
+    cmp "$config" "$test_dir/pre-mutation.toml"
+    cmp "$state" "$test_dir/state.json"
+done
+unset TEST_WEB_RELOAD_FAIL
+[[ "$(cli_main web link web-test)" == "$original_link" ]]
+echo '  PASS  failed rotation and removal restore the exact live config'
+
+cli_main web rotate web-test
+rotated_link=$(cli_main web link web-test)
+[[ "$rotated_link" == 'tg://webproxy?server=proxy.example.com%2Ftelegram%2Fweb&secret='* ]]
+[[ "$rotated_link" != "$original_link" ]]
+generate_telemt_config
+[[ "$(cli_main web link web-test)" == "$rotated_link" ]]
+[[ "$(cli_main web link web-next)" == "$next_link" ]]
+[[ "$(cli_main web info web-test)" == 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||' ]]
+echo '  PASS  rotation changes the key and preserves both the endpoint and configured limits'
+
+cli_main web remove web-test
+generate_telemt_config
+[[ "$(cli_main web users)" == 'web-next|enabled' ]]
+[[ "$(cli_main web link web-next)" == "$next_link" ]]
+python3 -I - "$config" "$config_inode" <<'PY'
+import sys
+from pathlib import Path
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+
+path = Path(sys.argv[1])
+config = tomllib.loads(path.read_text(encoding="utf-8"))
+assert path.stat().st_ino == int(sys.argv[2])
+assert all(profile["user"] != "web-test" for vhost in config["web"]["vhosts"]
+           for profile in vhost["profiles"])
+assert all("web-test" not in values for values in config["access"].values() if isinstance(values, dict))
+assert config["access"]["users"]["native"] == "1" * 32
+PY
+cli_main web remove web-next
+generate_telemt_config
+[[ -z "$(cli_main web users)" ]]
+cli_main secret add web-test "$new_key" --no-restart >/dev/null
+generate_telemt_config
+[[ -z "$(cli_main web users)" ]]
+cli_main web add web-next
+[[ "$(cli_main web link web-next)" != "$next_link" ]]
+cmp "$state" "$test_dir/state.json"
+echo '  PASS  removal cannot resurrect an imported key and leaves empty vhosts available for new users'

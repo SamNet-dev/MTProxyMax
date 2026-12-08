@@ -1205,6 +1205,27 @@ mtproxymax menu                 # Open interactive TUI
 </details>
 
 <details>
+<summary><b>Telemt WEB Users</b></summary>
+
+For an existing Telemt WEB endpoint, inspect it with `web status` and adopt it with `web import` first. Use an exact domain with `web add` when more than one WEB endpoint is configured.
+
+```bash
+sudo mtproxymax web users
+sudo mtproxymax web add <user> [domain]
+sudo mtproxymax web info <user>
+sudo mtproxymax web link <user>
+sudo mtproxymax web enable <user>
+sudo mtproxymax web disable <user>
+sudo mtproxymax web setlimit <user> <quota|ips|expires> <value>
+sudo mtproxymax web rotate <user>
+sudo mtproxymax web remove <user>
+```
+
+Rotation issues a new key for the same endpoint. Removal deletes the user's WEB profiles and access entry. The Telegram bot exposes these controls, links and QR codes in **Users → WEB** in the superadmin's private chat. The `mtproxymax traffic` report includes imported WEB users.
+
+</details>
+
+<details>
 <summary><b>User Secrets</b></summary>
 
 **Core operations:**
