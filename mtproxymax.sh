@@ -2398,7 +2398,7 @@ secret_rotate() {
     SECRETS_KEYS[$idx]="$new_secret"
     SECRETS_CREATED[$idx]="$(date +%s)"
 
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
 
     local full_secret
@@ -2468,7 +2468,7 @@ secret_toggle() {
         fi
     fi
 
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
 
     log_success "Secret '${label}' is now ${SECRETS_ENABLED[$idx]}"
@@ -2565,7 +2565,7 @@ secret_set_limits() {
         fi
     fi
 
-    save_secrets
+    save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config
@@ -2880,7 +2880,7 @@ secret_rename() {
     done
 
     SECRETS_LABELS[$idx]="$new_label"
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
     log_success "Secret renamed: '${old_label}' → '${new_label}'"
 }
@@ -2917,7 +2917,7 @@ secret_clone() {
     SECRETS_NOTES+=("${SECRETS_NOTES[$idx]:-}")
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
 
     local full_secret server_ip
@@ -3170,7 +3170,7 @@ secret_extend() {
     SECRETS_EXPIRES[$idx]="$new_date"
     # Re-enable if it was disabled due to expiry
     [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
     log_success "Secret '${label}' expiry extended by ${days}d → ${new_date%%T*}"
 }
@@ -3666,7 +3666,7 @@ secret_archive() {
     SECRETS_ENABLED=("${_ne[@]}"); SECRETS_MAX_CONNS=("${_nmc[@]}"); SECRETS_MAX_IPS=("${_nmi[@]}")
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
     log_success "Secret '${label}' archived (restore with: mtproxymax secret unarchive ${label})"
 }
@@ -3707,7 +3707,7 @@ secret_unarchive() {
     grep -v "^${label}|" "$archive_file" > "$tmp" 2>/dev/null || true
     mv "$tmp" "$archive_file"
 
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
     log_success "Secret '${label}' restored from archive"
 }
@@ -4718,7 +4718,7 @@ secret_rotate_all() {
         SECRETS_CREATED[$i]="$now"
         count=$((count + 1))
     done
-    save_secrets
+    save_secrets || return 1
     reload_proxy_config
     log_success "Rotated ${count} secret(s) — share new links with your users"
     audit_log "secret rotate --all (${count} secrets)"

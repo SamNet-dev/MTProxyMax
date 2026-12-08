@@ -1631,6 +1631,9 @@ mtproxymax update                       # Check for script + engine updates
 
 ### v1.4.2-LTS — Telemt Engine 3.5.17, Self-Healing Resilience & Enterprise Hardening
 
+- **Opt-In Telemt WEB Proxy Discovery & Import ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#167](https://github.com/SamNet-dev/MTProxyMax/pull/167)):**
+  - Added `mtproxymax web status`, `mtproxymax web import [--dry-run]`, and interactive `[w] WEB Proxy` menu to inspect and safely adopt existing Telemt WEB proxy endpoints (`[[web.vhosts]]`, `[web]`, WEB listeners).
+  - Preserves imported WEB listeners, routes, credentials, file permissions, and config inodes across primary `config.toml` regenerations via 3-way TOML merge (`.web-import.json`) under `.config.lock`, while blocking conflicting native secret changes and keeping native-only hosts zero-dependency.
 - **Telemt Engine 3.5.17 Upgrade & Enhanced JSON API ([telemt #970](https://github.com/telemt/telemt/pull/970)):**
   - Upgraded core Rust proxy engine to **3.5.17** (`66708d2`), standardizing on the clean short tag layout (`3.5.17-66708d2`).
   - Added JSON API capabilities and configuration schema discovery, dry-run validation with change preview and runtime guards, desired vs. effective state reporting, scoped DNS override management, access policy management with source deny rules, and cross-generation cache race fixes in observability settings.
