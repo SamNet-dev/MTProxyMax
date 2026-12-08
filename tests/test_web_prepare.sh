@@ -78,12 +78,35 @@ for candidate in candidates:
         assert vhost["base_path"] == "telegram/WeB"
         assert fields["server"] == ["proxy.example.com/telegram/WeB"]
         assert base64.urlsafe_b64decode(fields["secret"][0] + "====") == b"\x70\xdd" + key
+    nginx_context = (candidate / "nginx-http.conf").read_text(encoding="utf-8")
+    nginx = (candidate / "nginx-server.conf").read_text(encoding="utf-8")
+    caddy = (candidate / "caddy-site.conf").read_text(encoding="utf-8")
+    haproxy_frontend = (candidate / "haproxy-frontend.cfg").read_text(encoding="utf-8")
+    haproxy_backend = (candidate / "haproxy-backend.cfg").read_text(encoding="utf-8")
+    upstream = f"127.0.0.1:{listeners[0]['port']}"
+    assert 'map $http_upgrade $mtproxymax_web_connection' in nginx_context
+    assert f"proxy_pass http://{upstream};" in nginx
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in nginx
+    assert "proxy_read_timeout 75s;" in nginx and "proxy_set_header Upgrade $http_upgrade;" in nginx
+    assert f" {upstream} {{" in caddy and "versions 1.1" in caddy
+    assert "header_up X-Forwarded-For {http.request.remote.host}" in caddy
+    assert "response_header_timeout 75s" in caddy
+    assert f"server telemt_web {upstream} proto h1" in haproxy_backend
+    assert "http-request set-header X-Forwarded-For %[src]" in haproxy_backend
+    assert "timeout server 75s" in haproxy_backend and "timeout tunnel 1h" in haproxy_backend
+    if user == "web-path":
+        assert 'location ~ "(?-i:^/telegram/WeB(?:/|$))"' in nginx
+        assert "^/telegram/WeB([/?]|$)" in caddy
+        assert "path -m str /telegram/WeB" in haproxy_frontend
+        assert "path_beg /telegram/WeB/" in haproxy_frontend
+    else:
+        assert "location / {" in nginx and "reverse_proxy 127.0.0.1:" in caddy
+        assert "mtproxymax_web_scope" not in haproxy_frontend
     if os.name != "nt":
         assert candidate.stat().st_mode & 0o777 == 0o700
-        for name in ("config.toml", "link.txt"):
-            assert (candidate / name).stat().st_mode & 0o777 == 0o600
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in candidate.iterdir())
 PY
-echo '  PASS  default HTTPS and explicit WebSocket produce private files and correct links'
+echo '  PASS  default HTTPS and explicit WebSocket produce private files, links and frontend snippets'
 
 reject() {
     local expected="$1" output

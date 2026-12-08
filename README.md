@@ -1210,7 +1210,13 @@ From an installed MTProxyMax instance, use **[w] WEB Proxy → Prepare a new WEB
 sudo mtproxymax web prepare proxy.example.com PUBLIC_IP 127.0.0.1 127.0.0.1 http://127.0.0.1:18081 web-user --base-path /telegram/web
 ~~~
 
-The default carrier is HTTPS and the default path is the domain root. Use `--carrier websocket` to request WebSocket explicitly, and `--port` to change the private Telemt listener port. The command writes a private candidate `config.toml` and `link.txt` and prints their directory. Applying the candidate requires the HTTPS frontend and a planned Telemt restart.
+The default carrier is HTTPS and the default path is the domain root. Use `--carrier websocket` to request WebSocket explicitly, and `--port` to change the private Telemt listener port. The command writes a private candidate `config.toml`, `link.txt`, and reverse-proxy fragments. Applying the candidate requires an HTTPS frontend with a certificate for the public domain and a planned Telemt restart.
+
+- **NGINX** — include `nginx-http.conf` once inside `http` and `nginx-server.conf` in the matching HTTPS `server`. Place the path location before broader regex locations and check for conflicting `^~` prefixes. Validate with `nginx -t`.
+- **Caddy 2.8+** — import `caddy-site.conf` inside the HTTPS site for the public domain. Preserve the path if the site already has routing or rewrite rules. Validate with `caddy validate --config /path/to/Caddyfile --adapter caddyfile`.
+- **HAProxy** — insert `haproxy-frontend.cfg` into the existing HTTP-mode HTTPS frontend before broader backend rules and append `haproxy-backend.cfg` as a backend section. Keep `option forwardfor` out of this frontend, backend, and their inherited defaults so only the explicit header is sent. If other backends need that option, configure it there. Validate with `haproxy -c -f /path/to/haproxy.cfg`.
+
+These fragments assume the TLS frontend receives direct client connections. Keep the Telemt HTTP listener private and use the correct trusted frontend IP. Check for access or debug logs that record WEB query strings or WebSocket headers before use.
 
 </details>
 

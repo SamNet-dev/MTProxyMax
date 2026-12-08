@@ -21159,6 +21159,68 @@ def private_web_ip(address):
     )
 
 
+def web_frontend_examples(domain, upstream, base_path):
+    timeout = "75s"
+    # Include the slashless alias so it reaches Telemt's decoy instead of a frontend redirect.
+    nginx_location = f'~ "(?-i:^/{base_path}(?:/|$))"' if base_path else "/"
+    caddy_match = (f"@telemt_web expression `{{http.request.uri}}.matches('^/{base_path}([/?]|$)')`\n"
+                   if base_path else "")
+    matcher = " @telemt_web" if base_path else ""
+    haproxy_scope = (f"    acl mtproxymax_web_scope path -m str /{base_path}\n"
+                     f"    acl mtproxymax_web_scope path_beg /{base_path}/\n" if base_path else "")
+    haproxy_condition = " mtproxymax_web_scope" if base_path else ""
+    return {
+        "nginx-http.conf": """# Include once inside http {}.
+map $http_upgrade $mtproxymax_web_connection {
+    default upgrade;
+    ''      close;
+}
+""",
+        "nginx-server.conf": f"""# Include in the HTTPS server for {domain}.
+location {nginx_location} {{
+    access_log off;
+    proxy_pass http://{upstream};
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $mtproxymax_web_connection;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout {timeout};
+    proxy_send_timeout {timeout};
+}}
+""",
+        "caddy-site.conf": f"""# Import in the HTTPS site block for {domain} (Caddy 2.8+).
+{caddy_match}log_skip{matcher}
+reverse_proxy{matcher} {upstream} {{
+    header_up Host {{http.request.hostport}}
+    header_up X-Forwarded-For {{http.request.remote.host}}
+    transport http {{
+        versions 1.1
+        response_header_timeout {timeout}
+    }}
+}}
+""",
+        "haproxy-frontend.cfg": f"""# Insert in the HTTPS HTTP-mode frontend, before broader backend rules.
+# Keep option forwardfor out of this frontend and any inherited defaults.
+    timeout client {timeout}
+    acl mtproxymax_web_host hdr(host) -i {domain} {domain}:443
+{haproxy_scope}    use_backend mtproxymax_web if mtproxymax_web_host{haproxy_condition}
+""",
+        "haproxy-backend.cfg": f"""# Append as a backend section. HAProxy handles HTTP Upgrade in HTTP mode.
+backend mtproxymax_web
+    mode http
+    timeout connect 5s
+    timeout server {timeout}
+    timeout tunnel 1h
+    http-request set-header X-Forwarded-For %[src]
+    http-request set-log-level silent
+    server telemt_web {upstream} proto h1
+""",
+    }
+
+
 def prepare_endpoint(config, config_path, native_db, cli_args, writer):
     parser = argparse.ArgumentParser(prog="mtproxymax web prepare")
     for field in ("domain", "public_ip", "bind_ip", "proxy_ip", "decoy_url", "user"):
@@ -21228,20 +21290,23 @@ def prepare_endpoint(config, config_path, native_db, cli_args, writer):
     link_secret = (base64.urlsafe_b64encode(b"\x70" + client_secret).decode().rstrip("=")
                    if base_path else client_secret.hex())
     link = "tg://webproxy?" + urlencode({"server": address, "secret": link_secret}) + "\n"
+    route = f"/{base_path}/" if base_path else "/"
+    bind_host = f"[{bind}]" if bind.version == 6 else str(bind)
+    upstream = f"{bind_host}:{args.port}"
+    files = {"config.toml": rendered, "link.txt": link, **web_frontend_examples(domain, upstream, base_path)}
     destination = Path(tempfile.mkdtemp(prefix=".web-prepare-", dir=config_path.parent))
     try:
-        (destination / "config.toml").write_text(rendered, encoding="utf-8")
-        (destination / "link.txt").write_text(link, encoding="utf-8")
+        for name, content in files.items():
+            (destination / name).write_text(content, encoding="utf-8")
     except OSError:
-        for name in ("config.toml", "link.txt"):
+        for name in files:
             (destination / name).unlink(missing_ok=True)
         destination.rmdir()
         raise
 
-    route = f"/{base_path}/" if base_path else "/"
-    bind_host = f"[{bind}]" if bind.version == 6 else str(bind)
     print(f"Candidate and private link: {destination}")
-    print(f"HTTPS frontend: https://{domain}{route} -> http://{bind_host}:{args.port}")
+    print(f"HTTPS frontend: https://{domain}{route} -> http://{upstream}")
+    print("Frontend examples: nginx-http.conf, nginx-server.conf, caddy-site.conf, haproxy-frontend.cfg, haproxy-backend.cfg")
     print("Applying a new WEB listener requires a planned Telemt restart.")
 
 
