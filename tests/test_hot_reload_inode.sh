@@ -30,6 +30,9 @@ mkdir -p "$CONFIG_DIR" "$STATS_DIR"
 MTPROXYMAX_SOURCE_ONLY=true source "${SCRIPT_DIR}/../mtproxymax.sh"
 set +e
 
+# Native-only config generation and reload must work on hosts without Python.
+python3() { touch "$TEST_ROOT/python-called"; return 127; }
+
 TESTS_RUN=0
 TESTS_FAILED=0
 
@@ -204,6 +207,8 @@ PRIMARY_IN_SYNC=true
 RESTARTS=0
 reload_proxy_config 2>/dev/null
 assert_eq "stopped instance does not trigger a restart" 0 "$RESTARTS"
+
+assert_eq "native-only configuration never invokes Python" no "$(if [ -e "$TEST_ROOT/python-called" ]; then echo yes; else echo no; fi)"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
