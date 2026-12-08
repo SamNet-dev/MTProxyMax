@@ -113,7 +113,7 @@ curl() {
 }
 
 cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 printf '%s\n' "$*" >> "$MTPX_CALLS"
 exit 0
 EOS
@@ -170,7 +170,7 @@ assert_eq "and reaches the CLI not at all" "" "$(cat "$CALLS")"
 mkdir -p "$QRDIR" "$TEST_TMPDIR/bin"
 # A stand-in renderer: it only has to prove the PNG path is taken.
 cat > "$TEST_TMPDIR/bin/qrencode" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac
