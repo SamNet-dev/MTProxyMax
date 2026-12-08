@@ -1202,6 +1202,16 @@ mtproxymax ping-dc              # Telegram DC latency benchmark
 mtproxymax menu                 # Open interactive TUI
 ```
 
+**Prepare a new Telemt WEB endpoint**
+
+From an installed MTProxyMax instance, use **[w] WEB Proxy → Prepare a new WEB endpoint** or run the command below with your domain and addresses.
+
+~~~bash
+sudo mtproxymax web prepare proxy.example.com PUBLIC_IP 127.0.0.1 127.0.0.1 http://127.0.0.1:18081 web-user --base-path /telegram/web
+~~~
+
+The default carrier is HTTPS and the default path is the domain root. Use `--carrier websocket` to request WebSocket explicitly, and `--port` to change the private Telemt listener port. The command writes a private candidate `config.toml` and `link.txt` and prints their directory. Applying the candidate requires the HTTPS frontend and a planned Telemt restart.
+
 </details>
 
 <details>

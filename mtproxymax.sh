@@ -17619,6 +17619,8 @@ show_cli_help() {
     echo -e "    ${GREEN}restart${NC}            Restart the proxy"
     echo -e "    ${GREEN}status${NC}             Show proxy status"
     echo -e "    ${GREEN}web status${NC}         Inspect configured WEB listeners and profiles"
+    echo -e "    ${GREEN}web prepare${NC} <domain> <public-ip> <bind-ip> <proxy-ip> <decoy-url> <user> [options]"
+    echo -e "                           Options: --base-path <path>, --carrier <mode>, --port <port>"
     echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
     echo -e "    ${GREEN}web users${NC}          List imported WEB users and configured access"
     echo -e "    ${GREEN}web add${NC} <user> [domain]   Add a user to an existing WEB endpoint"
@@ -18180,7 +18182,12 @@ cli_main() {
                     check_root
                     change_web_access "$1" "$2"
                     ;;
-                *) log_error "Usage: mtproxymax web status | import [--dry-run] | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
+                prepare|'prepare '*)
+                    shift
+                    check_root
+                    prepare_web_config "$@"
+                    ;;
+                *) log_error "Usage: mtproxymax web status | import [--dry-run] | prepare | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
             esac
             ;;
 
@@ -20766,11 +20773,28 @@ show_web_menu() {
         clear_screen
         draw_header "WEB PROXY"
         show_web_status || true
-        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [0] Back\n'
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] Prepare a new WEB endpoint\n  [0] Back\n'
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1) import_web_config preview || true; press_any_key ;;
             2) check_root; import_web_config import || true; press_any_key ;;
+            3)
+                check_root
+                local host public_ip bind_ip proxy_ip decoy user carrier port base_path
+                host=$(read_choice "Public WEB domain" "")
+                [ -n "$host" ] || continue
+                public_ip=$(read_choice "Public IP of the domain" "")
+                bind_ip=$(read_choice "Private Telemt listener IP" "127.0.0.1")
+                proxy_ip=$(read_choice "TLS frontend IP as seen by Telemt" "127.0.0.1")
+                decoy=$(read_choice "Private HTTP decoy URL (IP and port)" "")
+                user=$(read_choice "Separate WEB username" "web-user")
+                carrier=$(read_choice "Carrier" "https")
+                port=$(read_choice "Private listener port" "18080")
+                base_path=$(read_choice "WEB path (/ for domain root)" "/")
+                prepare_web_config "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" \
+                    --carrier "$carrier" --port "$port" --base-path "$base_path" || true
+                press_any_key
+                ;;
             0|"") return ;;
         esac
     done
@@ -20818,6 +20842,18 @@ change_web_access() (
     printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
 )
 
+prepare_web_config() (
+    umask 077
+    local config="${CONFIG_DIR}/config.toml"
+    if [ ! -r "$config" ]; then
+        log_error "Cannot read Telemt configuration: $config"
+        return 1
+    fi
+    exec 8>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    _telemt_web_config prepare "$config" "$SECRETS_FILE" "$@"
+)
+
 import_web_config() (
     umask 077
     local action="$1" config="${CONFIG_DIR}/config.toml" baseline
@@ -20844,7 +20880,9 @@ _telemt_web_config() {
     fi
 
     python3 -I - "$@" <<'PY'
+import argparse
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -20853,7 +20891,7 @@ import sys
 import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 try:
     import tomllib
@@ -21114,6 +21152,99 @@ def add_web_user(config, user, host, native):
     targets[0].setdefault("profiles", []).append({"user": user, "secret_mode": "dd"})
 
 
+def private_web_ip(address):
+    return "%" not in str(address) and any(
+        address in ipaddress.ip_network(network)
+        for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")
+    )
+
+
+def prepare_endpoint(config, config_path, native_db, cli_args, writer):
+    parser = argparse.ArgumentParser(prog="mtproxymax web prepare")
+    for field in ("domain", "public_ip", "bind_ip", "proxy_ip", "decoy_url", "user"):
+        parser.add_argument(field)
+    parser.add_argument("--carrier", choices=("https", "https-lanes", "websocket", "websocket-lanes"), default="https")
+    parser.add_argument("--port", type=int, default=18080)
+    parser.add_argument("--base-path", default="/")
+    args = parser.parse_args(cli_args)
+
+    domain = args.domain.lower()
+    domain_label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(domain) > 253 or not re.fullmatch(rf"{domain_label}(?:\.{domain_label})+", domain):
+        raise ConfigError("Enter an exact WEB domain name.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.user):
+        raise ConfigError("Enter a WEB username of at most 32 letters, digits, underscores or hyphens.")
+    base_path = args.base_path[1:] if args.base_path.startswith("/") else args.base_path
+    base_path = base_path[:-1] if base_path.endswith("/") else base_path
+    if args.base_path == "//" or len(base_path) > 128 or (
+            base_path and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*", base_path)):
+        raise ConfigError("Use / or a WEB path of slash-separated letters, digits, underscores and hyphens (max 128 bytes).")
+    try:
+        public, bind, proxy = map(ipaddress.ip_address, (args.public_ip, args.bind_ip, args.proxy_ip))
+        decoy = urlsplit(args.decoy_url)
+        decoy_ip = ipaddress.ip_address(decoy.hostname or "")
+        if not (public.is_global and not public.is_multicast and "%" not in str(public)
+                and all(map(private_web_ip, (bind, proxy, decoy_ip)))
+                and 1 <= args.port <= 65535 and decoy.scheme == "http" and decoy.port
+                and decoy.path in ("", "/") and not (decoy.username is not None or decoy.query or decoy.fragment)):
+            raise ValueError
+    except ValueError:
+        raise ConfigError("Use a public IP, private listener and frontend IPs, and a private http://IP:port decoy.") from None
+    if bind.is_loopback and not proxy.is_loopback:
+        raise ConfigError("A loopback WEB listener requires a local TLS frontend.")
+
+    server = config.setdefault("server", {})
+    listeners = server.setdefault("listeners", [])
+    state = config_path.parent / ".web-import.json"
+    if state.exists() or state.is_symlink() or config.get("web") or any(
+            item.get("transport") == "web" for item in listeners):
+        raise ConfigError("This configuration already contains WEB. Use the WEB import flow.")
+    if server.get("port", 443) == args.port or any(item.get("port") == args.port for item in listeners):
+        raise ConfigError("The requested WEB listener port is already in use in this configuration.")
+    if decoy_ip == bind and decoy.port == args.port:
+        raise ConfigError("The decoy and WEB listener must be different endpoints.")
+
+    users = config.setdefault("access", {}).setdefault("users", {})
+    if args.user in users or (native_db.is_file() and any(
+            line.startswith(args.user + "|") for line in native_db.read_text(encoding="utf-8").splitlines())):
+        raise ConfigError("Choose a new WEB username to keep native and WEB credentials separate.")
+
+    key = secrets.token_bytes(16)
+    users[args.user] = key.hex()
+    listeners.append({"ip": str(bind), "port": args.port, "transport": "web", "proxy_protocol": False,
+                      "web_client_ip_source": "x_forwarded_for", "web_trusted_proxy_cidrs": [f"{proxy}/{proxy.max_prefixlen}"]})
+    public_addr = f"[{public}]:443" if public.version == 6 else f"{public}:443"
+    vhost = {"host": domain, "public_addr": public_addr,
+             "decoy": {"mode": "http_upstream", "upstream": args.decoy_url},
+             "profiles": [{"user": args.user, "secret_mode": "dd"}]}
+    if base_path:
+        vhost["base_path"] = base_path
+    config["web"] = {"enabled": True, "carrier": args.carrier, "vhosts": [vhost]}
+    rendered = writer.dumps(config)
+    web_users(load_config(rendered))
+
+    client_secret = b"\xdd" + key
+    address = f"{domain}/{base_path}" if base_path else domain
+    link_secret = (base64.urlsafe_b64encode(b"\x70" + client_secret).decode().rstrip("=")
+                   if base_path else client_secret.hex())
+    link = "tg://webproxy?" + urlencode({"server": address, "secret": link_secret}) + "\n"
+    destination = Path(tempfile.mkdtemp(prefix=".web-prepare-", dir=config_path.parent))
+    try:
+        (destination / "config.toml").write_text(rendered, encoding="utf-8")
+        (destination / "link.txt").write_text(link, encoding="utf-8")
+    except OSError:
+        for name in ("config.toml", "link.txt"):
+            (destination / name).unlink(missing_ok=True)
+        destination.rmdir()
+        raise
+
+    route = f"/{base_path}/" if base_path else "/"
+    bind_host = f"[{bind}]" if bind.version == 6 else str(bind)
+    print(f"Candidate and private link: {destination}")
+    print(f"HTTPS frontend: https://{domain}{route} -> http://{bind_host}:{args.port}")
+    print("Applying a new WEB listener requires a planned Telemt restart.")
+
+
 def run(action, config_path, *args):
     text = config_path.read_text(encoding="utf-8")
     if action == "check-native":
@@ -21125,10 +21256,9 @@ def run(action, config_path, *args):
         print("\n".join(describe(config)))
         return
 
-    state = Path(args[0])
     mutations = ("add", "enable", "disable", "setlimit", "rotate", "remove")
     if action in ("users", "info", "link", *mutations):
-        imported, baseline = read_snapshot(state)
+        imported, baseline = read_snapshot(Path(args[0]))
         active = active_web_users(config, imported, baseline)
         native = set(baseline.get("access", {}).get("users", {}))
         secrets_file = Path(args[1])
@@ -21165,6 +21295,10 @@ def run(action, config_path, *args):
     except ImportError:
         raise ConfigError("WEB import and regeneration require tomli-w (python3-tomli-w on Debian/Ubuntu, py3-tomli-w on Alpine).") from None
 
+    if action == "prepare":
+        prepare_endpoint(config, config_path, Path(args[0]), args[1:], tomli_w)
+        return
+
     if action in mutations:
         if action == "add":
             add_web_user(config, user, args[4] if len(args) > 4 else "", native)
@@ -21188,6 +21322,7 @@ def run(action, config_path, *args):
         Path(args[3]).write_text(rendered, encoding="utf-8")
         return
 
+    state = Path(args[0])
     if action == "merge":
         imported, baseline = read_snapshot(state)
         merged = apply_changes(imported, baseline, config)
