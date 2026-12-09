@@ -154,5 +154,50 @@ assert_eq "a non-secret label renders nothing" "" "$(render_card '../etc')"
 # ── RBAC ─────────────────────────────────────────────────────────────────────
 assert_eq "the traffic card has a capability" "admin" "$(_tg_cap_for u t)"
 
+# Exercise the shipped sampler with a WEB identity that never appears in secrets.conf.
+awk '/^_tg_refresh_web_users\(\)/,/^}$/; /^update_traffic\(\)/,/^}$/' "$DAEMON" > "$TEST_TMPDIR/sampler.sh"
+source "$TEST_TMPDIR/sampler.sh"
+web_dir="${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}"
+mkdir -p "$web_dir"
+: > "$web_dir/.web-import.json"
+: > "$web_dir/config.toml"
+export TEST_WEB_LIST_CALLS="$TEST_TMPDIR/web-list-calls"
+: > "$TEST_WEB_LIST_CALLS"
+cat > "$INSTALL_DIR/mtproxymax" <<'CLI'
+#!/bin/sh
+[ "$*" = 'web users' ] || exit 1
+printf 'call\n' >> "$TEST_WEB_LIST_CALLS"
+printf 'web-test|enabled\n'
+CLI
+chmod +x "$INSTALL_DIR/mtproxymax"
+declare -A _prev_user_in=() _prev_user_out=() _cum_user_in=() _cum_user_out=()
+declare -A _bucket_user_in=() _bucket_user_out=()
+curl() {
+    printf 'telemt_uptime_seconds 100\n'
+    if [ -n "$sample" ]; then
+        printf 'telemt_user_octets_from_client_total{user="web-test"} %s\n' "$sample"
+        printf 'telemt_user_octets_to_client_total{user="web-test"} %s\n' "$((sample * 2))"
+    fi
+}
+save_traffic() { :; }
+sample=300
+update_traffic
+assert_eq 'WEB first observation seeds cumulative traffic' 300 "${_cum_user_in[web-test]:-0}"
+assert_eq 'WEB first observation does not fabricate earlier history' 0 "${_bucket_user_in[web-test]:-0}"
+sample=''
+update_traffic
+sample=500
+update_traffic
+assert_eq 'WEB next sample includes only its delta across a missing sample' 500 "${_cum_user_in[web-test]:-0}"
+assert_eq 'WEB history records observed upload delta' 200 "${_bucket_user_in[web-test]:-0}"
+assert_eq 'WEB history records observed download delta' 400 "${_bucket_user_out[web-test]:-0}"
+assert_eq 'unchanged WEB files only query the manager once' 1 "$(awk 'END { print NR }' "$TEST_WEB_LIST_CALLS")"
+printf '\n' >> "$web_dir/config.toml"
+update_traffic
+assert_eq 'config change invalidates the WEB user cache' 2 "$(awk 'END { print NR }' "$TEST_WEB_LIST_CALLS")"
+printf '\n' >> "$web_dir/.web-import.json"
+update_traffic
+assert_eq 'snapshot change invalidates the WEB user cache' 3 "$(awk 'END { print NR }' "$TEST_WEB_LIST_CALLS")"
+
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

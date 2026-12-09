@@ -1205,6 +1205,27 @@ mtproxymax menu                 # Open interactive TUI
 </details>
 
 <details>
+<summary><b>Telemt WEB Users</b></summary>
+
+For an existing Telemt WEB endpoint, inspect it with `web status` and adopt it with `web import` first. Use an exact domain with `web add` when more than one WEB endpoint is configured.
+
+```bash
+sudo mtproxymax web users
+sudo mtproxymax web add <user> [domain]
+sudo mtproxymax web info <user>
+sudo mtproxymax web link <user>
+sudo mtproxymax web enable <user>
+sudo mtproxymax web disable <user>
+sudo mtproxymax web setlimit <user> <quota|ips|expires> <value>
+sudo mtproxymax web rotate <user>
+sudo mtproxymax web remove <user>
+```
+
+Rotation issues a new key for the same endpoint. Removal deletes the user's WEB profiles and access entry. The Telegram bot exposes these controls, links and QR codes in **Users → WEB** in the superadmin's private chat. The `mtproxymax traffic` report includes imported WEB users.
+
+</details>
+
+<details>
 <summary><b>User Secrets</b></summary>
 
 **Core operations:**
@@ -1631,6 +1652,10 @@ mtproxymax update                       # Check for script + engine updates
 
 ### v1.4.2-LTS — Telemt Engine 3.5.17, Self-Healing Resilience & Enterprise Hardening
 
+- **Telemt WEB User Management & Telegram Bot Controls ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#168](https://github.com/SamNet-dev/MTProxyMax/pull/168)):**
+  - Added full CLI user lifecycle (`web users`, `web add`, `web link`, `web info`, `web enable|disable`, `web setlimit <quota|ips|expires>`, `web rotate`, `web remove`) with rollback-safe in-place TOML edits under `.config.lock`.
+  - Added **Users → 🌐 WEB** controls in the Telegram bot (private-chat superadmin RBAC, confirmation prompts, `tg://webproxy` links + local QR codes, and limit pickers).
+  - Included imported WEB users in `mtproxymax traffic` CLI breakdown and daemon traffic sampling with `stat`-based cache invalidation.
 - **Opt-In Telemt WEB Proxy Discovery & Import ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#167](https://github.com/SamNet-dev/MTProxyMax/pull/167)):**
   - Added `mtproxymax web status`, `mtproxymax web import [--dry-run]`, and interactive `[w] WEB Proxy` menu to inspect and safely adopt existing Telemt WEB proxy endpoints (`[[web.vhosts]]`, `[web]`, WEB listeners).
   - Preserves imported WEB listeners, routes, credentials, file permissions, and config inodes across primary `config.toml` regenerations via 3-way TOML merge (`.web-import.json`) under `.config.lock`, while blocking conflicting native secret changes and keeping native-only hosts zero-dependency.

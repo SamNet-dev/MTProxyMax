@@ -66,6 +66,7 @@ for _fn in _tg_security_log _esc _cb_label_ok _cb_enc _cb_dec _process_cmd \
            send_proxy_qr send_proxy_qr_to; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$FNS"
 done
+awk '/^_send_link_qr_photo\(\)/,/^\)$/' "$DAEMON" >> "$FNS"
 awk '/^# >>> TG_MENU_BEGIN$/,/^# <<< TG_MENU_END$/' "$DAEMON" >> "$FNS"
 assert_eq "extraction is valid bash" 0 "$(bash -n "$FNS" 2>/dev/null; echo $?)"
 
@@ -112,7 +113,7 @@ curl() {
 }
 
 cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 printf '%s\n' "$*" >> "$MTPX_CALLS"
 exit 0
 EOS
@@ -169,7 +170,7 @@ assert_eq "and reaches the CLI not at all" "" "$(cat "$CALLS")"
 mkdir -p "$QRDIR" "$TEST_TMPDIR/bin"
 # A stand-in renderer: it only has to prove the PNG path is taken.
 cat > "$TEST_TMPDIR/bin/qrencode" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac
