@@ -17544,6 +17544,13 @@ create_backup() {
     mkdir -p "$BACKUP_DIR"
     local ts; ts=$(date '+%Y%m%d-%H%M%S')
     local backup_file="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
+    if [ -e "$backup_file" ]; then
+        local seq=1
+        while [ -e "${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz" ]; do
+            seq=$((seq + 1))
+        done
+        backup_file="${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz"
+    fi
 
     # Create metadata
     local meta_tmp; meta_tmp=$(_mktemp) || return 1

@@ -112,9 +112,8 @@ orig_import_json=$(cat "${CONFIG_DIR}/.web-import.json")
 orig_config_toml=$(cat "${CONFIG_DIR}/config.toml")
 orig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
 
-sleep 1
 web_backup=$(create_backup | tail -n 1)
-assert_ok "web create_backup succeeds" "$([ -f "$web_backup" ] && echo 0 || echo 1)"
+assert_ok "web create_backup creates unique archive without overwriting native backup" "$([ -f "$web_backup" ] && [ "$web_backup" != "$native_backup" ] && echo 0 || echo 1)"
 assert_ok "web_state staging dir cleaned up after backup" "$([ ! -e "${INSTALL_DIR}/web_state" ] && echo 0 || echo 1)"
 
 web_tar_list=$(tar tzf "$web_backup" 2>/dev/null)
