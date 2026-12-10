@@ -1242,6 +1242,8 @@ Rotation issues a new key for the same endpoint. Removal deletes the user's WEB 
 
 With managed WEB state present, `backup` and `migrate export` validate and capture the import snapshot, the live Telemt configuration, and any native secret file together. WEB archives include SHA-256 checksums for these files. Install `flock` and a Python TOML reader (Python 3.11+ or `tomli`) for managed WEB backup. Archives contain active credentials and keys from the import snapshot.
 
+WEB restore and migration verify the archive's SHA-256 manifest before applying changes. Use archives from trusted sources. If an older WEB archive lacks the manifest, create a fresh backup on the source host. Restoring a native-only archive over managed WEB state is refused.
+
 </details>
 
 <details>

@@ -101,6 +101,16 @@ native_export_list=$(tar tzf "$native_export")
 [[ "$native_export_list" != *web_state* ]]
 assert_ok "native export omits WEB files" "$?"
 
+cp "$SETTINGS_FILE" "$TEST_TMPDIR/native-settings.conf"
+printf '# modified\n' > "$SETTINGS_FILE"
+printf 'y\n' | restore_backup "$native_backup" >/dev/null &&
+    cmp -s "$SETTINGS_FILE" "$TEST_TMPDIR/native-settings.conf"
+assert_ok "native restore still restores an ordinary archive" "$?"
+printf '# modified again\n' > "$SETTINGS_FILE"
+migrate_import "$native_export" >/dev/null &&
+    cmp -s "$SETTINGS_FILE" "$TEST_TMPDIR/native-settings.conf"
+assert_ok "native import still restores an ordinary archive" "$?"
+
 # WEB backup uses the real TOML/JSON validator; native and completion tests need no Python.
 if command -v flock >/dev/null 2>&1 &&
    python3 -I -c 'import importlib.util as u; assert u.find_spec("tomllib") or u.find_spec("tomli")' >/dev/null 2>&1; then
@@ -226,6 +236,97 @@ assert_eq "WEB archive format version" 1 "$(cat "$inspect_dir/web_state/VERSION"
 assert_ok "WEB checksums include the captured configuration and secrets" "$?"
 assert_eq "archive retains live rotated key and disabled state" "$orig_config_toml" \
     "$(cat "$inspect_dir/web_state/config.toml")"
+
+
+printf '# current settings\n' > "$SETTINGS_FILE"
+printf '\n# current Telemt state\n' >> "$CONFIG_DIR/config.toml"
+cp "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/current.toml"
+cp "$CONFIG_DIR/.web-import.json" "$TEST_TMPDIR/current.json"
+cp "$SECRETS_FILE" "$TEST_TMPDIR/current-secrets.conf"
+printf '\n# changed after checksum\n' >> "$inspect_dir/web_state/config.toml"
+tampered="$TEST_TMPDIR/tampered.tar.gz"
+tar czf "$tampered" -C "$inspect_dir" .
+
+result=$(printf 'y\n' | restore_backup "$tampered" 2>&1)
+[ "$?" -ne 0 ] && [[ "$result" == *'checksum mismatch'* ]]
+assert_ok "restore rejects a tampered WEB member" "$?"
+result=$(migrate_import "$tampered" 2>&1)
+[ "$?" -ne 0 ] && [[ "$result" == *'checksum mismatch'* ]]
+assert_ok "migration rejects a tampered WEB member" "$?"
+cmp -s "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/current.toml" &&
+    cmp -s "$CONFIG_DIR/.web-import.json" "$TEST_TMPDIR/current.json" &&
+    [ "$(cat "$SETTINGS_FILE")" = '# current settings' ]
+assert_ok "checksum failure leaves current files untouched" "$?"
+
+result=$(migrate_import "$native_export" 2>&1)
+[ "$?" -ne 0 ] && [[ "$result" == *'no WEB state'* ]]
+assert_ok "legacy native import cannot overwrite a managed WEB target" "$?"
+printf 'y\n' | restore_backup "$native_backup" >/dev/null 2>&1
+[ "$?" -ne 0 ] && cmp -s "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/current.toml"
+assert_ok "legacy native restore preserves managed WEB target" "$?"
+
+rm -- "$inspect_dir/web_state/SHA256SUMS"
+tar czf "$TEST_TMPDIR/no-manifest.tar.gz" -C "$inspect_dir" .
+result=$(migrate_import "$TEST_TMPDIR/no-manifest.tar.gz" 2>&1)
+[ "$?" -ne 0 ] && [[ "$result" == *'predates checksum support'* ]]
+assert_ok "WEB migration rejects a missing manifest" "$?"
+
+(
+    cat() {
+        case "$1" in
+            */archive/web_state/config.toml) return 1 ;;
+        esac
+        command cat "$@"
+    }
+    printf 'y\n' | restore_backup "$web_backup" >/dev/null 2>&1
+    [ "$?" -ne 0 ] &&
+        cmp -s "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/current.toml" &&
+        cmp -s "$CONFIG_DIR/.web-import.json" "$TEST_TMPDIR/current.json" &&
+        cmp -s "$SECRETS_FILE" "$TEST_TMPDIR/current-secrets.conf" &&
+        [ "$(cat "$SETTINGS_FILE")" = '# current settings' ]
+)
+assert_ok "write failure restores previous TOML, snapshot, secrets and settings" "$?"
+
+(
+    is_proxy_running() { return 0; }
+    _engine_config_in_sync() { return 0; }
+    restart_proxy_container() {
+        _lock_config_for_publish || return 1
+        if [ ! -f "$TEST_TMPDIR/first-start" ]; then
+            touch "$TEST_TMPDIR/first-start"
+            return 1
+        fi
+        [ "${1:-}" = --keep-primary-config ] &&
+            cmp -s "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/current.toml" &&
+            touch "$TEST_TMPDIR/rollback-started"
+    }
+    migrate_import "$migrate_archive" >/dev/null 2>&1
+    [ "$?" -ne 0 ] && [ -f "$TEST_TMPDIR/rollback-started" ] &&
+        cmp -s "$CONFIG_DIR/.web-import.json" "$TEST_TMPDIR/current.json" &&
+        [ "$(cat "$SETTINGS_FILE")" = '# current settings' ]
+)
+assert_ok "failed activation restores files and restarts the previous service" "$?"
+
+(
+    unset -f is_proxy_running
+    is_proxy_running() { return 1; }
+    CONFIG_DIR="$TEST_TMPDIR/fresh-config"
+    mkdir "$CONFIG_DIR"
+    reload_proxy_config() { return 1; }
+    migrate_import "$migrate_archive" >/dev/null 2>&1
+    [ "$?" -ne 0 ] && [ ! -e "$CONFIG_DIR/config.toml" ] &&
+        [ ! -e "$CONFIG_DIR/.web-import.json" ] &&
+        [ "$(cat "$SETTINGS_FILE")" = '# current settings' ]
+)
+assert_ok "failed migration restores originally absent WEB files" "$?"
+
+if command -v openssl >/dev/null 2>&1; then
+    openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 \
+        -in "$tampered" -out "$tampered.enc" -pass pass:archive-test-password
+    result=$(printf 'archive-test-password\n' | backup_restore_encrypted "$tampered.enc" 2>&1)
+    [ "$?" -ne 0 ] && [[ "$result" == *'checksum mismatch'* ]]
+    assert_ok "encrypted restore propagates WEB checksum failure" "$?"
+fi
 
 (
     cp() {

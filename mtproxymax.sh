@@ -959,8 +959,7 @@ save_secrets() {
     local web_state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$web_state" ] || [ -L "$web_state" ]; then
         if ! (
-            exec 8>>"${CONFIG_DIR}/.config.lock" || exit 1
-            _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; exit 1; }
+            _lock_config_for_publish || exit 1
             _telemt_web_config check-native "$tmp" "$web_state" "${CONFIG_DIR}/config.toml" &&
                 mv "$tmp" "$SECRETS_FILE"
         ); then
@@ -1628,10 +1627,17 @@ TOML_EOF
     return "$result"
 }
 
+_WEB_RESTORE_LOCK_HELD=false
+
+_lock_config_for_publish() {
+    [ "$_WEB_RESTORE_LOCK_HELD" != true ] || return 0
+    exec 8>>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+}
+
 _publish_primary_telemt_config() (
     umask 077
-    exec 8>"${CONFIG_DIR}/.config.lock" || return 1
-    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    _lock_config_for_publish || return 1
     local candidate="$1" dest="$2" state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$state" ] || [ -L "$state" ]; then
         chmod 600 "$candidate" || return 1
@@ -4344,7 +4350,7 @@ _stage_archive_files() {
         _telemt_web_config check-native "$secrets" "$stage/web_state/.web-import.json" \
             "$stage/web_state/config.toml" || return 1
         printf '1\n' > "$stage/web_state/VERSION" || return 1
-        (cd "$stage" && sha256sum -- "${members[@]}" > web_state/SHA256SUMS) || return 1
+        (cd "$stage" && sha256sum -b -- "${members[@]}" > web_state/SHA256SUMS) || return 1
     fi
     for file in "${MIGRATION_FILES[@]}" "${INSTALL_DIR}/connection.log" "$@"; do
         [ "$file" != "$SECRETS_FILE" ] && [ -e "$file" ] || continue
@@ -4373,11 +4379,257 @@ migrate_export() (
     log_success "Exported configuration to ${out}"
 )
 
+_extract_verified_web_archive() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_error "WEB archive restore requires python3."
+        return 1
+    fi
+
+    python3 -I - "$@" <<'PYWEB'
+import hashlib
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path, PurePosixPath
+
+
+def extract(archive, stage, secret_name):
+    with tarfile.open(archive, "r:gz") as source:
+        entries = {}
+        for member in source:
+            path = PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or "\\" in member.name or ":" in member.name:
+                raise ValueError("Invalid archive path.")
+            if not path.parts and member.isdir():
+                continue
+            if not path.parts or path in entries or not (member.isdir() or member.isfile()):
+                raise ValueError("WEB archive has a duplicate or unsupported entry.")
+            entries[path] = member
+
+        web = PurePosixPath("web_state")
+        version = web / "VERSION"
+        manifest = web / "SHA256SUMS"
+        required = {web / ".web-import.json", web / "config.toml"}
+        secrets = PurePosixPath(secret_name)
+        if secrets in entries:
+            required.add(secrets)
+        if any(path not in entries or not entries[path].isfile()
+               for path in required | {version, manifest}):
+            raise ValueError("WEB archive is incomplete or predates checksum support.")
+        if source.extractfile(entries[version]).read(16) != b"1\n":
+            raise ValueError("Unsupported WEB archive version.")
+
+        checksums = {}
+        lines = source.extractfile(entries[manifest]).read(8193)
+        if len(lines) > 8192:
+            raise ValueError("Invalid WEB checksum manifest.")
+        for line in lines.decode("utf-8").splitlines():
+            match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+            if match is None:
+                raise ValueError("Invalid WEB checksum manifest.")
+            path = PurePosixPath(match[2])
+            if path in checksums or str(path) != match[2]:
+                raise ValueError("Invalid WEB checksum manifest.")
+            checksums[path] = match[1]
+        if checksums.keys() != required:
+            raise ValueError("WEB checksum manifest does not match the archive.")
+
+        directories = []
+        for path, member in entries.items():
+            dest = stage.joinpath(*path.parts)
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                directories.append((dest, member.mode & 0o777))
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with source.extractfile(member) as content, dest.open("xb") as output:
+                if path not in checksums:
+                    shutil.copyfileobj(content, output)
+                else:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: content.read(1024 * 1024), b""):
+                        output.write(block)
+                        digest.update(block)
+                    if digest.hexdigest() != checksums[path]:
+                        raise ValueError("WEB archive checksum mismatch.")
+            if path not in required and web not in path.parents:
+                dest.chmod(member.mode & 0o777)
+        for directory, mode in sorted(directories, key=lambda entry: -len(entry[0].parts)):
+            directory.chmod(mode)
+
+
+try:
+    extract(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+except ValueError as error:
+    sys.exit(str(error))
+except (OSError, EOFError, tarfile.TarError):
+    sys.exit("Cannot read or stage the WEB archive.")
+PYWEB
+}
+
+_write_web_restore_entry() {
+    local source="$1" target="$2" merge_dirs="$3"
+    if [ ! -e "$source" ]; then
+        [ ! -e "$target" ] || rm -rf -- "$target"
+    elif [ -d "$source" ]; then
+        if [ "$merge_dirs" != true ]; then
+            rm -rf -- "$target" || return 1
+        fi
+        mkdir -p -- "$target" && cp -pR -- "$source/." "$target/"
+    elif [ "$target" = "${CONFIG_DIR}/config.toml" ] && [ -f "$target" ]; then
+        # A file bind mount keeps its old inode even after the host replaces it.
+        cat "$source" > "$target"
+    else
+        cp -p -- "$source" "$target"
+    fi
+}
+
+_apply_web_archive() (
+    umask 077
+    local stage="$1" mode="$2" recovery target source i
+    local -a targets=() sources=()
+    local _WEB_RESTORE_LOCK_HELD=true
+    local merge_dirs=false was_running=false activating=false failed=false recovered=true
+    [ "$mode" != restore ] || merge_dirs=true
+    mkdir -p -- "$CONFIG_DIR" "$BACKUP_DIR" || return 1
+    exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 7 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+
+    for target in "${MIGRATION_FILES[@]}" "$SECRETS_FILE" "${INSTALL_DIR}/connection.log"; do
+        source="$stage/$(basename "$target")"
+        if [ "$target" = "$SECRETS_FILE" ]; then
+            continue
+        fi
+        [ -e "$source" ] || continue
+        [ -f "$source" ] || { log_error "Expected a file in the WEB archive."; return 1; }
+        targets+=("$target")
+        sources+=("$source")
+    done
+    for target in "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
+        source="$stage/$(basename "$target")"
+        [ -e "$source" ] || continue
+        [ -d "$source" ] || { log_error "Expected a directory in the WEB archive."; return 1; }
+        targets+=("$target")
+        sources+=("$source")
+    done
+    targets+=("$SECRETS_FILE" "${CONFIG_DIR}/.web-import.json" "${CONFIG_DIR}/config.toml")
+    sources+=("$stage/$(basename "$SECRETS_FILE")" "$stage/web_state/.web-import.json" "$stage/web_state/config.toml")
+
+    recovery=$(mktemp -d "${BACKUP_DIR}/.web-restore.XXXXXX") || return 1
+    for i in "${!targets[@]}"; do
+        target="${targets[i]}"
+        source="${sources[i]}"
+        if [ -L "$target" ] || { [ -e "$target" ] && {
+            { [ -d "$source" ] && [ ! -d "$target" ]; } ||
+            { [ ! -d "$source" ] && [ ! -f "$target" ]; }
+        }; }; then
+            log_error "Unexpected destination type for $(basename "$target")."
+            rm -rf -- "$recovery"
+            return 1
+        fi
+        if ! { [ ! -e "$target" ] || cp -pR -- "$target" "$recovery/$i"; } ||
+           ! printf '%s %q\n' "$i" "$target" >> "$recovery/paths"; then
+            log_error "Could not back up the current WEB configuration before applying the archive."
+            rm -rf -- "$recovery"
+            return 1
+        fi
+    done
+
+    log_info "Current configuration saved in $recovery for rollback."
+    if [ "$mode" = migrate ] && is_proxy_running; then
+        was_running=true
+    fi
+    local last_written=-1
+    for i in "${!targets[@]}"; do
+        last_written="$i"
+        if ! _write_web_restore_entry "${sources[i]}" "${targets[i]}" "$merge_dirs"; then
+            failed=true
+            break
+        fi
+    done
+    if [ "$failed" = false ] && [ "$mode" = migrate ]; then
+        activating=true
+        load_settings
+        load_secrets
+        if [ "$was_running" = true ]; then
+            restart_proxy_container && is_proxy_running &&
+                _engine_config_in_sync "${CONFIG_DIR}/config.toml" "$CONTAINER_NAME" || failed=true
+        else
+            reload_proxy_config || failed=true
+        fi
+    fi
+
+    if [ "$failed" = false ]; then
+        rm -rf -- "$recovery"
+        return 0
+    fi
+
+    for ((i = last_written; i >= 0; i--)); do
+        _write_web_restore_entry "$recovery/$i" "${targets[i]}" false || recovered=false
+    done
+    if [ "$recovered" = true ] && [ "$activating" = true ] && [ "$was_running" = true ]; then
+        load_settings
+        load_secrets
+        restart_proxy_container --keep-primary-config && is_proxy_running &&
+            _engine_config_in_sync "${CONFIG_DIR}/config.toml" "$CONTAINER_NAME" || recovered=false
+    fi
+    if [ "$recovered" = true ]; then
+        rm -rf -- "$recovery"
+        log_error "WEB archive could not be applied. Previous configuration restored."
+    else
+        log_error "WEB rollback did not complete. Recovery files are in $recovery."
+    fi
+    return 1
+)
+
+_restore_archived_web() (
+    umask 077
+    set -o pipefail
+    local file="$1" mode="$2" has_web tmp secret_name staged_secrets
+    has_web=$(tar -tzf "$file" | awk '{
+        path = $0
+        while (sub(/^[.]\/+/, "", path)) {}
+        if (path ~ /^web_state(\/|$)/) found = 1
+    } END { print found + 0 }') || { log_error "Invalid backup archive."; return 1; }
+
+    if [ "$has_web" -eq 0 ]; then
+        if [ -e "${CONFIG_DIR}/.web-import.json" ] || [ -L "${CONFIG_DIR}/.web-import.json" ]; then
+            log_error "This archive has no WEB state. Current WEB configuration was preserved."
+            return 1
+        fi
+        return 2
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        log_error "WEB restore requires flock to protect the configuration."
+        return 1
+    fi
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    mkdir "$tmp/archive" || return 1
+    secret_name=$(basename "$SECRETS_FILE")
+    _extract_verified_web_archive "$file" "$tmp/archive" "$secret_name" || return 1
+    staged_secrets="$tmp/archive/$secret_name"
+    if [ ! -f "$staged_secrets" ]; then
+        staged_secrets="$tmp/empty-secrets"
+        : > "$staged_secrets" || return 1
+    fi
+    _telemt_web_config check-native "$staged_secrets" "$tmp/archive/web_state/.web-import.json" \
+        "$tmp/archive/web_state/config.toml" || return 1
+    _apply_web_archive "$tmp/archive" "$mode" || return 1
+    log_success "WEB configuration restored from $file"
+    [ "$mode" != restore ] || log_info "Run 'mtproxymax restart' to apply changes"
+)
+
 migrate_import() {
     check_root
     local file="$1"
     [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz>"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
+
+    local web_rc=0
+    _restore_archived_web "$file" migrate || web_rc=$?
+    [ "$web_rc" -eq 2 ] || return "$web_rc"
 
     # Backup current state before overwriting
     local backup_before="${BACKUP_DIR}/pre-migrate-$(date +%s).tar.gz"
@@ -4401,17 +4653,6 @@ migrate_import() {
     [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
     [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
     [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
-    if [ -f "${tmp}/web_state/.web-import.json" ]; then
-        mkdir -p "$CONFIG_DIR"
-        cp -p "${tmp}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json" && restored=$((restored + 1))
-        if [ -f "${tmp}/web_state/config.toml" ]; then
-            if [ -f "${CONFIG_DIR}/config.toml" ]; then
-                cat "${tmp}/web_state/config.toml" > "${CONFIG_DIR}/config.toml" && restored=$((restored + 1))
-            else
-                cp -p "${tmp}/web_state/config.toml" "${CONFIG_DIR}/config.toml" && restored=$((restored + 1))
-            fi
-        fi
-    fi
 
     rm -rf "$tmp"
     load_settings
@@ -4487,8 +4728,10 @@ backup_restore_encrypted() {
     MTPMXPW="$pw" openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in "$file" -out "$plain" -pass env:MTPMXPW 2>/dev/null || _rc=1
     unset pw MTPMXPW
     if [ "$_rc" -eq 0 ]; then
-        migrate_import "$plain"
+        local import_rc=0
+        migrate_import "$plain" || import_rc=$?
         rm -f "$plain"
+        return "$import_rc"
     else
         log_error "Decryption failed (wrong password?)"
         rm -f "$plain"
@@ -9699,14 +9942,15 @@ run_proxy_container() {
         return 1
     }
 
-    # Ensure we have at least one secret
-    if [ ${#SECRETS_LABELS[@]} -eq 0 ]; then
-        log_info "No secrets configured, generating default..."
-        secret_add "default"
+    if [ "${1:-}" = --keep-primary-config ]; then
+        [ -s "${CONFIG_DIR}/config.toml" ] || return 1
+    else
+        if [ ${#SECRETS_LABELS[@]} -eq 0 ]; then
+            log_info "No secrets configured, generating default..."
+            secret_add "default"
+        fi
+        generate_telemt_config || return 1
     fi
-
-    # Generate config
-    generate_telemt_config || return 1
 
     # Check port availability
     if ! is_port_available "$PROXY_PORT"; then
@@ -9924,7 +10168,7 @@ start_proxy_container() {
 restart_proxy_container() {
     stop_proxy_container 2>/dev/null || true
     docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-    run_proxy_container
+    run_proxy_container "$@" || return 1
     _start_all_instances 2>/dev/null
     apply_firewall_rules 2>/dev/null || true
     speed_limit_apply 2>/dev/null || true
@@ -18799,6 +19043,10 @@ restore_backup() {
     local confirm; read -r confirm
     [[ "$confirm" =~ ^[yY] ]] || { log_info "Restore cancelled"; return 0; }
 
+    local web_rc=0
+    _restore_archived_web "$backup_file" restore || web_rc=$?
+    [ "$web_rc" -eq 2 ] || return "$web_rc"
+
     # Create backup of current state first
     log_info "Backing up current state..."
     create_backup &>/dev/null
@@ -18806,18 +19054,6 @@ restore_backup() {
     # Extract
     tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null
     chmod 600 "${SECRETS_FILE}" 2>/dev/null
-    if [ -d "${INSTALL_DIR}/web_state" ]; then
-        mkdir -p "$CONFIG_DIR"
-        [ -f "${INSTALL_DIR}/web_state/.web-import.json" ] && { cp -p "${INSTALL_DIR}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json"; }
-        if [ -f "${INSTALL_DIR}/web_state/config.toml" ]; then
-            if [ -f "${CONFIG_DIR}/config.toml" ]; then
-                cat "${INSTALL_DIR}/web_state/config.toml" > "${CONFIG_DIR}/config.toml"
-            else
-                cp -p "${INSTALL_DIR}/web_state/config.toml" "${CONFIG_DIR}/config.toml"
-            fi
-        fi
-        rm -rf "${INSTALL_DIR}/web_state"
-    fi
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
