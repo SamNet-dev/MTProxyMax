@@ -1,0 +1,202 @@
+#!/bin/bash
+# Regression tests for WEB state preservation in backup/migrate and web bash completion.
+set -o pipefail
+
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || \
+   { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
+    echo "SKIP: bash 4.2+ required (got ${BASH_VERSION:-unknown})" >&2
+    exit 0
+fi
+
+TEST_TMPDIR=$(mktemp -d)
+INSTALL_DIR="$TEST_TMPDIR/install"
+mkdir -p "$INSTALL_DIR"
+
+MTPROXYMAX_SOURCE_ONLY=true source "$(dirname "$0")/../mtproxymax.sh"
+set +e
+trap 'rm -rf "$TEST_TMPDIR"' EXIT
+
+# Redirect all mutable state paths into the temp harness.
+INSTALL_DIR="$TEST_TMPDIR/install"
+CONFIG_DIR="$TEST_TMPDIR/custom_config"
+SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
+SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
+STATS_DIR="${INSTALL_DIR}/relay_stats"
+BACKUP_DIR="${INSTALL_DIR}/backups"
+SSL_DIR="${INSTALL_DIR}/ssl"
+FLEET_DATA_DIR="${INSTALL_DIR}/fleet_data"
+MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE")
+
+mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$BACKUP_DIR"
+
+# Stub host/runtime dependencies.
+check_root() { :; }
+load_settings() { :; }
+load_secrets() { :; }
+is_proxy_running() { return 1; }
+reload_proxy_config() { :; }
+restart_proxy_container() { :; }
+backup_cloud_push() { :; }
+log_info() { :; }
+log_success() { :; }
+
+TESTS_RUN=0
+TESTS_FAILED=0
+
+assert_ok() {
+    local name="$1" rc="$2"
+    TESTS_RUN=$((TESTS_RUN + 1))
+    if [ "$rc" -eq 0 ]; then
+        printf '  PASS  %s\n' "$name"
+    else
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"
+    fi
+}
+
+assert_eq() {
+    local name="$1" want="$2" got="$3"
+    TESTS_RUN=$((TESTS_RUN + 1))
+    if [ "$want" = "$got" ]; then
+        printf '  PASS  %s\n' "$name"
+    else
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        printf '  FAIL  %s (want=%q got=%q)\n' "$name" "$want" "$got"
+    fi
+}
+
+assert_contains() {
+    local name="$1" haystack="$2" needle="$3"
+    TESTS_RUN=$((TESTS_RUN + 1))
+    case " $haystack " in
+        *" $needle "*)
+            printf '  PASS  %s\n' "$name"
+            ;;
+        *)
+            TESTS_FAILED=$((TESTS_FAILED + 1))
+            printf '  FAIL  %s (missing %q in %q)\n' "$name" "$needle" "$haystack"
+            ;;
+    esac
+}
+
+echo "WEB backup, migration, and completion tests"
+
+printf 'PORT=443\nDOMAIN="example.com"\n' > "$SETTINGS_FILE"
+printf 'alice=0123456789abcdef0123456789abcdef\n' > "$SECRETS_FILE"
+
+# ── Test 1: Native-only backup omits web_state ──
+native_backup=$(create_backup | tail -n 1)
+assert_ok "native create_backup succeeds" "$([ -f "$native_backup" ] && echo 0 || echo 1)"
+native_tar_list=$(tar tzf "$native_backup" 2>/dev/null)
+case "$native_tar_list" in
+    *web_state*) native_has_web=1 ;;
+    *) native_has_web=0 ;;
+esac
+assert_ok "native backup omits web_state directory" "$native_has_web"
+
+# ── Test 2: WEB backup captures and restores .web-import.json + config.toml ──
+cat > "${CONFIG_DIR}/.web-import.json" <<'EOF'
+{"schema_version":1,"mode":"imported","endpoints":[{"host":"proxy.example.com","port":8443}]}
+EOF
+chmod 600 "${CONFIG_DIR}/.web-import.json"
+
+cat > "${CONFIG_DIR}/config.toml" <<'EOF'
+[web]
+enabled = true
+[web.users.webuser]
+secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+chmod 640 "${CONFIG_DIR}/config.toml"
+
+orig_import_json=$(cat "${CONFIG_DIR}/.web-import.json")
+orig_config_toml=$(cat "${CONFIG_DIR}/config.toml")
+orig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
+
+sleep 1
+web_backup=$(create_backup | tail -n 1)
+assert_ok "web create_backup succeeds" "$([ -f "$web_backup" ] && echo 0 || echo 1)"
+assert_ok "web_state staging dir cleaned up after backup" "$([ ! -e "${INSTALL_DIR}/web_state" ] && echo 0 || echo 1)"
+
+web_tar_list=$(tar tzf "$web_backup" 2>/dev/null)
+case "$web_tar_list" in
+    *"web_state/.web-import.json"*) has_meta=0 ;;
+    *) has_meta=1 ;;
+esac
+case "$web_tar_list" in
+    *"web_state/config.toml"*) has_toml=0 ;;
+    *) has_toml=1 ;;
+esac
+assert_ok "web backup archives .web-import.json" "$has_meta"
+assert_ok "web backup archives config.toml" "$has_toml"
+
+printf '{"corrupted":true}\n' > "${CONFIG_DIR}/.web-import.json"
+printf '# overwritten\n' > "${CONFIG_DIR}/config.toml"
+
+printf 'y\n' | restore_backup "$web_backup" >/dev/null
+assert_ok "restore_backup cleans up web_state staging dir" "$([ ! -e "${INSTALL_DIR}/web_state" ] && echo 0 || echo 1)"
+assert_eq "restore_backup restores .web-import.json" "$orig_import_json" "$(cat "${CONFIG_DIR}/.web-import.json")"
+assert_eq "restore_backup restores config.toml" "$orig_config_toml" "$(cat "${CONFIG_DIR}/config.toml")"
+
+if [ -n "$orig_inode" ]; then
+    restored_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
+    assert_eq "restore_backup preserves existing config.toml inode" "$orig_inode" "$restored_inode"
+fi
+
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        import_mode=$(stat -c '%a' "${CONFIG_DIR}/.web-import.json" 2>/dev/null || echo "")
+        assert_eq "restore_backup enforces 0600 on .web-import.json" "600" "$import_mode"
+        ;;
+esac
+
+# ── Test 3: migrate_export and migrate_import preserve WEB state ──
+migrate_archive="${TEST_TMPDIR}/migrate-web.tar.gz"
+migrate_export "$migrate_archive" >/dev/null
+assert_ok "migrate_export succeeds" "$([ -f "$migrate_archive" ] && echo 0 || echo 1)"
+
+migrate_list=$(tar tzf "$migrate_archive" 2>/dev/null)
+case "$migrate_list" in
+    *"web_state/.web-import.json"*) mig_has_meta=0 ;;
+    *) mig_has_meta=1 ;;
+esac
+case "$migrate_list" in
+    *"web_state/config.toml"*) mig_has_toml=0 ;;
+    *) mig_has_toml=1 ;;
+esac
+assert_ok "migrate_export archives .web-import.json" "$mig_has_meta"
+assert_ok "migrate_export archives config.toml" "$mig_has_toml"
+
+printf '{"wiped":true}\n' > "${CONFIG_DIR}/.web-import.json"
+printf '# wiped\n' > "${CONFIG_DIR}/config.toml"
+pre_mig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
+
+migrate_import "$migrate_archive" >/dev/null
+assert_eq "migrate_import restores .web-import.json" "$orig_import_json" "$(cat "${CONFIG_DIR}/.web-import.json")"
+assert_eq "migrate_import restores config.toml" "$orig_config_toml" "$(cat "${CONFIG_DIR}/config.toml")"
+
+if [ -n "$pre_mig_inode" ]; then
+    post_mig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
+    assert_eq "migrate_import preserves existing config.toml inode" "$pre_mig_inode" "$post_mig_inode"
+fi
+
+# ── Test 4: Bash completion includes web command and subcommands ──
+comp_script=$(emit_completion)
+eval "$comp_script"
+
+COMP_WORDS=(mtproxymax w)
+COMP_CWORD=1
+COMPREPLY=()
+_mtproxymax_completion
+assert_contains "completion suggests web top-level command" "${COMPREPLY[*]}" "web"
+
+COMP_WORDS=(mtproxymax web "")
+COMP_CWORD=2
+COMPREPLY=()
+_mtproxymax_completion
+for sub in status import prepare users add link info setlimit enable disable rotate remove; do
+    assert_contains "completion suggests web subcommand '$sub'" "${COMPREPLY[*]}" "$sub"
+done
+
+printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
+[ "$TESTS_FAILED" -eq 0 ]

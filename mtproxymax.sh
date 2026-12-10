@@ -4262,6 +4262,11 @@ migrate_export() {
     [ -d "$FLEET_DATA_DIR" ] && cp -r "$FLEET_DATA_DIR" "$tmp/" 2>/dev/null
     [ -d "$STATS_DIR" ] && cp -r "$STATS_DIR" "$tmp/" 2>/dev/null
     [ -f "${INSTALL_DIR}/connection.log" ] && cp "${INSTALL_DIR}/connection.log" "$tmp/" 2>/dev/null
+    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+        mkdir -p "$tmp/web_state"
+        cp -p "${CONFIG_DIR}/.web-import.json" "$tmp/web_state/.web-import.json" 2>/dev/null && count=$((count + 1))
+        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "$tmp/web_state/config.toml" 2>/dev/null && count=$((count + 1))
+    fi
     echo "v${VERSION}" > "$tmp/MIGRATE_VERSION"
     tar -czf "$out" -C "$tmp" . 2>/dev/null && log_success "Exported ${count} file(s) to ${out}" || { log_error "Export failed"; rm -rf "$tmp"; return 1; }
     rm -rf "$tmp"
@@ -4296,6 +4301,17 @@ migrate_import() {
     [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
     [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
     [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
+    if [ -f "${tmp}/web_state/.web-import.json" ]; then
+        mkdir -p "$CONFIG_DIR"
+        cp -p "${tmp}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json" && restored=$((restored + 1))
+        if [ -f "${tmp}/web_state/config.toml" ]; then
+            if [ -f "${CONFIG_DIR}/config.toml" ]; then
+                cat "${tmp}/web_state/config.toml" > "${CONFIG_DIR}/config.toml" && restored=$((restored + 1))
+            else
+                cp -p "${tmp}/web_state/config.toml" "${CONFIG_DIR}/config.toml" && restored=$((restored + 1))
+            fi
+        fi
+    fi
 
     rm -rf "$tmp"
     load_settings
@@ -5007,7 +5023,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources web"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -5115,6 +5131,9 @@ _mtproxymax_completion() {
             ;;
         ddns)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup update status disable" -- "${cur}") )
+            ;;
+        web)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare users add link info setlimit enable disable rotate remove" -- "${cur}") )
             ;;
     esac
     return 0
@@ -17543,10 +17562,18 @@ create_backup() {
     [ -d "$STATS_DIR" ] && files+=("relay_stats")
     [ -d "$FLEET_DATA_DIR" ] && files+=("fleet_data")
     [ -d "$SSL_DIR" ] && files+=("ssl")
+    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+        mkdir -p "${INSTALL_DIR}/web_state"
+        cp -p "${CONFIG_DIR}/.web-import.json" "${INSTALL_DIR}/web_state/.web-import.json" 2>/dev/null
+        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "${INSTALL_DIR}/web_state/config.toml" 2>/dev/null
+        files+=("web_state")
+    fi
 
     tar czf "$backup_file" -C "$INSTALL_DIR" --exclude='*.lock' "${files[@]}" 2>/dev/null
+    local tar_rc=$?
+    rm -rf "${INSTALL_DIR}/backup_meta.txt" "${INSTALL_DIR}/web_state"
+    [ "$tar_rc" -eq 0 ] || { rm -f "$backup_file"; log_error "Backup creation failed"; return 1; }
     chmod 600 "$backup_file"
-    rm -f "${INSTALL_DIR}/backup_meta.txt"
 
     log_success "Backup created: ${backup_file}"
     backup_cloud_push "$backup_file" 2>/dev/null || true
@@ -17584,6 +17611,18 @@ restore_backup() {
     # Extract
     tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null
     chmod 600 "${SECRETS_FILE}" 2>/dev/null
+    if [ -d "${INSTALL_DIR}/web_state" ]; then
+        mkdir -p "$CONFIG_DIR"
+        [ -f "${INSTALL_DIR}/web_state/.web-import.json" ] && { cp -p "${INSTALL_DIR}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json"; }
+        if [ -f "${INSTALL_DIR}/web_state/config.toml" ]; then
+            if [ -f "${CONFIG_DIR}/config.toml" ]; then
+                cat "${INSTALL_DIR}/web_state/config.toml" > "${CONFIG_DIR}/config.toml"
+            else
+                cp -p "${INSTALL_DIR}/web_state/config.toml" "${CONFIG_DIR}/config.toml"
+            fi
+        fi
+        rm -rf "${INSTALL_DIR}/web_state"
+    fi
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
