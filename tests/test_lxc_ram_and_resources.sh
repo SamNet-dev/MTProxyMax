@@ -23,6 +23,7 @@ PROXY_RUNNING=false
 is_proxy_running() {
     [ "$PROXY_RUNNING" = "true" ]
 }
+check_root() { :; }
 
 assert_eq() {
     local name="$1" want="$2" got="$3"

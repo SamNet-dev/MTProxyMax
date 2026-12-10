@@ -167,7 +167,7 @@ for _role in superadmin reseller operator; do
         assert_ok "role=$_role view=$_v no row exceeds 8 buttons" "$_wide"
 
         # The body must fit one message (the chunker is tested separately).
-        _body=$(printf '%s' "$_out" | head -n -1)
+        _body=$(printf '%s' "$_out" | sed '$d')
         assert_ok "role=$_role view=$_v body fits one message" \
             "$([ "${#_body}" -le 4096 ] && echo 0 || echo 1)"
     done

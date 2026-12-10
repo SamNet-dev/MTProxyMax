@@ -40,6 +40,7 @@ if run_engine_update; then
 fi
 
 test "$restarted" -eq 0
+printf '  PASS  engine update aborts without restarting proxy on build failure\n'
 
 # Case 2: build_telemt_image succeeds -> restarts proxy safely
 build_telemt_image() { return 0; }
@@ -49,5 +50,6 @@ if ! run_engine_update; then
 fi
 
 test "$restarted" -eq 1
+printf '  PASS  engine update restarts proxy cleanly on build success\n'
 
 echo "PASS: engine update safely preserves running proxy on build failure"

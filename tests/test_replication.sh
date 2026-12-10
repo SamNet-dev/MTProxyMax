@@ -83,183 +83,19 @@ assert_false() {
 contains() { [[ "$1" == *"$2"* ]]; }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# MINIMAL STUBS — exact copies of only the code we need from mtproxymax.sh
-# so we never need to source the full 8200-line script.
+# Source real production code from mtproxymax.sh instead of drifted copies
 # ─────────────────────────────────────────────────────────────────────────────
 
-VERSION="1.0.3"
+MTPROXYMAX_SOURCE_ONLY=true source "$(dirname "${BASH_SOURCE[0]}")/../mtproxymax.sh"
+set +e
 
-# Temp-file helper (mirrors Section 1 _mktemp, but isolated to TEST_TMPDIR)
-declare -a _TEMP_FILES=()
-_cleanup_test_temps() {
-    local f
-    for f in "${_TEMP_FILES[@]+"${_TEMP_FILES[@]}"}"; do
-        rm -f "$f" 2>/dev/null
-    done
-}
-
-_mktemp() {
-    local dir="${1:-${INSTALL_DIR}}"
-    local tmp
-    tmp=$(mktemp "${dir}/.mtproxymax.XXXXXX") || return 1
-    chmod 600 "$tmp"
-    _TEMP_FILES+=("$tmp")
-    echo "$tmp"
-}
-
-# Logging stubs — capture output for assertions, suppress visual decoration
+# Logging overrides — capture messages for assertions, suppress visual decoration
 _LAST_ERROR=""
 _LAST_SUCCESS=""
 log_error()   { _LAST_ERROR="$1";   printf "  [ERR] %s\n" "$1" >&2; }
 log_success() { _LAST_SUCCESS="$1"; }
 log_info()    { :; }
 log_warn()    { :; }
-
-# ── Replication arrays (Section 14b) ─────────────────────────────────────────
-declare -a REPL_HOSTS=()
-declare -a REPL_PORTS=()
-declare -a REPL_LABELS=()
-declare -a REPL_ENABLED=()
-declare -a REPL_LAST_SYNC=()
-declare -a REPL_STATUS=()
-
-# save_replication — exact copy of Section 14b
-save_replication() {
-    mkdir -p "$INSTALL_DIR"
-    local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
-
-    {
-        echo "# MTProxyMax Replication Slaves — v${VERSION}"
-        echo "# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS"
-        echo "# DO NOT EDIT MANUALLY — use 'mtproxymax replication' commands"
-        local i
-        for i in "${!REPL_HOSTS[@]}"; do
-            echo "${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"
-        done
-    } > "$tmp"
-
-    chmod 600 "$tmp"
-    mv "$tmp" "$REPLICATION_FILE"
-}
-
-# load_replication — exact copy of Section 14b
-load_replication() {
-    REPL_HOSTS=()
-    REPL_PORTS=()
-    REPL_LABELS=()
-    REPL_ENABLED=()
-    REPL_LAST_SYNC=()
-    REPL_STATUS=()
-
-    [ -f "$REPLICATION_FILE" ] || return 0
-
-    while IFS='|' read -r _rl_h _rl_p _rl_l _rl_e _rl_ls _rl_st; do
-        [[ "$_rl_h" =~ ^[[:space:]]*# ]] && continue
-        [[ "$_rl_h" =~ ^[[:space:]]*$ ]] && continue
-        [[ "$_rl_h" =~ ^[a-zA-Z0-9._-]+$ ]] || continue
-        [[ "$_rl_p" =~ ^[0-9]+$ ]] && [ "$_rl_p" -ge 1 ] && [ "$_rl_p" -le 65535 ] || _rl_p=22
-        [ "$_rl_e" = "false" ] || _rl_e="true"
-        [[ "$_rl_ls" =~ ^[0-9]+$ ]] || _rl_ls=0
-        [[ "$_rl_st" =~ ^(ok|error|unknown)$ ]] || _rl_st="unknown"
-
-        REPL_HOSTS+=("$_rl_h")
-        REPL_PORTS+=("$_rl_p")
-        REPL_LABELS+=("${_rl_l:-$_rl_h}")
-        REPL_ENABLED+=("$_rl_e")
-        REPL_LAST_SYNC+=("$_rl_ls")
-        REPL_STATUS+=("$_rl_st")
-    done < "$REPLICATION_FILE"
-}
-
-# replication_add — exact copy of Section 14b
-replication_add() {
-    local host="${1:-}" port="${2:-22}" label="${3:-}"
-
-    if [ -z "$host" ]; then
-        log_error "Usage: replication add <host> [port] [label]"
-        return 1
-    fi
-
-    if [[ ! "$host" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-        log_error "Invalid host format. Use IP or FQDN (letters, digits, dots, hyphens only)"
-        return 1
-    fi
-
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-        log_error "Port must be 1-65535"
-        return 1
-    fi
-
-    load_replication
-    local i
-    for i in "${!REPL_HOSTS[@]}"; do
-        if [ "${REPL_HOSTS[$i]}" = "$host" ]; then
-            log_error "Slave '${host}' already registered"
-            return 1
-        fi
-    done
-
-    [ -z "$label" ] && label="$host"
-
-    REPL_HOSTS+=("$host")
-    REPL_PORTS+=("$port")
-    REPL_LABELS+=("$label")
-    REPL_ENABLED+=("true")
-    REPL_LAST_SYNC+=("0")
-    REPL_STATUS+=("unknown")
-
-    save_replication
-    log_success "Slave '${label}' (${host}:${port}) added"
-}
-
-# replication_remove — exact copy of Section 14b
-replication_remove() {
-    local target="${1:-}"
-
-    if [ -z "$target" ]; then
-        log_error "Usage: replication remove <host_or_label>"
-        return 1
-    fi
-
-    load_replication
-
-    local idx=-1 i
-    for i in "${!REPL_HOSTS[@]}"; do
-        if [ "${REPL_HOSTS[$i]}" = "$target" ] || [ "${REPL_LABELS[$i]}" = "$target" ]; then
-            idx=$i; break
-        fi
-    done
-
-    if [ $idx -eq -1 ]; then
-        log_error "Slave '${target}' not found"
-        return 1
-    fi
-
-    local label="${REPL_LABELS[$idx]}"
-    local new_hosts=() new_ports=() new_labels=() new_enabled=() new_last_sync=() new_status=()
-    for i in "${!REPL_HOSTS[@]}"; do
-        [ "$i" -eq "$idx" ] && continue
-        new_hosts+=("${REPL_HOSTS[$i]}")
-        new_ports+=("${REPL_PORTS[$i]}")
-        new_labels+=("${REPL_LABELS[$i]}")
-        new_enabled+=("${REPL_ENABLED[$i]}")
-        new_last_sync+=("${REPL_LAST_SYNC[$i]}")
-        new_status+=("${REPL_STATUS[$i]}")
-    done
-
-    REPL_HOSTS=("${new_hosts[@]+"${new_hosts[@]}"}")
-    REPL_PORTS=("${new_ports[@]+"${new_ports[@]}"}")
-    REPL_LABELS=("${new_labels[@]+"${new_labels[@]}"}")
-    REPL_ENABLED=("${new_enabled[@]+"${new_enabled[@]}"}")
-    REPL_LAST_SYNC=("${new_last_sync[@]+"${new_last_sync[@]}"}")
-    REPL_STATUS=("${new_status[@]+"${new_status[@]}"}")
-
-    save_replication
-    log_success "Slave '${label}' removed"
-}
-
-# ── Settings stubs (Section 5) — only the REPLICATION_* vars we care about ───
 
 REPLICATION_ENABLED="false"
 REPLICATION_ROLE="standalone"
@@ -271,152 +107,6 @@ REPLICATION_SSH_KEY_PATH="/opt/mtproxymax/.ssh/id_ed25519"
 REPLICATION_EXCLUDE="relay_stats,backups,connection.log,.ssh,mtproxymax-telegram.sh,mtproxymax-sync.sh"
 REPLICATION_RESTART_ON_CHANGE="true"
 REPLICATION_LOG="/var/log/mtproxymax-sync.log"
-
-# Remaining settings vars required by save_settings heredoc
-PROXY_PORT=443
-PROXY_METRICS_PORT=9090
-PROXY_DOMAIN="cloudflare.com"
-PROXY_CONCURRENCY=8192
-PROXY_CPUS=""
-PROXY_MEMORY=""
-CUSTOM_IP=""
-FAKE_CERT_LEN=2048
-PROXY_PROTOCOL="false"
-PROXY_PROTOCOL_TRUSTED_CIDRS=""
-AD_TAG=""
-GEOBLOCK_MODE="blacklist"
-BLOCKLIST_COUNTRIES=""
-MASKING_ENABLED="true"
-MASKING_HOST=""
-MASKING_PORT=443
-UNKNOWN_SNI_ACTION="mask"
-TELEGRAM_ENABLED="false"
-TELEGRAM_BOT_TOKEN=""
-TELEGRAM_CHAT_ID=""
-TELEGRAM_INTERVAL=6
-TELEGRAM_ALERTS_ENABLED="true"
-TELEGRAM_SERVER_LABEL="MTProxyMax"
-AUTO_UPDATE_ENABLED="true"
-
-# save_settings — exact copy of Section 5 (minus the flock/atomic detail which
-# is already handled by _mktemp + mv in the original)
-save_settings() {
-    mkdir -p "$INSTALL_DIR"
-
-    local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
-
-    cat > "$tmp" << SETTINGS_EOF
-# MTProxyMax Settings — v${VERSION}
-# Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
-# DO NOT EDIT MANUALLY — use 'mtproxymax' to change settings
-
-# Proxy Configuration
-PROXY_PORT='${PROXY_PORT}'
-PROXY_METRICS_PORT='${PROXY_METRICS_PORT}'
-PROXY_DOMAIN='${PROXY_DOMAIN}'
-PROXY_CONCURRENCY='${PROXY_CONCURRENCY}'
-PROXY_CPUS='${PROXY_CPUS}'
-PROXY_MEMORY='${PROXY_MEMORY}'
-CUSTOM_IP='${CUSTOM_IP}'
-FAKE_CERT_LEN='${FAKE_CERT_LEN}'
-PROXY_PROTOCOL='${PROXY_PROTOCOL}'
-PROXY_PROTOCOL_TRUSTED_CIDRS='${PROXY_PROTOCOL_TRUSTED_CIDRS}'
-
-# Ad-Tag (from @MTProxyBot)
-AD_TAG='${AD_TAG}'
-
-# Geo-Blocking
-GEOBLOCK_MODE='${GEOBLOCK_MODE}'
-BLOCKLIST_COUNTRIES='${BLOCKLIST_COUNTRIES}'
-
-# Traffic Masking
-MASKING_ENABLED='${MASKING_ENABLED}'
-MASKING_HOST='${MASKING_HOST}'
-MASKING_PORT='${MASKING_PORT}'
-UNKNOWN_SNI_ACTION='${UNKNOWN_SNI_ACTION}'
-
-# Telegram Integration
-TELEGRAM_ENABLED='${TELEGRAM_ENABLED}'
-TELEGRAM_BOT_TOKEN='${TELEGRAM_BOT_TOKEN}'
-TELEGRAM_CHAT_ID='${TELEGRAM_CHAT_ID}'
-TELEGRAM_INTERVAL='${TELEGRAM_INTERVAL}'
-TELEGRAM_ALERTS_ENABLED='${TELEGRAM_ALERTS_ENABLED}'
-TELEGRAM_SERVER_LABEL='${TELEGRAM_SERVER_LABEL}'
-
-# Auto-Update
-AUTO_UPDATE_ENABLED='${AUTO_UPDATE_ENABLED}'
-
-# Replication / HA
-REPLICATION_ENABLED='${REPLICATION_ENABLED}'
-REPLICATION_ROLE='${REPLICATION_ROLE}'
-REPLICATION_SYNC_INTERVAL='${REPLICATION_SYNC_INTERVAL}'
-REPLICATION_SSH_PORT='${REPLICATION_SSH_PORT}'
-REPLICATION_SSH_USER='${REPLICATION_SSH_USER}'
-REPLICATION_DELETE_EXTRA='${REPLICATION_DELETE_EXTRA}'
-REPLICATION_SSH_KEY_PATH='${REPLICATION_SSH_KEY_PATH}'
-REPLICATION_EXCLUDE='${REPLICATION_EXCLUDE}'
-REPLICATION_RESTART_ON_CHANGE='${REPLICATION_RESTART_ON_CHANGE}'
-REPLICATION_LOG='${REPLICATION_LOG}'
-SETTINGS_EOF
-
-    chmod 600 "$tmp"
-    mv "$tmp" "$SETTINGS_FILE"
-}
-
-# load_settings — exact copy of Section 5
-load_settings() {
-    [ -f "$SETTINGS_FILE" ] || return 0
-
-    while IFS= read -r line; do
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
-
-        if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\'([^\']*)\'$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
-        elif [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\"([^\"]*)\"$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
-        elif [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=([^[:space:]]*)$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
-        else
-            continue
-        fi
-
-        case "$key" in
-            PROXY_PORT|PROXY_METRICS_PORT|PROXY_DOMAIN|PROXY_CONCURRENCY|\
-            PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|FAKE_CERT_LEN|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|\
-            MASKING_ENABLED|MASKING_HOST|MASKING_PORT|UNKNOWN_SNI_ACTION|\
-            TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
-            TELEGRAM_INTERVAL|TELEGRAM_ALERTS_ENABLED|TELEGRAM_SERVER_LABEL|\
-            AUTO_UPDATE_ENABLED|\
-            REPLICATION_ENABLED|REPLICATION_ROLE|REPLICATION_SYNC_INTERVAL|\
-            REPLICATION_SSH_PORT|REPLICATION_SSH_USER|REPLICATION_DELETE_EXTRA|REPLICATION_SSH_KEY_PATH|REPLICATION_EXCLUDE|\
-            REPLICATION_RESTART_ON_CHANGE|REPLICATION_LOG)
-                printf -v "$key" '%s' "$val"
-                ;;
-        esac
-    done < "$SETTINGS_FILE"
-
-    # Post-load validation — exact copy from Section 5
-    [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_PORT" -ge 1 ] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
-    [[ "$PROXY_METRICS_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_METRICS_PORT" -ge 1 ] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
-    [[ "$MASKING_PORT" =~ ^[0-9]+$ ]] && [ "$MASKING_PORT" -ge 1 ] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
-    [[ "$UNKNOWN_SNI_ACTION" == "drop" ]] || UNKNOWN_SNI_ACTION="mask"
-    [[ "$FAKE_CERT_LEN" =~ ^[0-9]+$ ]] && [ "$FAKE_CERT_LEN" -ge 512 ] || FAKE_CERT_LEN=2048
-    [[ "$PROXY_CONCURRENCY" =~ ^[0-9]+$ ]] || PROXY_CONCURRENCY=8192
-    [[ "$PROXY_PROTOCOL" == "true" ]] || PROXY_PROTOCOL="false"
-    [[ "$GEOBLOCK_MODE" == "whitelist" ]] || GEOBLOCK_MODE="blacklist"
-    [[ "$TELEGRAM_INTERVAL" =~ ^[0-9]+$ ]] || TELEGRAM_INTERVAL=6
-    [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
-    # Replication validation
-    [[ "$REPLICATION_ROLE" =~ ^(standalone|master|slave)$ ]] || REPLICATION_ROLE="standalone"
-    [[ "$REPLICATION_SYNC_INTERVAL" =~ ^[0-9]+$ ]] && [ "$REPLICATION_SYNC_INTERVAL" -ge 10 ] || REPLICATION_SYNC_INTERVAL=60
-    [[ "$REPLICATION_SSH_PORT" =~ ^[0-9]+$ ]] && [ "$REPLICATION_SSH_PORT" -ge 1 ] && [ "$REPLICATION_SSH_PORT" -le 65535 ] || REPLICATION_SSH_PORT=22
-    [[ "$REPLICATION_SSH_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || REPLICATION_SSH_USER="root"
-    [[ "$REPLICATION_DELETE_EXTRA" == "false" ]] || REPLICATION_DELETE_EXTRA="true"
-    [[ "$REPLICATION_ENABLED" == "true" ]] || REPLICATION_ENABLED="false"
-    [[ "$REPLICATION_RESTART_ON_CHANGE" == "false" ]] || REPLICATION_RESTART_ON_CHANGE="true"
-}
 
 # Helper: wipe only the in-memory arrays (leave the file on disk untouched).
 # Use this after save_replication when you want to test that load_replication
@@ -764,7 +454,8 @@ assert_eq "4.1  REPLICATION_ROLE"             "$REPLICATION_ROLE"             "m
 assert_eq "4.1  REPLICATION_SYNC_INTERVAL"    "$REPLICATION_SYNC_INTERVAL"    "120"
 assert_eq "4.1  REPLICATION_SSH_PORT"         "$REPLICATION_SSH_PORT"         "2222"
 assert_eq "4.1  REPLICATION_SSH_KEY_PATH"     "$REPLICATION_SSH_KEY_PATH"     "/home/user/.ssh/id_ed25519"
-assert_eq "4.1  REPLICATION_EXCLUDE"          "$REPLICATION_EXCLUDE"          "backups,connection.log"
+assert_true "4.1  REPLICATION_EXCLUDE preserves value" contains "$REPLICATION_EXCLUDE" "backups,connection.log"
+assert_true "4.1  REPLICATION_EXCLUDE protects settings.conf" contains "$REPLICATION_EXCLUDE" "settings.conf"
 assert_eq "4.1  REPLICATION_SSH_USER"          "$REPLICATION_SSH_USER"          "syncuser"
 assert_eq "4.1  REPLICATION_DELETE_EXTRA"     "$REPLICATION_DELETE_EXTRA"     "false"
 assert_eq "4.1  REPLICATION_RESTART_ON_CHANGE" "$REPLICATION_RESTART_ON_CHANGE" "false"
@@ -994,6 +685,19 @@ save_settings
 _clear_settings_vars
 load_settings
 assert_eq "6.8  SSH port 65536 reset to 22" "$REPLICATION_SSH_PORT" "22"
+
+# 6.9  Leading dash and '..' in host or label are rejected
+_reset_replication
+replication_add "-oProxyCommand=evil" 22 "badhost" 2>/dev/null
+assert_eq "6.9a leading dash host rejected" "$?" "1"
+replication_add "10.0.0.1" 22 "../escape" 2>/dev/null
+assert_eq "6.9b label path traversal rejected" "$?" "1"
+
+# 6.10 Sync script honors INSTALL_DIR and excludes mtproxy/config.toml
+replication_generate_sync_script
+sync_body=$(cat "${INSTALL_DIR}/mtproxymax-sync.sh")
+assert_true "6.10a sync script uses configured INSTALL_DIR" contains "$sync_body" "INSTALL_DIR=\"${INSTALL_DIR}\""
+assert_true "6.10b sync script excludes mtproxy/config.toml" contains "$sync_body" "mtproxy/config.toml"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Final report

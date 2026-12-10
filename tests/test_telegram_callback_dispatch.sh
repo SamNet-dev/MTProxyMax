@@ -354,7 +354,7 @@ cap_leaks() {
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The server console and the template section: read-mostly views
             # mirroring admin-tier CLI verbs.
-            y:d|y:p|y:f|y:v|y:u|g|g:a|g:b|k|k:e|k:p|k:a|k:s|k:d|k:n)
+            y:d|y:p|y:f|y:v|y:u|g|g:a|g:b|k|k:e|k:p|k:a|k:s|k:d|k:n|c:tplset|c:tplnew|a:tpldel|c:tpldel)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The four verbs _process_cmd re-checks superadmin for inline:
             # /mp_remove, /mp_restart, /mp_update, /mp_lockdown.

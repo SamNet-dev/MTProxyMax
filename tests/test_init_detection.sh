@@ -17,6 +17,10 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
     echo "SKIP: bash 4+ required (got ${BASH_VERSION:-unknown})" >&2
     exit 0
 fi
+if [ -x /sbin/openrc-run ] || command -v rc-service >/dev/null 2>&1; then
+    echo "SKIP: OpenRC is installed on this host (systemd stub isolation requires non-OpenRC host)" >&2
+    exit 0
+fi
 
 TEST_TMPDIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'mtp_init_XXXXXX')
 

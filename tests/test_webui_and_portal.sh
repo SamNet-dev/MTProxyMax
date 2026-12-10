@@ -33,6 +33,7 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$PORTAL_WWW"
 get_public_ip() { echo "203.0.113.10"; }
 get_cached_ip() { echo "203.0.113.10"; }
 _qr_data_uri() { echo ""; }
+check_root() { :; }
 log_info() { :; }
 log_success() { :; }
 log_warn() { :; }
@@ -220,6 +221,57 @@ COMP_CWORD=2
 COMPREPLY=()
 _mtproxymax_completion
 assert_contains_text "completion webui includes token" " ${COMPREPLY[*]} " " token "
+
+# ── Test 7: Wave 3-5 security & serialization regressions ──
+# 7a. Portal JS SHA-256 matches _sha256_hex across multi-block inputs (zero-filled words[])
+if command -v node >/dev/null 2>&1; then
+    portal_generate >/dev/null
+    JS_SHA_CHECK=$(node -e '
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/function sha256Hex\(str\) \{[\s\S]*?\n\}/);
+eval(m[0]);
+const inputs = ["short", "x".repeat(56), "longtoken_".repeat(10)];
+process.stdout.write(inputs.map(s => sha256Hex(s)).join("\n"));
+' "${PORTAL_WWW}/index.html")
+    EXPECTED_SHAS=$(printf '%s\n%s\n%s' "$(_sha256_hex "short")" "$(_sha256_hex "$(printf 'x%.0s' {1..56})")" "$(_sha256_hex "$(printf 'longtoken_%.0s' {1..10})")")
+    assert_eq "portal JS sha256Hex matches shell _sha256_hex across block sizes" "$EXPECTED_SHAS" "$JS_SHA_CHECK"
+fi
+
+# 7b. Admin WebUI eliminates inline onclick XSS and escapes status JSON
+_webui_write_server
+WEBUI_PY=$(cat "${INSTALL_DIR}/webui_server.py")
+assert_not_contains_text "webui HTML removes inline onclick JS injection" "$WEBUI_PY" 'onclick="doAction'
+assert_contains_text "webui HTML uses delegated click handler" "$WEBUI_PY" "addEventListener('click'"
+
+# 7c. show_status_json produces valid JSON with special chars in domain/notes
+if command -v python3 >/dev/null 2>&1; then
+    PROXY_DOMAIN='bad"domain\test'
+    cat > "$SECRETS_FILE" <<EOF
+bob|${RAW_KEY}|2026-01-01|true|0|0|1000|0|note "with" \quotes||
+EOF
+    load_secrets
+    STATUS_JSON_OUT=$(show_status_json)
+    JSON_VALID=$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert d["domain"]=="bad\"domain\\test"; assert d["secrets"][0]["notes"]=="note \"with\" \\quotes"; print("ok")' <<< "$STATUS_JSON_OUT" 2>/dev/null || echo "bad")
+    assert_eq "show_status_json emits valid JSON with escaped domain/notes" "ok" "$JSON_VALID"
+fi
+
+# 7d. admin_remove deletes the last admin in admins.conf without failing grep -v
+ADMINS_FILE="${INSTALL_DIR}/admins.conf"
+printf '123456|reseller|Seller1|2026-01-01\n' > "$ADMINS_FILE"
+telegram_clear_commands() { :; }
+admin_remove "123456" >/dev/null
+assert_ok "admin_remove removes last entry cleanly" "$?"
+assert_eq "admins.conf is now empty" "0" "$(wc -l < "$ADMINS_FILE" | tr -d ' ')"
+
+# 7e. secret rotate --all --dry-run preserves existing keys
+cat > "$SECRETS_FILE" <<EOF
+alice|${RAW_KEY}|2026-01-01|true|0|0|0|0||
+EOF
+load_secrets
+secret_rotate_all "true" >/dev/null
+load_secrets
+assert_eq "secret_rotate_all dry-run keeps existing secret unchanged" "$RAW_KEY" "${SECRETS_KEYS[0]}"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

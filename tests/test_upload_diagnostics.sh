@@ -65,7 +65,7 @@ assert_contains "client-mss off recommendation present" "mtproxymax client-mss o
 
 # 3. CLI routing via cli_main upload-test
 CLIENT_MSS=""
-cli_out=$(run_upload_test 2>&1)
+cli_out=$(cli_main upload-test 2>&1)
 assert_contains "cli_main upload-test routes correctly" "UPLOAD MECHANISM DIAGNOSTICS" "$cli_out"
 
 # 4. Live metrics reporting when _fetch_metrics succeeds

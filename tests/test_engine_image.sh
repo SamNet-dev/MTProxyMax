@@ -113,4 +113,6 @@ if ! eval "$checkout_cmd"; then echo 'FAIL: checkout validation failed with full
 TELEMT_COMMIT="mismatch"
 if eval "$checkout_cmd"; then echo 'FAIL: mismatched commit accepted'; exit 1; fi
 
+printf '  PASS  engine image cache hit, exact pull, fallback build, and failure guards\n'
+printf '  PASS  dockerfile cargo failure propagation and POSIX checkout check\n'
 echo 'PASS: engine cache, exact pull, pinned fallback, source/force, build/tag failures, cargo failure propagation, posix commit check'

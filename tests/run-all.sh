@@ -118,10 +118,13 @@ for t in "${SELECTED[@]}"; do
         status="PASS"
         PASSED=$((PASSED + 1))
         printf 'PASS  %-40s %d/%d assertions  %ds\n' "$t" "$n_pass" "$((n_pass + n_fail))" "$elapsed"
-        # A green test that reported no assertions is worth flagging: it usually means
-        # the harness never ran, not that everything is fine.
+        # A green test that reported no assertions is a broken test harness.
         if [ "$n_pass" -eq 0 ]; then
-            printf '      ! no PASS lines reported — did the test actually run?\n'
+            status="FAIL"
+            PASSED=$((PASSED - 1))
+            FAILED=$((FAILED + 1))
+            FAILED_TESTS+=("$t (no PASS lines)")
+            printf '      ! no PASS lines reported — marking test as FAILED\n'
         fi
         # A quarantined test that now passes means the entry is stale. That is the way a
         # quarantine list rots: the upstream fix lands, the entry stays, and the suite
@@ -147,7 +150,9 @@ fi
 
 if [ "$QUARANTINED" -gt 0 ]; then
     printf '\nquarantined (known failures, NOT counted as passing — fix and remove from the list):\n'
-    printf '  - %s\n' "${QUARANTINE//,/ }"
+    for qname in ${QUARANTINE//,/ }; do
+        printf '  - %s\n' "$qname"
+    done
 fi
 
 if [ "$STALE_QUARANTINE" -gt 0 ]; then

@@ -33,6 +33,7 @@ if tune_set middle_proxy_nat_probe yes; then
     exit 1
 fi
 cmp "$test_root/before" "$_TUNE_FILE"
+printf '  PASS  ME NAT IP and probe validation rejects invalid values\n'
 
 # Read persisted values during config generation, including an instance destination.
 for destination in "$CONFIG_DIR/config.toml" "$CONFIG_DIR/instance.toml" "$CONFIG_DIR/config.toml"; do
@@ -44,9 +45,11 @@ for destination in "$CONFIG_DIR/config.toml" "$CONFIG_DIR/instance.toml" "$CONFI
         /^middle_proxy_nat_/ && section != "[general]" {exit 1}
     ' "$destination"
 done
+printf '  PASS  ME NAT persistence survives primary and instance regeneration\n'
 
 tune_clear middle_proxy_nat_ip
 tune_clear middle_proxy_nat_probe
 generate_telemt_config
 ! grep -q '^middle_proxy_nat_' "$CONFIG_DIR/config.toml"
+printf '  PASS  ME NAT settings can be cleared cleanly\n'
 echo 'PASS: ME NAT persistence, primary/instance regeneration, validation and clearing'

@@ -168,15 +168,14 @@ _body=$(report auto)
 assert_not_contains "a user below the quota threshold is not flagged" "80% quota" "$_body"
 
 # An expiry three days out must be counted; ten days out must not.
-_far=$(( NOW + 10 * 86400 ))
-_near=$(date -u -d "@$(( NOW + 2 * 86400 ))" '+%Y-%m-%d' 2>/dev/null)
-if [ -n "$_near" ]; then
-    printf 'alice|%032d|1700000000|true|0|0|0|%s||\n' 1 "$_near" > "$SECRETS_FILE"
-    _body=$(report auto)
-    assert_contains "a secret expiring within 3 days is flagged" "expiring within 3 days" "$_body"
-else
-    printf '  SKIP  expiry assertions (date -d unavailable)\n'
-fi
+_near=$(TZ=UTC0 printf '%(%Y-%m-%d)T' "$(( NOW + 2 * 86400 ))")
+_far=$(TZ=UTC0 printf '%(%Y-%m-%d)T' "$(( NOW + 10 * 86400 ))")
+printf 'alice|%032d|1700000000|true|0|0|0|%s||\n' 1 "$_near" > "$SECRETS_FILE"
+_body=$(report auto)
+assert_contains "a secret expiring within 3 days is flagged" "expiring within 3 days" "$_body"
+printf 'alice|%032d|1700000000|true|0|0|0|%s||\n' 1 "$_far" > "$SECRETS_FILE"
+_body=$(report auto)
+assert_not_contains "a secret expiring in 10 days is not flagged" "expiring within 3 days" "$_body"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
