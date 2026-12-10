@@ -12082,8 +12082,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         settings = read_settings(env["settings_file"])
         if parsed.path == "/api/summary":
-            r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", env["container"]], capture_output=True, text=True, check=False)
-            running = r.returncode == 0 and r.stdout.strip() == "true"
+            try:
+                r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", env["container"]], capture_output=True, text=True, check=False)
+                running = r.returncode == 0 and r.stdout.strip() == "true"
+            except OSError:
+                running = False
             self._send(200, json.dumps({
                 "version": env["version"],
                 "engine_version": settings.get("TELEMT_VERSION", "3.5.17"),
