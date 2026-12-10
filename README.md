@@ -1240,6 +1240,8 @@ sudo mtproxymax web remove <user>
 
 Rotation issues a new key for the same endpoint. Removal deletes the user's WEB profiles and access entry. The Telegram bot exposes these controls, links and QR codes in **Users → WEB** in the superadmin's private chat. The `mtproxymax traffic` report includes imported WEB users.
 
+With managed WEB state present, `backup` and `migrate export` validate and capture the import snapshot, the live Telemt configuration, and any native secret file together. WEB archives include SHA-256 checksums for these files. Install `flock` and a Python TOML reader (Python 3.11+ or `tomli`) for managed WEB backup. Archives contain active credentials and keys from the import snapshot.
+
 </details>
 
 <details>

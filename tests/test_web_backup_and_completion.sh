@@ -82,7 +82,7 @@ assert_contains() {
 echo "WEB backup, migration, and completion tests"
 
 printf 'PORT=443\nDOMAIN="example.com"\n' > "$SETTINGS_FILE"
-printf 'alice=0123456789abcdef0123456789abcdef\n' > "$SECRETS_FILE"
+printf 'alice|0123456789abcdef0123456789abcdef|0|true|\n' > "$SECRETS_FILE"
 
 # ── Test 1: Native-only backup omits web_state ──
 native_backup=$(create_backup | tail -n 1)
@@ -94,18 +94,56 @@ case "$native_tar_list" in
 esac
 assert_ok "native backup omits web_state directory" "$native_has_web"
 
-# ── Test 2: WEB backup captures and restores .web-import.json + config.toml ──
-cat > "${CONFIG_DIR}/.web-import.json" <<'EOF'
-{"schema_version":1,"mode":"imported","endpoints":[{"host":"proxy.example.com","port":8443}]}
-EOF
-chmod 600 "${CONFIG_DIR}/.web-import.json"
+native_export="$TEST_TMPDIR/native.tar.gz"
+migrate_export "$native_export" >/dev/null
+assert_ok "native export succeeds" "$?"
+native_export_list=$(tar tzf "$native_export")
+[[ "$native_export_list" != *web_state* ]]
+assert_ok "native export omits WEB files" "$?"
 
-cat > "${CONFIG_DIR}/config.toml" <<'EOF'
+# WEB backup uses the real TOML/JSON validator; native and completion tests need no Python.
+if command -v flock >/dev/null 2>&1 &&
+   python3 -I -c 'import importlib.util as u; assert u.find_spec("tomllib") or u.find_spec("tomli")' >/dev/null 2>&1; then
+# ── Test 2: WEB backup captures and restores .web-import.json + config.toml ──
+python3 -I - "$CONFIG_DIR" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+baseline = """[access.users]
+alice = "0123456789abcdef0123456789abcdef"
+"""
+imported = baseline + """webuser = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[server.listeners]]
+ip = "127.0.0.1"
+port = 18080
+transport = "web"
+
 [web]
 enabled = true
-[web.users.webuser]
-secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-EOF
+carrier = "https"
+
+[[web.vhosts]]
+host = "proxy.example.com"
+base_path = "telegram/web"
+
+[[web.vhosts.profiles]]
+user = "webuser"
+secret_mode = "dd"
+"""
+(directory / ".web-import.json").write_text(json.dumps({
+    "version": 1,
+    "config": imported,
+    "baseline": baseline,
+}), encoding="utf-8")
+(directory / "config.toml").write_text(
+    imported.replace("a" * 32, "b" * 32) + "\n[access.user_enabled]\nwebuser = false\n",
+    encoding="utf-8",
+)
+PY
+chmod 600 "${CONFIG_DIR}/.web-import.json"
 chmod 640 "${CONFIG_DIR}/config.toml"
 
 orig_import_json=$(cat "${CONFIG_DIR}/.web-import.json")
@@ -177,6 +215,98 @@ assert_eq "migrate_import restores config.toml" "$orig_config_toml" "$(cat "${CO
 if [ -n "$pre_mig_inode" ]; then
     post_mig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
     assert_eq "migrate_import preserves existing config.toml inode" "$pre_mig_inode" "$post_mig_inode"
+fi
+
+# Exercise the common snapshot path, archive integrity metadata, and failure handling.
+inspect_dir="$TEST_TMPDIR/inspect"
+mkdir "$inspect_dir"
+tar xzf "$web_backup" -C "$inspect_dir"
+assert_eq "WEB archive format version" 1 "$(cat "$inspect_dir/web_state/VERSION")"
+(cd "$inspect_dir" && sha256sum -c web_state/SHA256SUMS >/dev/null)
+assert_ok "WEB checksums include the captured configuration and secrets" "$?"
+assert_eq "archive retains live rotated key and disabled state" "$orig_config_toml" \
+    "$(cat "$inspect_dir/web_state/config.toml")"
+
+(
+    cp() {
+        case "$1" in
+            "$SECRETS_FILE"|"$CONFIG_DIR/.web-import.json"|"$CONFIG_DIR/config.toml")
+                (
+                    exec 9>>"$CONFIG_DIR/.config.lock" || exit 2
+                    flock -n 9
+                )
+                [ "$?" -eq 1 ] || return 1
+                ;;
+        esac
+        command cp "$@"
+    }
+    migrate_export "$TEST_TMPDIR/locked.tar.gz" >/dev/null
+)
+assert_ok "WEB files and native secrets are copied while holding the same lock" "$?"
+
+cp "$migrate_archive" "$TEST_TMPDIR/original.tar.gz"
+backup_list=$(ls -1a "$BACKUP_DIR")
+(
+    tar() { printf 'partial' > "$2"; return 1; }
+    create_backup >/dev/null 2>&1
+    [ "$?" -ne 0 ] || exit 1
+    migrate_export "$migrate_archive" >/dev/null 2>&1
+    [ "$?" -ne 0 ]
+)
+assert_ok "failed tar is reported by backup and export" "$?"
+assert_eq "failed backup leaves no partial archive" "$backup_list" "$(ls -1a "$BACKUP_DIR")"
+cmp -s "$migrate_archive" "$TEST_TMPDIR/original.tar.gz"
+assert_ok "failed export preserves the previous archive" "$?"
+
+cp "$CONFIG_DIR/config.toml" "$TEST_TMPDIR/live.toml"
+printf 'invalid TOML\n' > "$CONFIG_DIR/config.toml"
+! migrate_export "$TEST_TMPDIR/invalid.tar.gz" >/dev/null 2>&1 &&
+    [ ! -e "$TEST_TMPDIR/invalid.tar.gz" ]
+assert_ok "invalid live TOML fails before publication" "$?"
+rm "$CONFIG_DIR/config.toml"
+! create_backup >/dev/null 2>&1 && ! migrate_export "$TEST_TMPDIR/incomplete.tar.gz" >/dev/null 2>&1 &&
+    [ ! -e "$TEST_TMPDIR/incomplete.tar.gz" ]
+assert_ok "backup and export refuse an incomplete WEB pair" "$?"
+mv "$TEST_TMPDIR/live.toml" "$CONFIG_DIR/config.toml"
+
+(
+    _lock_fd() { return 1; }
+    ! migrate_export "$TEST_TMPDIR/busy.tar.gz" >/dev/null 2>&1 &&
+        [ ! -e "$TEST_TMPDIR/busy.tar.gz" ]
+)
+assert_ok "export fails before publication if the config lock is busy" "$?"
+
+if command -v openssl >/dev/null 2>&1; then
+    (
+        date() { printf '20261210-120000\n'; }
+        BACKUP_DIR="$TEST_TMPDIR/encrypted"
+        mkdir "$BACKUP_DIR" || exit 1
+        old_plain="$BACKUP_DIR/mtproxymax-20261210-120000.tar.gz"
+        cp "$web_backup" "$old_plain" || exit 1
+        printf 'archive-test-password\narchive-test-password\n' | backup_create_encrypted >/dev/null || exit 1
+        cmp -s "$web_backup" "$old_plain" || exit 1
+        openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -in "$old_plain.enc" -out "$BACKUP_DIR/decrypted.tar.gz" \
+            -pass pass:archive-test-password || exit 1
+        tar xzf "$BACKUP_DIR/decrypted.tar.gz" -O ./web_state/config.toml |
+            cmp -s - "$CONFIG_DIR/config.toml"
+    )
+    assert_ok "encrypted backup captures WEB and retains an existing plain backup" "$?"
+fi
+
+python3 -I - "$CONFIG_DIR/config.toml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8").split("[[web.vhosts.profiles]]", 1)[0]
+path.write_text(text.replace('webuser = "' + ("b" * 32) + '"\n', ""), encoding="utf-8")
+PY
+empty_export="$TEST_TMPDIR/no-web-users.tar.gz"
+migrate_export "$empty_export" >/dev/null && tar tzf "$empty_export" | grep -q 'web_state/config.toml'
+assert_ok "archive retains managed WEB after removing the last WEB user" "$?"
+else
+    echo "  SKIP  WEB archive checks require flock and Python with a TOML reader"
 fi
 
 # ── Test 4: Bash completion includes web command and subcommands ──

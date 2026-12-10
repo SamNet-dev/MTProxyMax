@@ -4301,30 +4301,77 @@ secret_logs() {
 # ── Server migration: export/import ──
 MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
 
-migrate_export() {
-    local out="${1:-$(get_export_dir)/mtproxymax-migrate-$(date +%Y%m%d-%H%M%S).tar.gz}"
-    local tmp; tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
-    _TEMP_FILES+=("$tmp")
-    local count=0
-    for f in "${MIGRATION_FILES[@]}"; do
-        [ -f "$f" ] && { cp "$f" "$tmp/$(basename "$f")" 2>/dev/null && count=$((count + 1)); }
-    done
-    # Also include profiles/ and v1.4 directories if present
-    [ -d "${INSTALL_DIR}/profiles" ] && cp -r "${INSTALL_DIR}/profiles" "$tmp/" 2>/dev/null
-    [ -d "$SSL_DIR" ] && cp -r "$SSL_DIR" "$tmp/" 2>/dev/null
-    [ -d "$FLEET_DATA_DIR" ] && cp -r "$FLEET_DATA_DIR" "$tmp/" 2>/dev/null
-    [ -d "$STATS_DIR" ] && cp -r "$STATS_DIR" "$tmp/" 2>/dev/null
-    [ -f "${INSTALL_DIR}/connection.log" ] && cp "${INSTALL_DIR}/connection.log" "$tmp/" 2>/dev/null
-    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
-        mkdir -p "$tmp/web_state"
-        cp -p "${CONFIG_DIR}/.web-import.json" "$tmp/web_state/.web-import.json" 2>/dev/null && count=$((count + 1))
-        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "$tmp/web_state/config.toml" 2>/dev/null && count=$((count + 1))
+_stage_archive_credentials() (
+    local stage="$1" state="${CONFIG_DIR}/.web-import.json"
+    local config="${CONFIG_DIR}/config.toml" secrets="${stage}/$(basename "$SECRETS_FILE")"
+    if [ -d "$CONFIG_DIR" ]; then
+        exec 8>>"${CONFIG_DIR}/.config.lock" || return 1
+        _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
     fi
-    echo "v${VERSION}" > "$tmp/MIGRATE_VERSION"
-    tar -czf "$out" -C "$tmp" . 2>/dev/null && log_success "Exported ${count} file(s) to ${out}" || { log_error "Export failed"; rm -rf "$tmp"; return 1; }
-    rm -rf "$tmp"
-    chmod 600 "$out"
+
+    if [ -e "$SECRETS_FILE" ] || [ -L "$SECRETS_FILE" ]; then
+        [ -f "$SECRETS_FILE" ] && cp "$SECRETS_FILE" "$secrets" || return 1
+        chmod 600 "$secrets" || return 1
+    fi
+
+    [ -e "$state" ] || [ -L "$state" ] || return 0
+    if ! command -v flock >/dev/null 2>&1; then
+        log_error "WEB backup requires flock to capture a consistent configuration."
+        return 1
+    fi
+    if [ ! -f "$state" ] || [ -L "$state" ] || [ ! -f "$config" ] || [ -L "$config" ]; then
+        log_error "WEB backup requires both .web-import.json and config.toml as regular files."
+        return 1
+    fi
+
+    mkdir "$stage/web_state" &&
+        cp "$state" "$stage/web_state/.web-import.json" &&
+        cp "$config" "$stage/web_state/config.toml"
+)
+
+_stage_archive_files() {
+    local stage="$1" file
+    shift
+    _stage_archive_credentials "$stage" || return 1
+    if [ -d "$stage/web_state" ]; then
+        local secret_name secrets=/dev/null
+        local members=(web_state/.web-import.json web_state/config.toml)
+        secret_name=$(basename "$SECRETS_FILE")
+        if [ -f "$stage/$secret_name" ]; then
+            secrets="$stage/$secret_name"
+            members+=("$secret_name")
+        fi
+        _telemt_web_config check-native "$secrets" "$stage/web_state/.web-import.json" \
+            "$stage/web_state/config.toml" || return 1
+        printf '1\n' > "$stage/web_state/VERSION" || return 1
+        (cd "$stage" && sha256sum -- "${members[@]}" > web_state/SHA256SUMS) || return 1
+    fi
+    for file in "${MIGRATION_FILES[@]}" "${INSTALL_DIR}/connection.log" "$@"; do
+        [ "$file" != "$SECRETS_FILE" ] && [ -e "$file" ] || continue
+        cp -pR "$file" "$stage/" || return 1
+    done
 }
+
+migrate_export() (
+    umask 077
+    local out="${1:-$(get_export_dir)/mtproxymax-migrate-$(date +%Y%m%d-%H%M%S).tar.gz}"
+    local tmp archive=""
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    trap 'rm -rf -- "$tmp"; [ -z "$archive" ] || rm -f -- "$archive"' EXIT
+
+    if ! _stage_archive_files "$tmp" "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; then
+        log_error "Cannot collect files for migration export"
+        return 1
+    fi
+    printf 'v%s\n' "$VERSION" > "$tmp/MIGRATE_VERSION" || return 1
+
+    archive=$(_mktemp "$(dirname -- "$out")") || return 1
+    if ! tar -czf "$archive" -C "$tmp" . || ! mv -fT -- "$archive" "$out"; then
+        log_error "Export failed"
+        return 1
+    fi
+    log_success "Exported configuration to ${out}"
+)
 
 migrate_import() {
     check_root
@@ -4384,10 +4431,10 @@ backup_create_encrypted() {
 
     mkdir -p "$BACKUP_DIR"
     local ts; ts=$(date +%Y%m%d-%H%M%S)
-    local plain="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
-    local enc="${plain}.enc"
+    local enc="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz.enc" plain
+    plain=$(_mktemp "$BACKUP_DIR") || return 1
 
-    migrate_export "$plain" >/dev/null || { log_error "Backup export failed"; return 1; }
+    migrate_export "$plain" >/dev/null || { rm -f -- "$plain"; log_error "Backup export failed"; return 1; }
 
     local pw1 pw2
     echo -en "  ${BOLD}Encryption password:${NC} "
@@ -18689,52 +18736,44 @@ instance_list() {
 
 # ── Backup / Restore ────────────────────────────────────────
 
-create_backup() {
-    mkdir -p "$BACKUP_DIR"
-    local ts; ts=$(date '+%Y%m%d-%H%M%S')
-    local backup_file="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
-    if [ -e "$backup_file" ]; then
-        local seq=1
-        while [ -e "${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz" ]; do
-            seq=$((seq + 1))
-        done
+create_backup() (
+    umask 077
+    mkdir -p "$BACKUP_DIR" || return 1
+    local tmp archive="" ts seq=0 backup_file
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    trap 'rm -rf -- "$tmp"; [ -z "$archive" ] || rm -f -- "$archive"' EXIT
+
+    if ! _stage_archive_files "$tmp" "$STATS_DIR" "$FLEET_DATA_DIR" "$SSL_DIR"; then
+        log_error "Cannot collect files for backup"
+        return 1
+    fi
+    {
+        printf 'version=%s\n' "$VERSION"
+        printf 'date=%s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        printf 'hostname=%s\n' "$(hostname 2>/dev/null || echo unknown)"
+    } > "$tmp/backup_meta.txt" || return 1
+
+    local files=("$tmp"/*)
+    archive=$(_mktemp "$BACKUP_DIR") || return 1
+    if ! tar -czf "$archive" -C "$tmp" --exclude='*.lock' "${files[@]##*/}"; then
+        log_error "Backup creation failed"
+        return 1
+    fi
+
+    ts=$(date '+%Y%m%d-%H%M%S')
+    backup_file="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
+    until ln -T -- "$archive" "$backup_file" 2>/dev/null; do
+        if [ ! -e "$backup_file" ] && [ ! -L "$backup_file" ]; then
+            log_error "Cannot publish backup"
+            return 1
+        fi
+        seq=$((seq + 1))
         backup_file="${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz"
-    fi
-
-    # Create metadata
-    local meta_tmp; meta_tmp=$(_mktemp) || return 1
-    echo "version=${VERSION}" > "$meta_tmp"
-    echo "date=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$meta_tmp"
-    echo "hostname=$(hostname 2>/dev/null || echo unknown)" >> "$meta_tmp"
-    cp "$meta_tmp" "${INSTALL_DIR}/backup_meta.txt"
-    rm -f "$meta_tmp"
-
-    # Build file list (only existing files)
-    local files=("backup_meta.txt")
-    [ -f "${INSTALL_DIR}/connection.log" ] && files+=("connection.log")
-    for mf in "${MIGRATION_FILES[@]}"; do
-        [ -f "$mf" ] && files+=("$(basename "$mf")")
     done
-    [ -d "$STATS_DIR" ] && files+=("relay_stats")
-    [ -d "$FLEET_DATA_DIR" ] && files+=("fleet_data")
-    [ -d "$SSL_DIR" ] && files+=("ssl")
-    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
-        mkdir -p "${INSTALL_DIR}/web_state"
-        cp -p "${CONFIG_DIR}/.web-import.json" "${INSTALL_DIR}/web_state/.web-import.json" 2>/dev/null
-        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "${INSTALL_DIR}/web_state/config.toml" 2>/dev/null
-        files+=("web_state")
-    fi
-
-    tar czf "$backup_file" -C "$INSTALL_DIR" --exclude='*.lock' "${files[@]}" 2>/dev/null
-    local tar_rc=$?
-    rm -rf "${INSTALL_DIR}/backup_meta.txt" "${INSTALL_DIR}/web_state"
-    [ "$tar_rc" -eq 0 ] || { rm -f "$backup_file"; log_error "Backup creation failed"; return 1; }
-    chmod 600 "$backup_file"
-
     log_success "Backup created: ${backup_file}"
     backup_cloud_push "$backup_file" 2>/dev/null || true
     echo "$backup_file"
-}
+)
 
 restore_backup() {
     local backup_file="$1"
