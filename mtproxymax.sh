@@ -29,6 +29,9 @@ ADMINS_FILE="${ADMINS_FILE:-${INSTALL_DIR}/admins.conf}"
 PORTAL_DIR="${PORTAL_DIR:-${INSTALL_DIR}/portal}"
 PORTAL_WWW="${PORTAL_WWW:-${PORTAL_DIR}/www}"
 PORTAL_DATA="${PORTAL_DATA:-${PORTAL_WWW}/data.json}"
+PORTAL_PID_FILE="${PORTAL_PID_FILE:-${PORTAL_DIR}/portal.pid}"
+WEBUI_PID_FILE="${WEBUI_PID_FILE:-${INSTALL_DIR}/webui.pid}"
+WEBUI_TOKEN_FILE="${WEBUI_TOKEN_FILE:-${INSTALL_DIR}/.webui_token}"
 SPEED_LIMITS_FILE="${SPEED_LIMITS_FILE:-${INSTALL_DIR}/speed_limits.conf}"
 FLEET_FILE="${FLEET_FILE:-${INSTALL_DIR}/fleet.conf}"
 FLEET_DATA_DIR="${FLEET_DATA_DIR:-${INSTALL_DIR}/fleet_data}"
@@ -182,6 +185,9 @@ COVER_SHIELD_ENABLED="false"
 COVER_FALLBACK_TARGET="https://cloudflare.com"
 PORTAL_ENABLED="false"
 PORTAL_PORT="8080"
+WEBUI_ENABLED="false"
+WEBUI_PORT="8440"
+WEBUI_BIND="127.0.0.1"
 
 # Auto-rotate and backup retention
 SECRET_AUTO_ROTATE_DAYS="0"     # 0 = disabled; otherwise rotate secrets older than N days
@@ -404,6 +410,44 @@ format_bytes() {
 
 format_human_bytes() {
     format_bytes "$@"
+}
+
+_html_escape() {
+    local s="$1"
+    local out="" ch i len=${#s}
+    for ((i=0; i<len; i++)); do
+        ch="${s:i:1}"
+        case "$ch" in
+            '&') out+='&amp;' ;;
+            '<') out+='&lt;' ;;
+            '>') out+='&gt;' ;;
+            '"') out+='&quot;' ;;
+            "'") out+='&#39;' ;;
+            *)   out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+_sha256_hex() {
+    local val="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$val" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$val" | shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        printf '%s' "$val" | openssl dgst -sha256 -r | awk '{print $1}'
+    elif command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$val" | python3 -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    else
+        return 1
+    fi
+}
+
+_web_users_dump_json() {
+    [ -f "${CONFIG_DIR}/.web-import.json" ] && [ -r "${CONFIG_DIR}/config.toml" ] || { printf '[]\n'; return 0; }
+    command -v python3 >/dev/null 2>&1 || { printf '[]\n'; return 0; }
+    _telemt_web_config dump-users "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" 2>/dev/null || printf '[]\n'
 }
 
 # Format seconds to human-readable duration
@@ -806,6 +850,9 @@ COVER_SHIELD_ENABLED='${COVER_SHIELD_ENABLED}'
 COVER_FALLBACK_TARGET='${COVER_FALLBACK_TARGET}'
 PORTAL_ENABLED='${PORTAL_ENABLED}'
 PORTAL_PORT='${PORTAL_PORT}'
+WEBUI_ENABLED='${WEBUI_ENABLED}'
+WEBUI_PORT='${WEBUI_PORT}'
+WEBUI_BIND='${WEBUI_BIND}'
 SETTINGS_EOF
 
     chmod 600 "$tmp"
@@ -849,7 +896,7 @@ load_settings() {
             DDNS_ENABLED|DDNS_CF_TOKEN|DDNS_CF_ZONE_ID|DDNS_RECORD_NAME|\
             TCP_BOOST_ENABLED|TCP_CLEAN_ENABLED|SOCKET_BOOST_ENABLED|TLS_PAD_ENABLED|HONEYPOT_ENABLED|AUTO_HEAL_ENABLED|\
             TCP_FASTPATH_ENABLED|RAM_TUNE_ENABLED|PORT_HOP_RANGES|CPU_TUNE_ENABLED|\
-            SCANNER_SHIELD_ENABLED|BBR_ECN_ENABLED|ANTI_DPI_SHIELD_ENABLED|COVER_SHIELD_ENABLED|COVER_FALLBACK_TARGET|PORTAL_ENABLED|PORTAL_PORT)
+            SCANNER_SHIELD_ENABLED|BBR_ECN_ENABLED|ANTI_DPI_SHIELD_ENABLED|COVER_SHIELD_ENABLED|COVER_FALLBACK_TARGET|PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|WEBUI_BIND)
                 printf -v "$key" '%s' "$val"
                 ;;
         esac
@@ -859,6 +906,9 @@ load_settings() {
     [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_PORT" -ge 1 ] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
     [[ "$PROXY_METRICS_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_METRICS_PORT" -ge 1 ] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
     [[ "$MASKING_PORT" =~ ^[0-9]+$ ]] && [ "$MASKING_PORT" -ge 1 ] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
+    [[ "$PORTAL_PORT" =~ ^[0-9]+$ ]] && [ "$PORTAL_PORT" -ge 1 ] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
+    [[ "$WEBUI_PORT" =~ ^[0-9]+$ ]] && [ "$WEBUI_PORT" -ge 1 ] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
+    [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
     [[ "$FAKE_CERT_LEN" =~ ^[0-9]+$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
     [[ "$PROXY_CONCURRENCY" =~ ^[0-9]+$ ]] || PROXY_CONCURRENCY=8192
     [[ "$PROXY_PROTOCOL" == "true" ]] || PROXY_PROTOCOL="false"
@@ -3602,7 +3652,10 @@ secret_generate_links() {
                 local qr_url; qr_url=$(_qr_data_uri "$link")
                 local qr_tag=""
                 [ -n "$qr_url" ] && qr_tag="<br><img src='${qr_url}' alt='QR'>"
-                echo "<div class='user'><h2>${label}</h2><a href='${link}'>${link}</a>${qr_tag}</div>"
+                local h_label h_link
+                h_label=$(_html_escape "$label")
+                h_link=$(_html_escape "$link")
+                echo "<div class='user'><h2>${h_label}</h2><a href='${h_link}'>${h_link}</a>${qr_tag}</div>"
             done
             echo "</body></html>"
         } > "$outfile"
@@ -5023,7 +5076,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources web"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -5124,7 +5177,10 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "generate list redeem revoke purge" -- "${cur}") )
             ;;
         portal)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status generate" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable port generate serve stop status" -- "${cur}") )
+            ;;
+        webui)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "start stop status token" -- "${cur}") )
             ;;
         quota-mode)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "manager engine status" -- "${cur}") )
@@ -6629,65 +6685,155 @@ run_export_report() {
     local outfile="${2:-}"
     load_settings
     load_secrets
-    
-    local date_str; date_str=$(date +%Y%m%d_%H%M%S)
+    _load_all_cumulative_user_stats 2>/dev/null || true
+
+    local date_str gen_utc
+    date_str=$(date +%Y%m%d_%H%M%S)
+    gen_utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax_report_${date_str}.${format}"
     mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
-    
+
     local count=${#SECRETS_LABELS[@]}
+    local web_dump="[]" web_rows=""
+    if [ -f "${CONFIG_DIR}/.web-import.json" ] && [ -r "${CONFIG_DIR}/config.toml" ] && command -v python3 >/dev/null 2>&1; then
+        web_dump=$(_web_users_dump_json)
+        if [ -n "$web_dump" ] && [ "$web_dump" != "[]" ]; then
+            web_rows=$(python3 - "$web_dump" <<'PY' 2>/dev/null || true
+import json, sys
+for u in json.loads(sys.argv[1]):
+    print(f"{u.get('user','')}|{'true' if u.get('enabled', True) else 'false'}|{u.get('conns',0)}|{u.get('ips',0)}|{u.get('quota',0)}|{u.get('expires','never')}")
+PY
+)
+        fi
+    fi
+
+    _report_lookup_bytes() {
+        local _lbl="$1" _ui _uo _b=0
+        _ui=${_batch_cum_in["$_lbl"]:-0}
+        _uo=${_batch_cum_out["$_lbl"]:-0}
+        _b=$((_ui + _uo))
+        if [ "$_b" -eq 0 ] && [ -f "$STATUS_JSON_FILE" ]; then
+            _b=$(awk -v l="$_lbl" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
+            [[ "${_b:-}" =~ ^[0-9]+$ ]] || _b=0
+        fi
+        printf '%s' "$_b"
+    }
+
     case "${format,,}" in
         csv)
-            echo "Label,Secret,Status,Created,Max_Connections,Quota_Bytes,Used_Bytes,Notes" > "$outfile"
+            echo "Label,Type,Secret,Status,Created,Max_Connections,Quota_Bytes,Used_Bytes,Notes" > "$outfile"
             for ((i=0; i<count; i++)); do
                 local label="${SECRETS_LABELS[$i]}"
                 local st="ACTIVE"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="DISABLED"
-                local bytes_used=0
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
-                echo "${label},${SECRETS_KEYS[$i]},${st},${SECRETS_CREATED[$i]},${SECRETS_MAX_CONNS[$i]:-0},${SECRETS_QUOTA[$i]:-0},${bytes_used},\"${SECRETS_NOTES[$i]:-}\"" >> "$outfile"
+                local bytes_used; bytes_used=$(_report_lookup_bytes "$label")
+                local notes="${SECRETS_NOTES[$i]:-}"
+                notes="${notes//\"/\"\"}"
+                echo "${label},MTProto,${SECRETS_KEYS[$i]},${st},${SECRETS_CREATED[$i]},${SECRETS_MAX_CONNS[$i]:-0},${SECRETS_QUOTA[$i]:-0},${bytes_used},\"${notes}\"" >> "$outfile"
             done
+            if [ -n "$web_rows" ]; then
+                while IFS='|' read -r w_user w_enabled w_conns _w_ips w_quota w_exp || [ -n "$w_user" ]; do
+                    [ -n "$w_user" ] || continue
+                    local w_st="ACTIVE"; [ "$w_enabled" = "false" ] && w_st="DISABLED"
+                    local w_used; w_used=$(_report_lookup_bytes "$w_user")
+                    echo "${w_user},Telemt WEB,,${w_st},,${w_conns:-0},${w_quota:-0},${w_used},\"WEB (${w_exp:-never})\"" >> "$outfile"
+                done <<< "$web_rows"
+            fi
             chmod 600 "$outfile" 2>/dev/null || true
             log_success "CSV Executive Report exported to: ${CYAN}${outfile}${NC}"
             ;;
         html|*)
+            local active_cnt=0 disabled_cnt=0 total_bytes=0 total_users=0
+            local rows_html=""
+            for ((i=0; i<count; i++)); do
+                local label="${SECRETS_LABELS[$i]}"
+                local is_en="${SECRETS_ENABLED[$i]}"
+                local st_html="<span class='badge badge-ok'>ACTIVE</span>"
+                if [ "$is_en" = "false" ]; then
+                    st_html="<span class='badge badge-off'>DISABLED</span>"
+                    disabled_cnt=$((disabled_cnt + 1))
+                else
+                    active_cnt=$((active_cnt + 1))
+                fi
+                total_users=$((total_users + 1))
+                local quota="${SECRETS_QUOTA[$i]:-0}"
+                [[ "$quota" =~ ^[0-9]+$ ]] || quota=0
+                local quota_fmt; [ "$quota" -eq 0 ] && quota_fmt="Unmetered" || quota_fmt=$(format_bytes "$quota")
+                local bytes_used; bytes_used=$(_report_lookup_bytes "$label")
+                total_bytes=$((total_bytes + bytes_used))
+                local used_fmt; used_fmt=$(format_bytes "$bytes_used")
+                local pct=0
+                if [ "$quota" -gt 0 ]; then
+                    pct=$(awk -v b="$bytes_used" -v q="$quota" 'BEGIN {p=int(b*100/q); if(p>100)p=100; print p}')
+                fi
+                local bar_html=""
+                [ "$quota" -gt 0 ] && bar_html="<div class='bar'><div class='bar-fill' style='width:${pct}%'></div></div>"
+                rows_html+="<tr><td><strong>$(_html_escape "$label")</strong></td><td><span class='type-pill'>MTProto</span></td><td>${st_html}</td><td>${quota_fmt}</td><td>${used_fmt}${bar_html}</td><td>$(_html_escape "${SECRETS_NOTES[$i]:-}")</td></tr>"$'\n'
+            done
+            if [ -n "$web_rows" ]; then
+                while IFS='|' read -r w_user w_enabled _w_conns w_ips w_quota w_exp || [ -n "$w_user" ]; do
+                    [ -n "$w_user" ] || continue
+                    local w_st_html="<span class='badge badge-ok'>ACTIVE</span>"
+                    if [ "$w_enabled" = "false" ]; then
+                        w_st_html="<span class='badge badge-off'>DISABLED</span>"
+                        disabled_cnt=$((disabled_cnt + 1))
+                    else
+                        active_cnt=$((active_cnt + 1))
+                    fi
+                    total_users=$((total_users + 1))
+                    [[ "${w_quota:-0}" =~ ^[0-9]+$ ]] || w_quota=0
+                    local w_quota_fmt; [ "$w_quota" -eq 0 ] && w_quota_fmt="Unmetered" || w_quota_fmt=$(format_bytes "$w_quota")
+                    local w_used; w_used=$(_report_lookup_bytes "$w_user")
+                    total_bytes=$((total_bytes + w_used))
+                    local w_used_fmt; w_used_fmt=$(format_bytes "$w_used")
+                    local w_pct=0
+                    [ "$w_quota" -gt 0 ] && w_pct=$(awk -v b="$w_used" -v q="$w_quota" 'BEGIN {p=int(b*100/q); if(p>100)p=100; print p}')
+                    local w_bar=""
+                    [ "$w_quota" -gt 0 ] && w_bar="<div class='bar'><div class='bar-fill' style='width:${w_pct}%'></div></div>"
+                    local w_note="Expires: ${w_exp:-never}"
+                    [ "${w_ips:-0}" -gt 0 ] 2>/dev/null && w_note+=" · Max IPs: ${w_ips}"
+                    rows_html+="<tr><td><strong>$(_html_escape "$w_user")</strong></td><td><span class='type-pill type-web'>WEB</span></td><td>${w_st_html}</td><td>${w_quota_fmt}</td><td>${w_used_fmt}${w_bar}</td><td>$(_html_escape "$w_note")</td></tr>"$'\n'
+                done <<< "$web_rows"
+            fi
             cat << 'EOF' > "$outfile"
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MTProxyMax Executive Report</title>
 <style>
-body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #0f172a; color: #f8fafc; margin: 40px; }
-h1 { color: #38bdf8; border-bottom: 2px solid #334155; padding-bottom: 10px; }
-table { width: 100%; border-collapse: collapse; margin-top: 20px; background: #1e293b; border-radius: 8px; overflow: hidden; }
-th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid #334155; }
-th { background: #0f172a; color: #94a3b8; font-weight: 600; }
-tr:hover { background: #334155; }
-.status-active { color: #4ade80; font-weight: bold; }
-.status-disabled { color: #f87171; font-weight: bold; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0b1120; color: #f1f5f9; margin: 0; padding: 32px 20px; }
+.wrap { max-width: 1040px; margin: 0 auto; }
+h1 { color: #38bdf8; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin: 0 0 8px 0; font-size: 1.65rem; }
+.meta { color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 24px; }
+.kpi { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 14px 16px; }
+.kpi-label { font-size: 0.78rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; color: #f8fafc; }
+table { width: 100%; border-collapse: collapse; background: #111827; border: 1px solid #1f2937; border-radius: 10px; overflow: hidden; }
+th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.92rem; }
+th { background: #0f172a; color: #94a3b8; font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; }
+tr:hover { background: #1e293b; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+.badge-ok { background: rgba(74, 222, 128, 0.14); color: #4ade80; }
+.badge-off { background: rgba(248, 113, 113, 0.14); color: #f87171; }
+.type-pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; background: #1e293b; color: #93c5fd; }
+.type-web { color: #38bdf8; border: 1px solid #0284c7; }
+.bar { background: #1f2937; height: 6px; border-radius: 3px; overflow: hidden; margin-top: 6px; max-width: 140px; }
+.bar-fill { background: linear-gradient(90deg, #38bdf8, #4ade80); height: 100%; }
 </style>
 </head>
 <body>
-<h1>🛡️ MTProxyMax Executive Usage Report</h1>
-<p>Generated on: <strong>$(date)</strong></p>
-<table>
-<tr><th>User Label</th><th>Status</th><th>Quota Limit</th><th>Data Used</th><th>Tags / Notes</th></tr>
+<div class="wrap">
+<h1>MTProxyMax Executive Usage Report</h1>
 EOF
-            for ((i=0; i<count; i++)); do
-                local label="${SECRETS_LABELS[$i]}"
-                local st="<span class='status-active'>ACTIVE</span>"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="<span class='status-disabled'>DISABLED</span>"
-                local quota="${SECRETS_QUOTA[$i]:-0}"; [ "$quota" -eq 0 ] && quota="Unmetered" || quota=$(format_bytes "$quota")
-                local bytes_used=0
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
-                local used_fmt; used_fmt=$(format_bytes "$bytes_used")
-                echo "<tr><td><strong>${label}</strong></td><td>${st}</td><td>${quota}</td><td>${used_fmt}</td><td>${SECRETS_NOTES[$i]:-}</td></tr>" >> "$outfile"
-            done
-            echo "</table></body></html>" >> "$outfile"
+            {
+                printf '<p class="meta">Server: <strong>%s</strong> &middot; Generated on: <strong>%s</strong></p>\n' "$(_html_escape "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")" "$(_html_escape "$gen_utc")"
+                printf '<div class="kpis"><div class="kpi"><div class="kpi-label">Total Users</div><div class="kpi-val">%d</div></div><div class="kpi"><div class="kpi-label">Active</div><div class="kpi-val" style="color:#4ade80">%d</div></div><div class="kpi"><div class="kpi-label">Disabled</div><div class="kpi-val" style="color:#f87171">%d</div></div><div class="kpi"><div class="kpi-label">Total Traffic</div><div class="kpi-val" style="color:#38bdf8">%s</div></div></div>\n' "$total_users" "$active_cnt" "$disabled_cnt" "$(_html_escape "$(format_bytes "$total_bytes")")"
+                printf '<table>\n<tr><th>User Label</th><th>Type</th><th>Status</th><th>Quota Limit</th><th>Data Used</th><th>Tags / Notes</th></tr>\n'
+                printf '%s' "$rows_html"
+                printf '</table>\n</div>\n</body>\n</html>\n'
+            } >> "$outfile"
             chmod 600 "$outfile" 2>/dev/null || true
             log_success "HTML Executive Dashboard exported to: ${CYAN}${outfile}${NC}"
             ;;
@@ -6699,16 +6845,32 @@ run_qr_sheet() {
     mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
     load_settings
     load_secrets
-    
+
     local count=${#SECRETS_LABELS[@]}
-    if [ "$count" -eq 0 ]; then
+    local web_vouchers=""
+    if [ -f "${CONFIG_DIR}/.web-import.json" ] && [ -r "${CONFIG_DIR}/config.toml" ] && command -v python3 >/dev/null 2>&1; then
+        local w_json; w_json=$(_web_users_dump_json)
+        if [ -n "$w_json" ] && [ "$w_json" != "[]" ]; then
+            web_vouchers=$(python3 - "$w_json" <<'PY' 2>/dev/null || true
+import json, sys
+for u in json.loads(sys.argv[1]):
+    links = u.get("links") or []
+    if links and u.get("enabled", True):
+        print(f"{u.get('user','')}|{links[0]}")
+PY
+)
+        fi
+    fi
+
+    if [ "$count" -eq 0 ] && [ -z "$web_vouchers" ]; then
         log_error "No secrets found to generate QR cards."
         return 1
     fi
-    
-    local ip; ip=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || echo "127.0.0.1")
+
+    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
+    [ -z "$ip" ] && ip=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || echo "127.0.0.1")
     local port="${PROXY_PORT:-443}"
-    
+
     cat << 'EOF' > "$outfile"
 <!DOCTYPE html>
 <html>
@@ -6726,28 +6888,51 @@ body { font-family: sans-serif; background: #f1f5f9; padding: 20px; }
 </style>
 </head>
 <body>
-<h1 style="text-align: center; color: #0f172a;">🎟️ MTProxyMax Proxy Access Vouchers</h1>
+<h1 style="text-align: center; color: #0f172a;">MTProxyMax Proxy Access Vouchers</h1>
 <div class="grid">
 EOF
 
     for ((i=0; i<count; i++)); do
         local label="${SECRETS_LABELS[$i]}"
-        local sec="${SECRETS_KEYS[$i]}"
+        local sec; sec=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
         local tg_url="tg://proxy?server=${ip}&port=${port}&secret=${sec}"
         # Inlined rather than fetched: see _qr_data_uri.
         local qr_api; qr_api=$(_qr_data_uri "$tg_url")
+        local h_label; h_label=$(_html_escape "$label")
 
-        echo "<div class='card'>" >> "$outfile"
-        echo "  <h3>${label}</h3>" >> "$outfile"
-        echo "  <p>High-Speed MTProto Proxy</p>" >> "$outfile"
-        if [ -n "$qr_api" ]; then
-            echo "  <div class='qr-box'><img src='${qr_api}' alt='QR Code' width='150' height='150'></div>" >> "$outfile"
-        else
-            echo "  <p><small>No QR renderer on the server — install <code>qrencode</code> to include codes.</small></p>" >> "$outfile"
-        fi
-        echo "  <p>Scan with Telegram Camera</p>" >> "$outfile"
-        echo "</div>" >> "$outfile"
+        {
+            echo "<div class='card'>"
+            echo "  <h3>${h_label}</h3>"
+            echo "  <p>MTProto Proxy</p>"
+            if [ -n "$qr_api" ]; then
+                echo "  <div class='qr-box'><img src='${qr_api}' alt='QR Code' width='150' height='150'></div>"
+            else
+                echo "  <p><small>No QR renderer on the server — install <code>qrencode</code> to include codes.</small></p>"
+            fi
+            echo "  <p>Scan with Telegram Camera</p>"
+            echo "</div>"
+        } >> "$outfile"
     done
+
+    if [ -n "$web_vouchers" ]; then
+        while IFS='|' read -r w_user w_link || [ -n "$w_user" ]; do
+            [ -n "$w_user" ] && [ -n "$w_link" ] || continue
+            local w_qr; w_qr=$(_qr_data_uri "$w_link")
+            local h_wuser; h_wuser=$(_html_escape "$w_user")
+            {
+                echo "<div class='card'>"
+                echo "  <h3>${h_wuser}</h3>"
+                echo "  <p>Telemt WEB Proxy</p>"
+                if [ -n "$w_qr" ]; then
+                    echo "  <div class='qr-box'><img src='${w_qr}' alt='QR Code' width='150' height='150'></div>"
+                else
+                    echo "  <p><small>No QR renderer on the server — install <code>qrencode</code> to include codes.</small></p>"
+                fi
+                echo "  <p>Scan with Telegram Camera</p>"
+                echo "</div>"
+            } >> "$outfile"
+        done <<< "$web_vouchers"
+    fi
 
     echo "</div></body></html>" >> "$outfile"
     chmod 600 "$outfile" 2>/dev/null || true
@@ -10760,52 +10945,188 @@ admin_list() {
 }
 
 
-# ── Section 13e: Decoupled Self-Service Web Portal ──────────
+# ── Section 13e: Decoupled Self-Service Web Portal v2 ─────────
+_portal_write_token_json() {
+    local token="$1" json_payload="$2"
+    [ -n "$token" ] || return 0
+    local h
+    h=$(_sha256_hex "$token") || return 0
+    [ -n "$h" ] && printf '%s\n' "$json_payload" > "${PORTAL_WWW}/u/${h}.json" && chmod 644 "${PORTAL_WWW}/u/${h}.json" 2>/dev/null || true
+    local lower="${token,,}"
+    if [ "$lower" != "$token" ]; then
+        h=$(_sha256_hex "$lower") || return 0
+        [ -n "$h" ] && printf '%s\n' "$json_payload" > "${PORTAL_WWW}/u/${h}.json" && chmod 644 "${PORTAL_WWW}/u/${h}.json" 2>/dev/null || true
+    fi
+}
+
+portal_is_running() {
+    if [ -f "$PORTAL_PID_FILE" ]; then
+        local pid; pid=$(cat "$PORTAL_PID_FILE" 2>/dev/null)
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+portal_stop() {
+    if [ -f "$PORTAL_PID_FILE" ]; then
+        local pid; pid=$(cat "$PORTAL_PID_FILE" 2>/dev/null)
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            local i=0
+            while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            kill -9 "$pid" 2>/dev/null || true
+            log_success "Self-Service Portal stopped (PID ${pid})"
+        fi
+        rm -f "$PORTAL_PID_FILE"
+    fi
+}
+
 portal_export_data() {
     load_settings
     if [ "${1:-}" != "force" ] && [ "${PORTAL_ENABLED:-false}" != "true" ]; then return 0; fi
-    mkdir -p "$PORTAL_WWW" 2>/dev/null || true
-    _load_all_cumulative_user_stats 2>/dev/null || true
-    local ip; ip=$(get_public_ip)
-    local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-    local tmp_json=$(_mktemp) || return 0
-    
-    cat > "$tmp_json" << JSON_EOF
-{
-  "server_label": "${TELEGRAM_SERVER_LABEL:-MTProxyMax}",
-  "server_ip": "${ip}",
-  "port": ${PROXY_PORT:-443},
-  "updated_at": "$(date -u '+%Y-%m-%d %H:%M:%S UTC')",
-  "users": {
-JSON_EOF
+    mkdir -p "${PORTAL_WWW}/u" 2>/dev/null || true
+    # Remove legacy cleartext user dump if present and refresh per-token storage.
+    rm -f "$PORTAL_DATA" "${PORTAL_WWW}/data.json" "${PORTAL_WWW}/u/"*.json 2>/dev/null || true
+    cat > "${PORTAL_WWW}/u/index.html" <<'UINDEX_EOF'
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>Forbidden</title></head><body>403 Forbidden</body></html>
+UINDEX_EOF
+    chmod 644 "${PORTAL_WWW}/u/index.html" 2>/dev/null || true
 
-    local first="true"
+    _load_all_cumulative_user_stats 2>/dev/null || true
+    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
+    [ -z "$ip" ] && ip="127.0.0.1"
+    local updated_utc; updated_utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+    local srv_label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
+
+    cat > "${PORTAL_WWW}/meta.json" <<META_EOF
+{
+  "server_label": "$(_json_escape "$srv_label")",
+  "version": "$(_json_escape "$VERSION")",
+  "port": ${PROXY_PORT:-443},
+  "updated_at": "$(_json_escape "$updated_utc")"
+}
+META_EOF
+    chmod 644 "${PORTAL_WWW}/meta.json" 2>/dev/null || true
+
+    local proto_kind="MTProto FakeTLS (EE)"
+    [ "${MASKING_ENABLED:-true}" = "false" ] && proto_kind="MTProto Plain (DD)"
+
     if [ -f "$SECRETS_FILE" ]; then
         while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
             [[ "$label" =~ ^# ]] && continue; [ -z "$secret" ] && continue
-            local fs="ee${secret}${dh}"
+            local fs; fs=$(build_faketls_secret "$secret")
             local ui=${_batch_cum_in["$label"]:-0} uo=${_batch_cum_out["$label"]:-0}
             local total_b=$((ui + uo))
             local q_raw="${_q:-0}"
-            local pct=0; [ "$q_raw" -gt 0 ] 2>/dev/null && pct=$(awk -v b="$total_b" -v q="$q_raw" 'BEGIN {printf "%.0f", (q>0 ? b/q*100 : 0)}')
-            [ "$first" = "true" ] && first="false" || echo "," >> "$tmp_json"
-            cat >> "$tmp_json" << USER_JSON_EOF
-    "${fs}": {
-      "label": "${label}",
-      "status": "$([ "$enabled" = "true" ] && echo "Active" || echo "Disabled")",
-      "used_bytes": ${total_b},
-      "used_human": "$(format_human_bytes ${total_b})",
-      "quota_bytes": ${q_raw},
-      "quota_human": "$([ "$q_raw" -gt 0 ] && format_human_bytes ${q_raw} || echo "Unlimited")",
-      "usage_percent": ${pct},
-      "expires": "${_ex:-never}",
-      "link": "https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
-    }
+            [[ "$q_raw" =~ ^[0-9]+$ ]] || q_raw=0
+            local pct=0; [ "$q_raw" -gt 0 ] && pct=$(awk -v b="$total_b" -v q="$q_raw" 'BEGIN {p=int((q>0 ? b/q*100 : 0)+0.5); if(p>100)p=100; print p}')
+            local ips_fmt="Unlimited"
+            [[ "${_mi:-0}" =~ ^[1-9][0-9]*$ ]] && ips_fmt="${_mi} IPs"
+            local st_str="Active"; [ "$enabled" != "true" ] && st_str="Disabled"
+            local q_human="Unlimited"; [ "$q_raw" -gt 0 ] && q_human=$(format_human_bytes "$q_raw")
+            local exp_str="${_ex:-never}"
+            [ "$exp_str" = "0" ] || [ -z "$exp_str" ] && exp_str="never"
+            local link_url="https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
+            local tg_link="tg://proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
+            local qr_uri=""; qr_uri=$(_qr_data_uri "$tg_link" 2>/dev/null || echo "")
+
+            local payload
+            payload=$(cat <<USER_JSON_EOF
+{
+  "label": "$(_json_escape "$label")",
+  "kind": "$(_json_escape "$proto_kind")",
+  "endpoint": "$(_json_escape "${ip}:${PROXY_PORT}")",
+  "status": "${st_str}",
+  "used_bytes": ${total_b},
+  "used_human": "$(_json_escape "$(format_human_bytes "$total_b")")",
+  "quota_bytes": ${q_raw},
+  "quota_human": "$(_json_escape "$q_human")",
+  "usage_percent": ${pct},
+  "ips_limit": "$(_json_escape "$ips_fmt")",
+  "expires": "$(_json_escape "$exp_str")",
+  "link": "$(_json_escape "$tg_link")",
+  "web_link": "$(_json_escape "$link_url")",
+  "qr_data_uri": "$(_json_escape "$qr_uri")",
+  "updated_at": "$(_json_escape "$updated_utc")"
+}
 USER_JSON_EOF
+)
+            _portal_write_token_json "$fs" "$payload"
+            _portal_write_token_json "$secret" "$payload"
         done < "$SECRETS_FILE"
     fi
-    echo -e "\n  }\n}" >> "$tmp_json"
-    mv "$tmp_json" "$PORTAL_DATA" 2>/dev/null || true
+
+    # Also export Telemt WEB users when WEB import metadata exists.
+    if [ -f "${CONFIG_DIR}/.web-import.json" ] && [ -r "${CONFIG_DIR}/config.toml" ] && command -v python3 >/dev/null 2>&1; then
+        local w_json; w_json=$(_web_users_dump_json)
+        if [ -n "$w_json" ] && [ "$w_json" != "[]" ]; then
+            local w_rows
+            w_rows=$(python3 - "$w_json" <<'PY' 2>/dev/null || true
+import json, sys
+from urllib.parse import parse_qs, urlsplit
+
+for u in json.loads(sys.argv[1]):
+    links = u.get("links") or []
+    link = links[0] if links else ""
+    q = parse_qs(urlsplit(link).query) if link else {}
+    sec = (q.get("secret") or [""])[0]
+    srv = (q.get("server") or [""])[0]
+    print("|".join([
+        str(u.get("user", "")),
+        "true" if u.get("enabled", True) else "false",
+        str(u.get("ips", 0)),
+        str(u.get("quota", 0)),
+        str(u.get("expires", "never")),
+        str(u.get("key", "")),
+        link,
+        sec,
+        srv,
+    ]))
+PY
+)
+            while IFS='|' read -r w_user w_en w_ips w_q w_exp w_key w_link w_sec w_srv || [ -n "$w_user" ]; do
+                [ -n "$w_user" ] || continue
+                local w_ui=${_batch_cum_in["$w_user"]:-0} w_uo=${_batch_cum_out["$w_user"]:-0}
+                local w_total=$((w_ui + w_uo))
+                [[ "${w_q:-0}" =~ ^[0-9]+$ ]] || w_q=0
+                local w_pct=0; [ "$w_q" -gt 0 ] && w_pct=$(awk -v b="$w_total" -v q="$w_q" 'BEGIN {p=int((q>0 ? b/q*100 : 0)+0.5); if(p>100)p=100; print p}')
+                local w_ips_fmt="Unlimited"
+                [[ "${w_ips:-0}" =~ ^[1-9][0-9]*$ ]] && w_ips_fmt="${w_ips} IPs"
+                local w_st="Active"; [ "$w_en" != "true" ] && w_st="Disabled"
+                local w_qhuman="Unlimited"; [ "$w_q" -gt 0 ] && w_qhuman=$(format_human_bytes "$w_q")
+                local w_qr=""; [ -n "$w_link" ] && w_qr=$(_qr_data_uri "$w_link" 2>/dev/null || echo "")
+
+                local w_payload
+                w_payload=$(cat <<WEB_JSON_EOF
+{
+  "label": "$(_json_escape "$w_user")",
+  "kind": "Telemt WEB",
+  "endpoint": "$(_json_escape "${w_srv:-WEB}")",
+  "status": "${w_st}",
+  "used_bytes": ${w_total},
+  "used_human": "$(_json_escape "$(format_human_bytes "$w_total")")",
+  "quota_bytes": ${w_q},
+  "quota_human": "$(_json_escape "$w_qhuman")",
+  "usage_percent": ${w_pct},
+  "ips_limit": "$(_json_escape "$w_ips_fmt")",
+  "expires": "$(_json_escape "${w_exp:-never}")",
+  "link": "$(_json_escape "$w_link")",
+  "web_link": "$(_json_escape "$w_link")",
+  "qr_data_uri": "$(_json_escape "$w_qr")",
+  "updated_at": "$(_json_escape "$updated_utc")"
+}
+WEB_JSON_EOF
+)
+                [ -n "$w_sec" ] && _portal_write_token_json "$w_sec" "$w_payload"
+                [ -n "$w_key" ] && _portal_write_token_json "$w_key" "$w_payload"
+            done <<< "$w_rows"
+        fi
+    fi
 }
 
 portal_generate() {
@@ -10816,72 +11137,898 @@ portal_generate() {
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MTProxy User Portal</title>
+<title>MTProxyMax Access Portal</title>
 <style>
-  :root { --bg: #0d1117; --card: rgba(22, 27, 34, 0.85); --accent: #2f81f7; --text: #e6edf3; --dim: #8b949e; --border: #30363d; }
-  body { margin:0; padding:2rem 1rem; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background: var(--bg); color: var(--text); min-height: 90vh; display: flex; justify-content: center; align-items: center; }
-  .portal-card { background: var(--card); backdrop-filter: blur(12px); border: 1px solid var(--border); border-radius: 16px; padding: 2.5rem; max-width: 480px; width: 100%; box-shadow: 0 16px 32px rgba(0,0,0,0.4); text-align: center; }
-  h1 { font-size: 1.6rem; margin-bottom: 0.5rem; }
-  .subtitle { color: var(--dim); font-size: 0.9rem; margin-bottom: 2rem; }
-  input { width: 85%; padding: 0.8rem 1rem; border-radius: 8px; border: 1px solid var(--border); background: #010409; color: var(--text); font-size: 1rem; margin-bottom: 1rem; text-align: center; }
-  button { width: 93%; padding: 0.8rem; background: var(--accent); color: #fff; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; transition: 0.2s; }
-  button:hover { filter: brightness(1.1); }
-  #result { margin-top: 2rem; display: none; text-align: left; padding-top: 1.5rem; border-top: 1px solid var(--border); }
-  .stat-row { display: flex; justify-content: space-between; margin-bottom: 0.8rem; font-size: 0.95rem; }
-  .progress { background: var(--border); height: 10px; border-radius: 5px; overflow: hidden; margin: 1rem 0; }
-  .progress-fill { background: var(--accent); height: 100%; transition: width 0.5s ease; }
-  .connect-btn { display: block; text-align: center; text-decoration: none; background: #238636; color: #fff; padding: 0.8rem; border-radius: 8px; font-weight: 600; margin-top: 1.5rem; }
+  :root { --bg: #090d14; --card: rgba(15, 23, 42, 0.92); --panel: rgba(2, 6, 23, 0.72); --accent: #0ea5e9; --ok: #22c55e; --bad: #f43f5e; --text: #f1f5f9; --dim: #94a3b8; --border: #1e293b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 1.5rem 1rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: radial-gradient(circle at top, #13233a 0%, var(--bg) 65%); color: var(--text); min-height: 100vh; display: flex; justify-content: center; align-items: center; }
+  .portal-card { background: var(--card); backdrop-filter: blur(14px); border: 1px solid #334155; border-radius: 18px; padding: 1.75rem; max-width: 480px; width: 100%; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.5); }
+  .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 1.25rem; }
+  .online-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #34d399; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #34d399; display: inline-block; }
+  h1 { font-size: 1.35rem; margin: 4px 0 4px 0; font-weight: 700; }
+  .subtitle { color: var(--dim); font-size: 0.85rem; margin: 0; }
+  .ver-badge { font-size: 0.72rem; font-family: monospace; color: #cbd5e1; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; white-space: nowrap; }
+  .search-form { display: flex; gap: 8px; margin-bottom: 0.5rem; }
+  input { flex: 1; min-width: 0; padding: 0.72rem 0.9rem; border-radius: 9px; border: 1px solid #334155; background: #020617; color: var(--text); font-size: 0.92rem; }
+  input:focus { outline: none; border-color: var(--accent); }
+  button.primary { padding: 0.72rem 1rem; background: var(--accent); color: #fff; border: none; border-radius: 9px; font-weight: 600; font-size: 0.9rem; cursor: pointer; white-space: nowrap; transition: filter 0.15s; }
+  button.primary:hover { filter: brightness(1.1); }
+  .hint { color: var(--dim); font-size: 0.74rem; margin-bottom: 1rem; }
+  #result { display: none; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1rem; margin-top: 1rem; }
+  .user-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .user-name { font-size: 1.05rem; font-weight: 700; }
+  .user-kind { font-size: 0.76rem; color: #38bdf8; margin-top: 2px; }
+  .status-pill { font-size: 0.72rem; font-weight: 700; padding: 3px 10px; border-radius: 999px; }
+  .st-ok { background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); }
+  .st-bad { background: rgba(244, 63, 94, 0.15); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.3); }
+  .stat-row { display: flex; justify-content: space-between; font-size: 0.82rem; margin-bottom: 6px; color: var(--dim); }
+  .stat-row strong { color: var(--text); }
+  .progress { background: #1e293b; height: 8px; border-radius: 999px; overflow: hidden; margin-bottom: 12px; }
+  .progress-fill { background: linear-gradient(90deg, #0ea5e9, #34d399); height: 100%; transition: width 0.4s ease; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .mini-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 10px; font-size: 0.78rem; }
+  .mini-label { color: var(--dim); font-size: 0.7rem; }
+  .mini-val { font-weight: 600; margin-top: 2px; }
+  .actions { display: flex; gap: 8px; }
+  .btn-connect { flex: 1; text-align: center; text-decoration: none; background: #16a34a; color: #fff; padding: 0.68rem 0.9rem; border-radius: 8px; font-weight: 600; font-size: 0.86rem; }
+  .btn-copy { padding: 0.68rem 0.9rem; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: var(--text); font-weight: 600; font-size: 0.86rem; cursor: pointer; }
+  .qr-wrap { text-align: center; margin-top: 12px; padding-top: 12px; border-top: 1px solid #1e293b; }
+  .qr-wrap img { border-radius: 8px; background: #fff; padding: 6px; }
+  .foot { display: flex; justify-content: space-between; margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border); font-size: 0.72rem; color: #64748b; }
 </style>
 </head>
 <body>
 <div class="portal-card">
-  <h1>🛡️ MTProxy User Portal</h1>
-  <div class="subtitle">Check your live quota, status & connection link</div>
-  <input type="text" id="secInput" placeholder="Paste your Secret Key (ee...)" autocomplete="off">
-  <button onclick="lookup()">Check Status</button>
+  <div class="head">
+    <div>
+      <div class="online-pill"><span class="dot"></span><span id="srvName">MTProxyMax</span></div>
+      <h1>Access Portal</h1>
+      <p class="subtitle">Check live bandwidth, expiry, and Telegram connection link</p>
+    </div>
+    <span class="ver-badge" id="srvVer">Portal</span>
+  </div>
+  <form class="search-form" onsubmit="event.preventDefault(); lookup();">
+    <input type="text" id="secInput" placeholder="Paste secret key or Telegram proxy URL..." autocomplete="off" />
+    <button class="primary" type="submit">Lookup</button>
+  </form>
+  <div class="hint">Private token-hashed lookup — usernames cannot be enumerated.</div>
   <div id="result"></div>
+  <div class="foot">
+    <span>Token-hashed privacy</span>
+    <span id="srvUpdated"></span>
+  </div>
 </div>
 <script>
-async function lookup() {
-  const q = document.getElementById('secInput').value.trim();
-  const resDiv = document.getElementById('result');
-  if(!q) return;
-  try {
-    const resp = await fetch('data.json');
-    const data = await resp.json();
-    let u = data.users[q];
-    if(!u) {
-      for(let k in data.users) { if(data.users[k].label.toLowerCase() === q.toLowerCase()) { u = data.users[k]; break; } }
+// Pure-JS SHA-256 (works on plain http://<ip> where window.crypto.subtle is unavailable).
+function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  const words = [];
+  for (let i = 0; i < bytes.length; i++) words[i >> 2] |= bytes[i] << (24 - (i % 4) * 8);
+  words[bytes.length >> 2] |= 0x80 << (24 - (bytes.length % 4) * 8);
+  words[(((bytes.length + 8) >> 6) << 4) + 15] = bytes.length * 8;
+  const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const rotr = (n, x) => (x >>> n) | (x << (32 - n));
+  for (let i = 0; i < words.length; i += 16) {
+    const W = words.slice(i, i + 16);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(7, W[t-15]) ^ rotr(18, W[t-15]) ^ (W[t-15] >>> 3);
+      const s1 = rotr(17, W[t-2]) ^ rotr(19, W[t-2]) ^ (W[t-2] >>> 10);
+      W[t] = (W[t-16] + s0 + W[t-7] + s1) | 0;
     }
-    if(!u) { resDiv.style.display='block'; resDiv.innerHTML='<div style="color:#f85149;text-align:center;">❌ Secret or user not found.</div>'; return; }
-    resDiv.style.display='block';
-    resDiv.innerHTML = `
-      <div class="stat-row"><span>Status:</span><strong style="color:${u.status==='Active'?'#3fb950':'#f85149'}">${u.status}</strong></div>
-      <div class="stat-row"><span>Account:</span><strong>${u.label}</strong></div>
-      <div class="stat-row"><span>Data Consumed:</span><strong>${u.used_human} / ${u.quota_human}</strong></div>
-      <div class="progress"><div class="progress-fill" style="width:${Math.min(u.usage_percent,100)}%;background:${u.usage_percent>90?'#f85149':'#2f81f7'}"></div></div>
-      <div class="stat-row"><span>Expires:</span><strong>${u.expires}</strong></div>
-      <a class="connect-btn" href="${u.link}">🚀 One-Click Connect</a>
-    `;
-  } catch(e) { resDiv.style.display='block'; resDiv.innerHTML='<div style="color:#f85149;text-align:center;">❌ Error loading data.</div>'; }
+    let [a,b,c,d,e,f,g,h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[t] + (W[t] | 0)) | 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H = [(H[0]+a)|0,(H[1]+b)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
+  }
+  return H.map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function extractToken(raw) {
+  const s = raw.trim();
+  const m = s.match(/[?&]secret=([^&#]+)/i);
+  return m ? decodeURIComponent(m[1]) : s;
+}
+
+async function initMeta() {
+  try {
+    const r = await fetch('meta.json', { cache: 'no-store' });
+    if (!r.ok) return;
+    const m = await r.json();
+    if (m.server_label) document.getElementById('srvName').textContent = m.server_label;
+    if (m.version) document.getElementById('srvVer').textContent = 'v' + m.version;
+    if (m.updated_at) document.getElementById('srvUpdated').textContent = 'Updated: ' + m.updated_at;
+  } catch (_) {}
+}
+
+async function lookup() {
+  const raw = document.getElementById('secInput').value;
+  const tok = extractToken(raw);
+  const resDiv = document.getElementById('result');
+  if (!tok) return;
+  resDiv.style.display = 'block';
+  resDiv.innerHTML = '<div style="text-align:center;color:#94a3b8;font-size:0.85rem;">Looking up token...</div>';
+  let u = null;
+  const candidates = [tok, tok.toLowerCase()];
+  for (const c of [...new Set(candidates)]) {
+    try {
+      const resp = await fetch('u/' + sha256Hex(c) + '.json', { cache: 'no-store' });
+      if (resp.ok) { u = await resp.json(); break; }
+    } catch (_) {}
+  }
+  if (!u) {
+    resDiv.innerHTML = '<div style="color:#fb7185;text-align:center;font-size:0.86rem;">Token not found or access disabled.</div>';
+    return;
+  }
+  const active = u.status === 'Active';
+  const pct = Math.min(Number(u.usage_percent || 0), 100);
+  const qrBlock = u.qr_data_uri ? `<div class="qr-wrap"><img src="${escHtml(u.qr_data_uri)}" width="140" height="140" alt="QR Code" /></div>` : '';
+  const connectBtn = u.link ? `<a class="btn-connect" href="${escHtml(u.link)}">Open in Telegram</a><button class="btn-copy" type="button" id="copyBtn">Copy Link</button>` : '<span style="color:#94a3b8;font-size:0.8rem;">No connection link configured</span>';
+  resDiv.innerHTML = `
+    <div class="user-top">
+      <div>
+        <div class="user-name">${escHtml(u.label)}</div>
+        <div class="user-kind">${escHtml(u.kind || 'Proxy')} &middot; ${escHtml(u.endpoint || '')}</div>
+      </div>
+      <span class="status-pill ${active ? 'st-ok' : 'st-bad'}">${escHtml(u.status)}</span>
+    </div>
+    <div class="stat-row"><span>Data Consumed</span><strong>${escHtml(u.used_human)} / ${escHtml(u.quota_human)}</strong></div>
+    <div class="progress"><div class="progress-fill" style="width:${pct}%"></div></div>
+    <div class="grid2">
+      <div class="mini-card"><div class="mini-label">IP Limit</div><div class="mini-val">${escHtml(u.ips_limit || 'Unlimited')}</div></div>
+      <div class="mini-card"><div class="mini-label">Expires</div><div class="mini-val">${escHtml(u.expires || 'never')}</div></div>
+    </div>
+    <div class="actions">${connectBtn}</div>
+    ${qrBlock}
+  `;
+  const cp = document.getElementById('copyBtn');
+  if (cp && u.link) {
+    cp.addEventListener('click', () => {
+      navigator.clipboard?.writeText(u.link);
+      cp.textContent = 'Copied!';
+      setTimeout(() => { cp.textContent = 'Copy Link'; }, 1400);
+    });
+  }
+}
+
+initMeta();
+if (window.location.hash && window.location.hash.length > 1) {
+  document.getElementById('secInput').value = decodeURIComponent(window.location.hash.slice(1));
+  lookup();
 }
 </script>
 </body>
 </html>
 HTML_EOF
-    log_success "Decoupled Web Portal generated at ${PORTAL_WWW}/index.html"
+    chmod 644 "${PORTAL_WWW}/index.html" 2>/dev/null || true
+    log_success "Decoupled Web Portal v2 generated at ${PORTAL_WWW}/index.html"
 }
 
 portal_serve() {
     local port="${1:-${PORTAL_PORT:-8080}}"
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid portal port: ${port}"; return 1; }
     portal_generate
-    log_info "Starting lightweight Self-Service Web Portal on port ${port}..."
-    if command -v python3 &>/dev/null; then
-        (cd "$PORTAL_WWW" && nohup python3 -m http.server "$port" >/dev/null 2>&1 &)
-        log_success "Portal running on http://$(get_cached_ip):${port}"
-    else
+    portal_stop 2>/dev/null || true
+    log_info "Starting Self-Service Web Portal v2 on port ${port}..."
+    if ! command -v python3 &>/dev/null; then
         log_error "python3 required to run built-in portal server."
+        return 1
     fi
+    mkdir -p "$PORTAL_DIR"
+    nohup python3 -m http.server "$port" --directory "$PORTAL_WWW" >/dev/null 2>&1 &
+    local pid=$!
+    echo "$pid" > "$PORTAL_PID_FILE"
+    chmod 600 "$PORTAL_PID_FILE" 2>/dev/null || true
+    sleep 0.3
+    if kill -0 "$pid" 2>/dev/null; then
+        log_success "Portal running on http://$(get_cached_ip):${port} (PID ${pid})"
+    else
+        rm -f "$PORTAL_PID_FILE"
+        log_error "Portal failed to bind port ${port} (port in use or permission denied)."
+        return 1
+    fi
+}
+
+# ── Section 13k: Token-Protected Admin Web UI ──────────────
+webui_ensure_token() {
+    mkdir -p "$INSTALL_DIR"
+    if [ -s "$WEBUI_TOKEN_FILE" ]; then
+        chmod 600 "$WEBUI_TOKEN_FILE" 2>/dev/null || true
+        cat "$WEBUI_TOKEN_FILE"
+        return 0
+    fi
+    webui_rotate_token >/dev/null
+    cat "$WEBUI_TOKEN_FILE"
+}
+
+webui_rotate_token() {
+    mkdir -p "$INSTALL_DIR"
+    local tok=""
+    if command -v openssl >/dev/null 2>&1; then
+        tok=$(openssl rand -hex 32 2>/dev/null || echo "")
+    fi
+    if [ -z "$tok" ] && command -v python3 >/dev/null 2>&1; then
+        tok=$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null || echo "")
+    fi
+    if [ -z "$tok" ] && [ -r /dev/urandom ]; then
+        tok=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    fi
+    [ -n "$tok" ] || { log_error "Unable to generate random WebUI token."; return 1; }
+    local old_umask; old_umask=$(umask)
+    umask 077
+    printf '%s\n' "$tok" > "$WEBUI_TOKEN_FILE"
+    umask "$old_umask"
+    chmod 600 "$WEBUI_TOKEN_FILE" 2>/dev/null || true
+    printf '%s\n' "$tok"
+}
+
+webui_is_running() {
+    if [ -f "$WEBUI_PID_FILE" ]; then
+        local pid; pid=$(cat "$WEBUI_PID_FILE" 2>/dev/null)
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+_webui_write_server() {
+    local dest="${INSTALL_DIR}/webui_server.py"
+    local old_umask; old_umask=$(umask)
+    umask 077
+    cat > "$dest" <<'PY'
+#!/usr/bin/env python3
+import hmac
+import html as html_mod
+import http.server
+import json
+import os
+import re
+import socketserver
+import subprocess
+import tempfile
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+LIMIT_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+MAX_BODY = 16384
+
+
+def cfg_env():
+    install_dir = Path(os.environ.get("MTPROXYMAX_INSTALL_DIR", "/opt/mtproxymax"))
+    return {
+        "cli": os.environ.get("MTPROXYMAX_CLI", str(install_dir / "mtproxymax")),
+        "install_dir": install_dir,
+        "config_dir": Path(os.environ.get("MTPROXYMAX_CONFIG_DIR", str(install_dir / "mtproxy"))),
+        "settings_file": Path(os.environ.get("MTPROXYMAX_SETTINGS_FILE", str(install_dir / "settings.conf"))),
+        "secrets_file": Path(os.environ.get("MTPROXYMAX_SECRETS_FILE", str(install_dir / "secrets.conf"))),
+        "audit_log": Path(os.environ.get("MTPROXYMAX_AUDIT_LOG", str(install_dir / "audit.log"))),
+        "token_file": Path(os.environ.get("MTPROXYMAX_WEBUI_TOKEN_FILE", str(install_dir / ".webui_token"))),
+        "container": os.environ.get("MTPROXYMAX_CONTAINER_NAME", "mtproxymax"),
+        "version": os.environ.get("MTPROXYMAX_VERSION", "1.4.2-LTS"),
+    }
+
+
+def read_settings(path):
+    res = {}
+    if not path.is_file():
+        return res
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+            v = v[1:-1]
+        res[k.strip()] = v
+    return res
+
+
+def load_cum_stats(install_dir):
+    stats = {}
+    ut = install_dir / "relay_stats" / "user_traffic"
+    if ut.is_file():
+        for line in ut.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split("|")
+            if len(parts) >= 3 and LABEL_RE.fullmatch(parts[0]):
+                try:
+                    stats[parts[0]] = (int(parts[1]), int(parts[2]))
+                except ValueError:
+                    pass
+    return stats
+
+
+def check_token(provided):
+    tf = cfg_env()["token_file"]
+    if not tf.is_file():
+        return False
+    expected = tf.read_text(encoding="utf-8", errors="replace").strip()
+    return bool(expected) and hmac.compare_digest(expected, (provided or "").strip())
+
+
+def build_native_users(env, settings):
+    sf = env["secrets_file"]
+    stats = load_cum_stats(env["install_dir"])
+    domain = settings.get("PROXY_DOMAIN", "cloudflare.com").split(",")[0].strip() or "cloudflare.com"
+    port = settings.get("PROXY_PORT", "443")
+    ip = settings.get("CUSTOM_IP", "").strip() or os.environ.get("MTPROXYMAX_PUBLIC_IP", "127.0.0.1")
+    masking = settings.get("MASKING_ENABLED", "true") != "false"
+    dh = domain.encode("utf-8").hex()
+    users = []
+    if sf.is_file():
+        for line in sf.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            label = parts[0]
+            sec = parts[1]
+            created = parts[2] if len(parts) > 2 else ""
+            enabled = (parts[3] if len(parts) > 3 else "true") != "false"
+            max_conns = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            max_ips = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+            quota = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+            expires = parts[7] if len(parts) > 7 and parts[7] not in ("", "0") else "never"
+            notes = parts[8] if len(parts) > 8 else ""
+            fs = f"ee{sec}{dh}" if masking else f"dd{sec}"
+            rx, tx = stats.get(label, (0, 0))
+            users.append({
+                "label": label,
+                "kind": "MTProto",
+                "enabled": enabled,
+                "created": created,
+                "conns": max_conns,
+                "ips": max_ips,
+                "quota": quota,
+                "used": rx + tx,
+                "expires": expires,
+                "notes": notes,
+                "link": f"tg://proxy?server={ip}&port={port}&secret={fs}",
+            })
+    return users
+
+
+def build_web_users(env):
+    state = env["config_dir"] / ".web-import.json"
+    cfg_file = env["config_dir"] / "config.toml"
+    if not state.is_file() or not cfg_file.is_file():
+        return []
+    r = subprocess.run([env["cli"], "_internal-web-dump"], capture_output=True, text=True, timeout=10, check=False)
+    if r.returncode == 0 and r.stdout.strip().startswith("["):
+        try:
+            data = json.loads(r.stdout)
+            stats = load_cum_stats(env["install_dir"])
+            for u in data:
+                rx, tx = stats.get(u.get("user", ""), (0, 0))
+                u["used"] = rx + tx
+            return data
+        except json.JSONDecodeError:
+            pass
+    return []
+
+
+def run_cli_action(env, args):
+    return subprocess.run([env["cli"], *args], capture_output=True, text=True, timeout=25, check=False)
+
+
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MTProxyMax Admin Web UI</title>
+<style>
+:root { --bg: #070b12; --card: #0f172a; --panel: #020617; --border: #1e293b; --accent: #0ea5e9; --ok: #22c55e; --bad: #f43f5e; --text: #f1f5f9; --dim: #94a3b8; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+.top { background: var(--card); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+.pill { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: rgba(14,165,233,0.15); color: #38bdf8; border: 1px solid rgba(14,165,233,0.3); }
+.container { max-width: 1120px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.kpi-l { color: var(--dim); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-v { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+input, select { background: var(--panel); color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; font-size: 0.85rem; }
+button { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; font-weight: 600; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: #fb7185; border-color: rgba(244,63,94,0.4); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 0.85rem; }
+th { color: var(--dim); font-size: 0.75rem; text-transform: uppercase; }
+.st-on { color: #4ade80; font-weight: 700; }
+.st-off { color: #fb7185; font-weight: 700; }
+.bar { background: #1e293b; height: 5px; border-radius: 3px; width: 90px; overflow: hidden; margin-top: 4px; }
+.bar > div { background: linear-gradient(90deg, #0ea5e9, #22c55e); height: 100%; }
+pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.8rem; color: #cbd5e1; max-height: 240px; }
+.auth-overlay { position: fixed; inset: 0; background: rgba(7,11,18,0.92); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+.auth-box { max-width: 400px; width: 100%; background: var(--card); border: 1px solid #334155; border-radius: 14px; padding: 24px; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="authModal" class="auth-overlay">
+  <form class="auth-box" onsubmit="event.preventDefault(); saveToken();">
+    <h2 style="margin:0 0 6px 0;font-size:1.2rem;">MTProxyMax Admin Console</h2>
+    <p style="margin:0 0 14px 0;font-size:0.84rem;color:var(--dim);">Enter the Admin WebUI token from <code>mtproxymax webui token</code></p>
+    <input id="tokInput" type="password" placeholder="Paste admin token..." style="width:100%;margin-bottom:12px;" required />
+    <button type="submit" class="primary" style="width:100%;">Unlock Console</button>
+    <div id="authErr" style="color:#fb7185;font-size:0.8rem;margin-top:8px;"></div>
+  </form>
+</div>
+<div class="top">
+  <div class="brand">MTProxyMax Admin <span class="pill" id="verPill">...</span></div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <button onclick="downloadReport('html')">Export HTML</button>
+    <button onclick="downloadReport('csv')">Export CSV</button>
+    <button onclick="refreshAll()" class="primary">Refresh</button>
+    <button onclick="logout()">Lock</button>
+  </div>
+</div>
+<div class="container">
+  <div class="kpis" id="kpis"></div>
+  <div class="card">
+    <div class="toolbar">
+      <strong>Users (MTProto &amp; Telemt WEB)</strong>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        <input id="searchInput" type="text" placeholder="Filter users..." oninput="renderUsers()" />
+        <input id="newUserLabel" type="text" placeholder="New user name..." />
+        <select id="newUserType"><option value="native">MTProto</option><option value="web">Telemt WEB</option></select>
+        <button class="primary" onclick="addUser()">+ Add User</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>User</th><th>Type</th><th>Status</th><th>Traffic / Quota</th><th>Expires</th><th>Actions</th></tr></thead>
+        <tbody id="usersBody"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <div class="toolbar"><strong>Telemt WEB Status &amp; Listeners</strong></div>
+    <pre id="webBox">Loading...</pre>
+  </div>
+  <div class="card">
+    <div class="toolbar"><strong>Recent Audit Log</strong></div>
+    <pre id="auditBox">Loading...</pre>
+  </div>
+</div>
+<script>
+let TOKEN = sessionStorage.getItem('mtpmx_token') || '';
+let ALL_USERS = [];
+
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n/1048576).toFixed(2) + ' MB';
+  return (n/1073741824).toFixed(2) + ' GB';
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'X-MTProxyMax-Token': TOKEN, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    document.getElementById('authModal').classList.remove('hidden');
+    throw new Error('Unauthorized');
+  }
+  return res;
+}
+
+async function saveToken() {
+  TOKEN = document.getElementById('tokInput').value.trim();
+  if (!TOKEN) return;
+  try {
+    const r = await api('/api/summary');
+    if (r.ok) {
+      sessionStorage.setItem('mtpmx_token', TOKEN);
+      document.getElementById('authModal').classList.add('hidden');
+      document.getElementById('authErr').textContent = '';
+      refreshAll();
+    }
+  } catch (_) {
+    document.getElementById('authErr').textContent = 'Invalid admin token.';
+  }
+}
+
+function logout() {
+  TOKEN = '';
+  sessionStorage.removeItem('mtpmx_token');
+  document.getElementById('authModal').classList.remove('hidden');
+}
+
+async function refreshAll() {
+  try {
+    const [sumRes, usrRes, webRes, audRes] = await Promise.all([api('/api/summary'), api('/api/users'), api('/api/web-status'), api('/api/audit')]);
+    const sum = await sumRes.json();
+    const usr = await usrRes.json();
+    const web = await webRes.json();
+    const aud = await audRes.json();
+    document.getElementById('verPill').textContent = 'v' + sum.version + ' · Engine ' + sum.engine_version;
+    document.getElementById('kpis').innerHTML = `
+      <div class="card"><div class="kpi-l">Server</div><div class="kpi-v">${esc(sum.server_label)}</div></div>
+      <div class="card"><div class="kpi-l">Proxy Status</div><div class="kpi-v" style="color:${sum.proxy_running?'#4ade80':'#facc15'}">${sum.proxy_running?'RUNNING':'STOPPED'}</div></div>
+      <div class="card"><div class="kpi-l">Port / Domain</div><div class="kpi-v">${sum.port}</div></div>
+      <div class="card"><div class="kpi-l">Users (Native / WEB)</div><div class="kpi-v">${usr.native.length} / ${usr.web.length}</div></div>
+      <div class="card"><div class="kpi-l">Portal v2</div><div class="kpi-v">${sum.portal_enabled?'Enabled':'Disabled'}</div></div>
+    `;
+    ALL_USERS = [
+      ...usr.native.map(u => ({ ...u, name: u.label, scope: 'native' })),
+      ...usr.web.map(u => ({ ...u, name: u.user, kind: 'Telemt WEB', scope: 'web', link: (u.links && u.links[0]) || '' }))
+    ];
+    renderUsers();
+    document.getElementById('webBox').textContent = web.summary || 'WEB not configured.';
+    document.getElementById('auditBox').textContent = (aud.lines || []).join('\\n') || 'No audit entries yet.';
+  } catch (_) {}
+}
+
+function renderUsers() {
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const rows = ALL_USERS.filter(u => !q || u.name.toLowerCase().includes(q) || u.kind.toLowerCase().includes(q));
+  document.getElementById('usersBody').innerHTML = rows.map(u => {
+    const quota = u.quota > 0 ? fmtBytes(u.quota) : 'Unmetered';
+    const pct = u.quota > 0 ? Math.min(100, Math.round(u.used * 100 / u.quota)) : 0;
+    const bar = u.quota > 0 ? `<div class="bar"><div style="width:${pct}%"></div></div>` : '';
+    const toggleAct = u.scope === 'native' ? (u.enabled ? 'native_disable' : 'native_enable') : (u.enabled ? 'web_disable' : 'web_enable');
+    const rotAct = u.scope === 'native' ? 'native_rotate' : 'web_rotate';
+    const remAct = u.scope === 'native' ? 'native_remove' : 'web_remove';
+    return `<tr>
+      <td><strong>${esc(u.name)}</strong></td>
+      <td><span class="pill">${esc(u.kind)}</span></td>
+      <td><span class="${u.enabled?'st-on':'st-off'}">${u.enabled?'Active':'Disabled'}</span></td>
+      <td>${fmtBytes(u.used)} / ${quota}${bar}</td>
+      <td>${esc(u.expires || 'never')}</td>
+      <td style="display:flex;flex-wrap:wrap;gap:4px;">
+        ${u.link ? `<button onclick="copyTxt('${esc(u.link)}', this)">Copy Link</button>` : ''}
+        <button onclick="doAction('${toggleAct}','${esc(u.name)}')">${u.enabled?'Disable':'Enable'}</button>
+        <button onclick="doAction('${rotAct}','${esc(u.name)}')">Rotate</button>
+        <button class="danger" onclick="if(confirm('Remove user ${esc(u.name)}?')) doAction('${remAct}','${esc(u.name)}')">Remove</button>
+      </td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" style="color:var(--dim);text-align:center;">No matching users.</td></tr>';
+}
+
+function copyTxt(t, btn) {
+  navigator.clipboard?.writeText(t);
+  const old = btn.textContent;
+  btn.textContent = 'Copied!';
+  setTimeout(() => { btn.textContent = old; }, 1200);
+}
+
+async function addUser() {
+  const name = document.getElementById('newUserLabel').value.trim();
+  const kind = document.getElementById('newUserType').value;
+  if (!name) return;
+  await doAction(kind === 'web' ? 'web_add' : 'native_add', name);
+  document.getElementById('newUserLabel').value = '';
+}
+
+async function doAction(action, user) {
+  const res = await api('/api/action', { method: 'POST', body: JSON.stringify({ action, user }) });
+  const data = await res.json();
+  if (!res.ok) alert(data.error || 'Action failed');
+  refreshAll();
+}
+
+async function downloadReport(fmt) {
+  const res = await api('/api/export?format=' + encodeURIComponent(fmt));
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'mtproxymax_report.' + fmt;
+  a.click();
+}
+
+if (TOKEN) { document.getElementById('authModal').classList.add('hidden'); refreshAll(); }
+</script>
+</body>
+</html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra_headers=None):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _authed(self):
+        return check_token(self.headers.get("X-MTProxyMax-Token", ""))
+
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        env = cfg_env()
+        if parsed.path == "/":
+            self._send(200, ADMIN_HTML, "text/html; charset=utf-8")
+            return
+        if not parsed.path.startswith("/api/"):
+            self._send(404, json.dumps({"error": "Not found"}))
+            return
+        if not self._authed():
+            self._send(401, json.dumps({"error": "Unauthorized"}))
+            return
+
+        settings = read_settings(env["settings_file"])
+        if parsed.path == "/api/summary":
+            r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", env["container"]], capture_output=True, text=True, check=False)
+            running = r.returncode == 0 and r.stdout.strip() == "true"
+            self._send(200, json.dumps({
+                "version": env["version"],
+                "engine_version": settings.get("TELEMT_VERSION", "3.5.17"),
+                "server_label": settings.get("TELEGRAM_SERVER_LABEL", "MTProxyMax"),
+                "port": int(settings.get("PROXY_PORT", "443") or 443),
+                "domain": settings.get("PROXY_DOMAIN", "cloudflare.com"),
+                "portal_enabled": settings.get("PORTAL_ENABLED", "false") == "true",
+                "proxy_running": running,
+            }))
+        elif parsed.path == "/api/users":
+            self._send(200, json.dumps({"native": build_native_users(env, settings), "web": build_web_users(env)}))
+        elif parsed.path == "/api/web-status":
+            r = run_cli_action(env, ["web", "status"])
+            self._send(200, json.dumps({"summary": (r.stdout + r.stderr).strip() or "WEB proxy is not configured."}))
+        elif parsed.path == "/api/audit":
+            lines = []
+            if env["audit_log"].is_file():
+                lines = env["audit_log"].read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
+            self._send(200, json.dumps({"lines": lines}))
+        elif parsed.path == "/api/export":
+            q = parse_qs(parsed.query)
+            fmt = (q.get("format") or ["html"])[0]
+            if fmt not in ("html", "csv"):
+                self._send(400, json.dumps({"error": "Invalid format"}))
+                return
+            with tempfile.NamedTemporaryFile(suffix=f".{fmt}", delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                r = run_cli_action(env, ["export-report", fmt, tmp_path])
+                if r.returncode != 0 or not os.path.isfile(tmp_path):
+                    self._send(500, json.dumps({"error": r.stderr.strip() or "Export failed"}))
+                    return
+                content = Path(tmp_path).read_bytes()
+                ctype = "text/csv; charset=utf-8" if fmt == "csv" else "text/html; charset=utf-8"
+                self._send(200, content, ctype, {"Content-Disposition": f'attachment; filename="mtproxymax_report.{fmt}"'})
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        else:
+            self._send(404, json.dumps({"error": "Not found"}))
+
+    def do_POST(self):
+        if self.path != "/api/action":
+            self._send(404, json.dumps({"error": "Not found"}))
+            return
+        if not self._authed():
+            self._send(401, json.dumps({"error": "Unauthorized"}))
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send(400, json.dumps({"error": "Invalid Content-Length"}))
+            return
+        if length <= 0 or length > MAX_BODY:
+            self._send(413, json.dumps({"error": "Payload size out of range"}))
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"error": "Invalid JSON"}))
+            return
+
+        action = body.get("action", "")
+        user = body.get("user", "")
+        env = cfg_env()
+        cmd = None
+        if action in ("native_add", "native_enable", "native_disable", "native_rotate", "native_remove"):
+            if not LABEL_RE.fullmatch(user):
+                self._send(400, json.dumps({"error": "Invalid label"}))
+                return
+            sub = action.split("_", 1)[1]
+            cmd = ["secret", sub, user]
+        elif action in ("web_add", "web_enable", "web_disable", "web_rotate", "web_remove"):
+            if not LABEL_RE.fullmatch(user):
+                self._send(400, json.dumps({"error": "Invalid WEB username"}))
+                return
+            sub = action.split("_", 1)[1]
+            cmd = ["web", sub, user]
+        elif action == "portal_generate":
+            cmd = ["portal", "generate"]
+        else:
+            self._send(400, json.dumps({"error": "Unsupported action"}))
+            return
+
+        r = run_cli_action(env, cmd)
+        if r.returncode != 0:
+            self._send(400, json.dumps({"error": (r.stderr or r.stdout).strip() or "Command failed"}))
+            return
+        self._send(200, json.dumps({"ok": True, "output": r.stdout.strip()}))
+
+
+class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    bind = os.environ.get("MTPROXYMAX_WEBUI_BIND", "127.0.0.1")
+    port = int(os.environ.get("MTPROXYMAX_WEBUI_PORT", "8440"))
+    server = ReusableTCPServer((bind, port), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+PY
+    umask "$old_umask"
+    chmod 700 "$dest" 2>/dev/null || true
+}
+
+webui_stop() {
+    if [ -f "$WEBUI_PID_FILE" ]; then
+        local pid; pid=$(cat "$WEBUI_PID_FILE" 2>/dev/null)
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            local i=0
+            while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            kill -9 "$pid" 2>/dev/null || true
+            log_success "Admin Web UI stopped (PID ${pid})"
+        fi
+        rm -f "$WEBUI_PID_FILE"
+    fi
+}
+
+webui_start() {
+    local port="${WEBUI_PORT:-8440}" bind="${WEBUI_BIND:-127.0.0.1}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port) port="${2:-}"; shift 2 ;;
+            --bind) bind="${2:-}"; shift 2 ;;
+            *) log_error "Usage: mtproxymax webui start [--port 8440] [--bind 127.0.0.1]"; return 1 ;;
+        esac
+    done
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid WebUI port: ${port}"; return 1; }
+    [ -n "$bind" ] || bind="127.0.0.1"
+    command -v python3 >/dev/null 2>&1 || { log_error "python3 is required to run the Admin Web UI."; return 1; }
+
+    webui_stop 2>/dev/null || true
+    webui_ensure_token >/dev/null
+    _webui_write_server
+
+    WEBUI_PORT="$port"
+    WEBUI_BIND="$bind"
+    WEBUI_ENABLED="true"
+    save_settings
+
+    local cli_bin="${INSTALL_DIR}/mtproxymax"
+    [ -x "$cli_bin" ] || cli_bin="$0"
+
+    if [ "$bind" != "127.0.0.1" ] && [ "$bind" != "::1" ]; then
+        log_warn "Binding Admin Web UI to ${bind} exposes HTTP directly; terminate TLS via NGINX/Caddy in front of it."
+    fi
+
+    MTPROXYMAX_CLI="$cli_bin" \
+    MTPROXYMAX_INSTALL_DIR="$INSTALL_DIR" \
+    MTPROXYMAX_CONFIG_DIR="$CONFIG_DIR" \
+    MTPROXYMAX_SETTINGS_FILE="$SETTINGS_FILE" \
+    MTPROXYMAX_SECRETS_FILE="$SECRETS_FILE" \
+    MTPROXYMAX_AUDIT_LOG="$_AUDIT_LOG" \
+    MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
+    MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
+    MTPROXYMAX_VERSION="$VERSION" \
+    MTPROXYMAX_PUBLIC_IP="$(get_cached_ip 2>/dev/null || echo '127.0.0.1')" \
+    MTPROXYMAX_WEBUI_BIND="$bind" \
+    MTPROXYMAX_WEBUI_PORT="$port" \
+        nohup python3 -I "${INSTALL_DIR}/webui_server.py" >/dev/null 2>&1 &
+    local pid=$!
+    echo "$pid" > "$WEBUI_PID_FILE"
+    chmod 600 "$WEBUI_PID_FILE" 2>/dev/null || true
+    sleep 0.4
+    if kill -0 "$pid" 2>/dev/null; then
+        log_success "Admin Web UI running at http://${bind}:${port} (PID ${pid})"
+        log_info "Retrieve token: mtproxymax webui token"
+        if [ "$bind" = "127.0.0.1" ]; then
+            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@$(get_cached_ip)"
+        fi
+    else
+        rm -f "$WEBUI_PID_FILE"
+        log_error "Admin Web UI failed to start on ${bind}:${port}"
+        return 1
+    fi
+}
+
+webui_status() {
+    load_settings
+    local running="STOPPED" pid_info=""
+    if webui_is_running; then
+        running="${GREEN}RUNNING${NC}"
+        pid_info=" (PID $(cat "$WEBUI_PID_FILE" 2>/dev/null))"
+    else
+        running="${YELLOW}STOPPED${NC}"
+    fi
+    echo -e "  ${BOLD}Admin Web UI:${NC} ${running}${pid_info} (${WEBUI_BIND:-127.0.0.1}:${WEBUI_PORT:-8440})"
+}
+
+show_webui_menu() {
+    while true; do
+        clear_screen
+        draw_header "ADMIN WEB UI CONTROL PLANE"
+        echo ""
+        load_settings
+        webui_status
+        echo -e "  ${BOLD}Token file:${NC} ${WEBUI_TOKEN_FILE}"
+        echo ""
+        echo -e "  ${DIM}[1]${NC} Start / Restart Admin Web UI"
+        echo -e "  ${DIM}[2]${NC} Stop Admin Web UI"
+        echo -e "  ${DIM}[3]${NC} Change Port (${WEBUI_PORT:-8440})"
+        echo -e "  ${DIM}[4]${NC} Show Admin Token"
+        echo -e "  ${DIM}[5]${NC} Rotate Admin Token"
+        echo -e "  ${DIM}[0]${NC} Back"
+        echo ""
+        local choice
+        choice=$(read_choice "Choice" "0")
+        case "$choice" in
+            1) check_root; webui_start --port "${WEBUI_PORT:-8440}" --bind "${WEBUI_BIND:-127.0.0.1}" || true; press_any_key ;;
+            2) check_root; webui_stop; WEBUI_ENABLED="false"; save_settings; press_any_key ;;
+            3)
+                echo -en "  ${BOLD}Enter new Admin WebUI port (e.g. 8440):${NC} "
+                local wp; read -r wp
+                if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
+                    WEBUI_PORT="$wp"; save_settings; log_success "Admin WebUI port set to $wp"
+                else
+                    log_error "Invalid port"
+                fi
+                press_any_key
+                ;;
+            4) check_root; echo -e "\n  ${BOLD}Admin Token:${NC} $(webui_ensure_token)\n"; press_any_key ;;
+            5) check_root; webui_rotate_token >/dev/null; log_success "Admin WebUI token rotated."; press_any_key ;;
+            0|q|Q|"") return ;;
+        esac
+    done
 }
 
 # ── Section 13f: Automated Hostile Scanner Shield ───────────
@@ -17303,6 +18450,8 @@ uninstall() {
     log_info "Removing services..."
     telegram_remove_service
     main_service_remove
+    portal_stop 2>/dev/null || true
+    webui_stop 2>/dev/null || true
 
     log_info "Removing geo-blocking rules..."
     geoblock_remove_all
@@ -17890,7 +19039,8 @@ show_cli_help() {
     echo -e "    ${GREEN}admin add${NC} <chat_id> <role>     Add role-based Telegram admin (superadmin/reseller)"
     echo -e "    ${GREEN}admin remove${NC} <chat_id>         Remove Telegram admin"
     echo -e "    ${GREEN}admin list${NC}                     List role-based Telegram admins"
-    echo -e "    ${GREEN}portal${NC} [enable|disable|port|generate|serve|status] Manage Self-Service HTML Dashboard"
+    echo -e "    ${GREEN}portal${NC} [enable|disable|port|generate|serve|stop|status] Manage Self-Service HTML Dashboard"
+    echo -e "    ${GREEN}webui${NC}  [start|stop|status|token [--rotate]] Manage Token-Protected Admin Web UI"
     echo -e "    ${GREEN}scanner-shield${NC} [enable|disable|update|status] Automated Shodan/Censys Threat Scanner Shield"
     echo ""
     echo -e "  ${BOLD}Info & Help:${NC}"
@@ -17917,6 +19067,7 @@ _json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"    # backslash
     s="${s//\"/\\\"}"    # double quote
+    s="${s//$'\r'/\\r}"  # carriage return
     s="${s//$'\n'/\\n}"  # newline
     s="${s//$'\t'/\\t}"  # tab
     printf '%s' "$s"
@@ -19897,16 +21048,56 @@ cli_main() {
                 generate)
                     check_root
                     portal_generate
-                    portal_export_data
-                    log_success "Portal HTML and data generated in ${PORTAL_DIR}"
+                    log_success "Portal HTML and hashed token data generated in ${PORTAL_DIR}"
                     ;;
-                serve)
+                serve|start)
+                    check_root
                     portal_serve "${1:-}"
                     ;;
-                status|"")
-                    echo -e "  ${BOLD}Status Portal:${NC} $([ "${PORTAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}") (Port: ${PORTAL_PORT:-8080})"
+                stop)
+                    check_root
+                    portal_stop
                     ;;
-                *) log_error "Usage: mtproxymax portal [enable|disable|port|generate|serve|status]"; return 1 ;;
+                status|"")
+                    local p_state="STOPPED"
+                    portal_is_running && p_state="${GREEN}RUNNING (PID $(cat "$PORTAL_PID_FILE" 2>/dev/null))${NC}" || p_state="${YELLOW}STOPPED${NC}"
+                    echo -e "  ${BOLD}Status Portal:${NC} $([ "${PORTAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}") | Server: ${p_state} (Port: ${PORTAL_PORT:-8080})"
+                    ;;
+                *) log_error "Usage: mtproxymax portal [enable|disable|port|generate|serve|stop|status]"; return 1 ;;
+            esac
+            ;;
+
+        _internal-web-dump)
+            _web_users_dump_json
+            ;;
+
+        webui)
+            load_settings
+            local subcmd="${1:-status}"
+            shift 2>/dev/null || true
+            case "$subcmd" in
+                start)
+                    check_root
+                    webui_start "$@"
+                    ;;
+                stop)
+                    check_root
+                    webui_stop
+                    WEBUI_ENABLED="false"
+                    save_settings
+                    ;;
+                token)
+                    check_root
+                    if [ "${1:-}" = "--rotate" ]; then
+                        webui_rotate_token
+                    else
+                        webui_ensure_token
+                    fi
+                    ;;
+                status|"")
+                    webui_status
+                    ;;
+                *) log_error "Usage: mtproxymax webui [start [--port N] [--bind IP]|stop|status|token [--rotate]]"; return 1 ;;
             esac
             ;;
 
@@ -20496,7 +21687,8 @@ show_portal_menu() {
         echo -e "  ${DIM}[1]${NC} Toggle Portal Enable/Disable"
         echo -e "  ${DIM}[2]${NC} Change Portal Port"
         echo -e "  ${DIM}[3]${NC} Force Regenerate HTML Dashboard & Snapshot Data"
-        echo -e "  ${DIM}[4]${NC} Start/Test Local Portal Server Foreground"
+        echo -e "  ${DIM}[4]${NC} Start / Restart Background Portal Server"
+        echo -e "  ${DIM}[5]${NC} Stop Background Portal Server"
         echo -e "  ${DIM}[0]${NC} Back"
         echo ""
         local choice
@@ -20511,7 +21703,6 @@ show_portal_menu() {
                     PORTAL_ENABLED="true"
                     save_settings
                     portal_generate
-                    portal_export_data
                     log_success "Portal enabled"
                 fi
                 press_any_key
@@ -20530,12 +21721,18 @@ show_portal_menu() {
                 ;;
             3)
                 portal_generate
-                portal_export_data
                 log_success "Portal regenerated"
                 press_any_key
                 ;;
             4)
-                portal_serve
+                check_root
+                portal_serve || true
+                press_any_key
+                ;;
+            5)
+                check_root
+                portal_stop
+                press_any_key
                 ;;
             0|q|Q|"") return ;;
             *) ;;
@@ -20693,6 +21890,7 @@ show_enterprise_menu() {
         echo -e "  ${BRIGHT_CYAN}[5]${NC} Fleet Federation Telemetry Dashboard"
         echo -e "  ${BRIGHT_CYAN}[6]${NC} Automated Let's Encrypt / ACME SSL Shield"
         echo -e "  ${BRIGHT_CYAN}[7]${NC} Automated Off-Site Cloud & Telegram Backups"
+        echo -e "  ${BRIGHT_CYAN}[8]${NC} Admin Web UI Control Plane"
         echo -e "  ${DIM}[0]${NC} Back"
         echo ""
 
@@ -20706,6 +21904,7 @@ show_enterprise_menu() {
             5) show_fleet_menu ;;
             6) show_ssl_menu ;;
             7) show_backup_cloud_menu ;;
+            8) show_webui_menu ;;
             0|q|Q|"") return ;;
             *) ;;
         esac
@@ -20819,7 +22018,7 @@ show_web_menu() {
         clear_screen
         draw_header "WEB PROXY"
         show_web_status || true
-        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] Prepare a new WEB endpoint\n  [0] Back\n'
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] Prepare a new WEB endpoint\n  [4] List WEB users\n  [5] Add WEB user\n  [6] Show WEB user info & link\n  [7] Set WEB user limit (quota/ips/expires)\n  [8] Enable / Disable WEB user\n  [9] Rotate WEB user key\n  [d] Remove WEB user\n  [0] Back\n'
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1) import_web_config preview || true; press_any_key ;;
@@ -20841,7 +22040,69 @@ show_web_menu() {
                     --carrier "$carrier" --port "$port" --base-path "$base_path" || true
                 press_any_key
                 ;;
-            0|"") return ;;
+            4) list_web_users || true; press_any_key ;;
+            5)
+                check_root
+                local wuser wdom
+                wuser=$(read_choice "New WEB username" "")
+                [ -n "$wuser" ] || continue
+                wdom=$(read_choice "Target domain (optional if only one)" "")
+                if [ -n "$wdom" ]; then
+                    change_web_access add "$wuser" "$wdom" || true
+                else
+                    change_web_access add "$wuser" || true
+                fi
+                press_any_key
+                ;;
+            6)
+                local wuser
+                wuser=$(read_choice "WEB username" "")
+                [ -n "$wuser" ] || continue
+                _telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
+                _telemt_web_config link "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
+                press_any_key
+                ;;
+            7)
+                check_root
+                local wuser wfield wval
+                wuser=$(read_choice "WEB username" "")
+                [ -n "$wuser" ] || continue
+                wfield=$(read_choice "Limit field (quota, ips, expires)" "quota")
+                wval=$(read_choice "Limit value (e.g. 10G, 3, 30, YYYY-MM-DD, 0)" "")
+                [ -n "$wval" ] || continue
+                change_web_access setlimit "$wuser" "$wfield" "$wval" || true
+                press_any_key
+                ;;
+            8)
+                check_root
+                local wuser wact
+                wuser=$(read_choice "WEB username" "")
+                [ -n "$wuser" ] || continue
+                wact=$(read_choice "Action (enable/disable)" "disable")
+                case "$wact" in
+                    enable|disable) change_web_access "$wact" "$wuser" || true ;;
+                    *) log_error "Choose enable or disable." ;;
+                esac
+                press_any_key
+                ;;
+            9)
+                check_root
+                local wuser
+                wuser=$(read_choice "WEB username" "")
+                [ -n "$wuser" ] || continue
+                change_web_access rotate "$wuser" || true
+                press_any_key
+                ;;
+            d|D)
+                check_root
+                local wuser wconf
+                wuser=$(read_choice "WEB username to remove" "")
+                [ -n "$wuser" ] || continue
+                wconf=$(read_choice "Type yes to confirm removal of $wuser" "no")
+                [ "$wconf" = "yes" ] && change_web_access remove "$wuser" || log_info "Cancelled"
+                press_any_key
+                ;;
+            0|q|Q|"") return ;;
         esac
     done
 }
@@ -21368,7 +22629,7 @@ def run(action, config_path, *args):
         return
 
     mutations = ("add", "enable", "disable", "setlimit", "rotate", "remove")
-    if action in ("users", "info", "link", *mutations):
+    if action in ("users", "dump-users", "info", "link", *mutations):
         imported, baseline = read_snapshot(Path(args[0]))
         active = active_web_users(config, imported, baseline)
         native = set(baseline.get("access", {}).get("users", {}))
@@ -21382,6 +22643,32 @@ def run(action, config_path, *args):
         if action == "users":
             for user in sorted(manageable):
                 print(f"{user}|{'enabled' if overrides.get(user, True) else 'disabled'}")
+            return
+        if action == "dump-users":
+            access = config.get("access", {})
+            payload = []
+            for user in sorted(manageable):
+                key_hex = str(access.get("users", {}).get(user, ""))
+                conns = access.get("user_max_tcp_conns", {}).get(user, access.get("user_max_tcp_conns_global_each", 0))
+                ips = access.get("user_max_unique_ips", {}).get(user, access.get("user_max_unique_ips_global_each", 0))
+                quota = access.get("user_data_quota", {}).get(user, 0)
+                expiry_raw = access.get("user_expirations", {}).get(user)
+                expires = expiry_date(expiry_raw).isoformat().replace("+00:00", "Z") if expiry_raw else "never"
+                try:
+                    links = web_links(config, user)
+                except ConfigError:
+                    links = []
+                payload.append({
+                    "user": user,
+                    "enabled": bool(overrides.get(user, True)),
+                    "conns": conns if type(conns) is int and conns >= 0 else 0,
+                    "ips": ips if type(ips) is int and ips >= 0 else 0,
+                    "quota": quota if type(quota) is int and quota >= 0 else 0,
+                    "expires": expires,
+                    "key": key_hex,
+                    "links": links,
+                })
+            print(json.dumps(payload))
             return
         user = args[2]
         if action != "add" and user not in manageable:

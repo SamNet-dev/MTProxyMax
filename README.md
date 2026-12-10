@@ -229,11 +229,12 @@ Activating lockdown instantly engages the **Kernel SYN Shield**, activates **Ult
     - **`superadmin`**: Full access to all 21 administrative commands, including destructive engine restarts (`/mp_restart`), emergency lockdowns (`/mp_lockdown`), bot removals (`/mp_remove`), and self-updates (`/mp_update`).
     - **`reseller`**: Delegated commercial management rights restricted to voucher redemption (`/redeem`), voucher batch generation (`/mp_voucher create <cnt> <qta> <dys>`), and voucher inventory auditing (`/mp_voucher list`). Destructive engine commands are automatically blocked with security violation logging.
     - **Any other value** is treated as a misconfiguration and refused rather than granted access, so a typo in `admins.conf` fails closed.
-- **Decoupled Self-Service Status Portal (`mtproxymax portal [enable|disable|port|generate|serve|status]`):** Lightweight, zero-dependency static web dashboard designed for client self-service and transparent uptime reporting.
-  - Generates an ultra-responsive, modern dark-mode glassmorphism HTML page (`index.html`) stored in `${INSTALL_DIR}/portal/`.
-  - During periodic engine sweeps (`sweep()`), MTProxyMax automatically exports real-time system metrics (`status.json`) and anonymized user leaderboard statistics (`users.json`).
-  - Clients can view live proxy uptime, server bandwidth consumption, active connection counts, and individual quota progress directly from any browser without exposing administrative interfaces or requiring backend script execution.
-  - Can be served via built-in foreground test server (`mtproxymax portal serve`) or hosted instantly behind Nginx/HAProxy/Cloudflare Pages.
+- **Decoupled Self-Service Status Portal v2 (`mtproxymax portal [enable|disable|port|generate|serve|stop|status]`):** Lightweight, token-hashed static web dashboard designed for client self-service without leaking the subscriber list.
+  - Generates `${PORTAL_WWW}/index.html` with pure-JS client-side SHA-256 token hashing (works over both HTTP and HTTPS), `meta.json`, and individual `u/<sha256>.json` records (no cleartext `data.json` roster dump or directory index).
+  - Supports both MTProto secrets (`ee`/`dd`) and Telemt WEB users (`tg://webproxy`), full-link pasting (`tg://proxy?...` / `tg://webproxy?...`), `#<token>` prefill, Enter-to-submit, live quota progress bars, and local QR codes (when `qrencode` is installed).
+  - Can be managed via built-in PID-tracked server (`mtproxymax portal serve` / `stop`) or hosted statically behind NGINX/Caddy/HAProxy.
+- **Token-Protected Admin Web UI (`mtproxymax webui [start|stop|status|token [--rotate]]`):** Self-contained Python 3 HTTP admin console bound to `127.0.0.1:8440` by default (opt-in `--bind`) and authenticated with a `0600` 64-hex token (`X-MTProxyMax-Token`).
+  - Displays live telemetry, unified MTProto + Telemt WEB user tables with search and quota bars, user provisioning/enable/disable/rotate/remove actions, WEB listener status, audit logs, and HTML/CSV report exports.
 
 ---
 
@@ -1451,7 +1452,8 @@ mtproxymax voucher redeem <code> [label]    # Redeem voucher code locally
 mtproxymax admin add <chat_id> <role>       # Add role-based Telegram admin (superadmin/reseller)
 mtproxymax admin remove <chat_id>           # Remove role-based Telegram admin
 mtproxymax admin list                       # List configured Telegram admins
-mtproxymax portal [enable|disable|status]   # Manage Self-Service HTML Status Portal
+mtproxymax portal [enable|disable|port|generate|serve|stop|status] # Manage Self-Service Portal v2
+mtproxymax webui [start|stop|status|token]  # Manage Token-Protected Admin Web UI
 mtproxymax scanner-shield [enable|disable]  # Manage Automated Shodan/Censys Threat Shield
 ```
 
@@ -1668,6 +1670,10 @@ mtproxymax update                       # Check for script + engine updates
 
 ### v1.4.2-LTS — Telemt Engine 3.5.17, Self-Healing Resilience & Enterprise Hardening
 
+- **Portal v2 Privacy Hardening, Admin Web UI & Reporting Fixes:**
+  - Upgraded `mtproxymax portal` (`Portal v2`): removed the cleartext `data.json` roster dump in favor of per-token hashed `u/<sha256>.json` lookups + directory index guard, added `build_faketls_secret()` + Telemt WEB (`tg://webproxy`) user support, pure-JS HTTP-compatible SHA-256 hashing, Copy Link/QR UI, PID tracking (`portal stop`), and bash completion.
+  - Added opt-in **Admin Web UI (`mtproxymax webui`)** bound to `127.0.0.1:8440` by default with constant-time `X-MTProxyMax-Token` authentication, unified MTProto + Telemt WEB user management, telemetry cards, audit viewer, and HTML/CSV report downloads.
+  - Fixed `mtproxymax export-report html` printing literal `$(date)` (single-quoted heredoc bug), added HTML escaping and summary KPI cards/progress bars + Telemt WEB rows, fixed `mtproxymax qr-sheet` using raw keys instead of `build_faketls_secret()`, and expanded TUI `[w] WEB Proxy` menu (`show_web_menu`) with full WEB user management.
 - **Telemt WEB Endpoint Provisioning & Reverse Proxy Snippets ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#169](https://github.com/SamNet-dev/MTProxyMax/pull/169)):**
   - Added staged `mtproxymax web prepare` and TUI `[3] Prepare a new WEB endpoint` with `https` default carrier, `--port`, and optional `--base-path`, writing private `0700`/`0600` candidate configs and `tg://webproxy` links without disturbing live proxies.
   - Generates validated NGINX, Caddy 2.8+, and HAProxy reverse-proxy configuration fragments with canonical `Host`, single `X-Forwarded-For`, WebSocket upgrade headers, and `75s` timeouts.
