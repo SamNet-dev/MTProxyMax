@@ -59,7 +59,7 @@ fi
 declare -a _TEMP_FILES=()
 _cleanup() {
     for f in "${_TEMP_FILES[@]}"; do
-        rm -f "$f" 2>/dev/null
+        rm -rf "$f" 2>/dev/null || true
     done
     rm -f /tmp/.mtproxymax-tg.* 2>/dev/null || true
 }
@@ -478,16 +478,63 @@ escape_md() {
     text="${text//\*/\\*}"
     text="${text//_/\\_}"
     text="${text//\`/\\\`}"
-    echo "$text"
+    text="${text//[/\\[}"
+    text="${text//]/\\]}"
+    printf '%s\n' "$text"
+}
+
+_esc() {
+    escape_md "$1"
+}
+
+_toml_escape() {
+    local s="$1"
+    s="${s//$'\r'/}"
+    s="${s//$'\n'/}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+load_tg_settings() {
+    load_settings "$@"
+}
+
+tg_send() {
+    local msg="$1"
+    [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] || return 1
+    telegram_send_message "$msg"
+}
+
+tg_send_to() {
+    local target_cid="$1" msg="$2"
+    [[ "$target_cid" =~ ^-?[0-9]+$ ]] || return 1
+    [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 1
+    local expanded; expanded=$(printf '%b' "$msg")
+    local _cfg; _cfg=$(_mktemp) || return 1
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" > "$_cfg"
+    local response
+    response=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
+        -K "$_cfg" \
+        --data-urlencode "chat_id=${target_cid}" \
+        --data-urlencode "text=${expanded}" \
+        --data-urlencode "parse_mode=Markdown" \
+        2>/dev/null) || true
+    rm -f "$_cfg"
+    echo "$response" | grep -c '"ok":true' >/dev/null
 }
 
 # Compare version strings: returns 0 if v1 >= v2 (semver part only, ignores commit hash)
 _version_gte() {
     local v1="${1%%-*}" v2="${2%%-*}"  # strip commit hash
+    [[ "$v1" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+    [[ "$v2" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+    set -f
     local IFS='.'; local a=($v1) b=($v2)
+    set +f
     local i
     for i in 0 1 2; do
-        local n1=${a[$i]:-0} n2=${b[$i]:-0}
+        local n1="10#${a[$i]:-0}" n2="10#${b[$i]:-0}"
         (( n1 > n2 )) && return 0
         (( n1 < n2 )) && return 1
     done
@@ -511,15 +558,22 @@ get_public_ip() {
         return 0
     fi
     local ip=""
-    ip=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null) ||
-    ip=$(curl -s --max-time 3 https://ifconfig.me 2>/dev/null) ||
-    ip=$(curl -s --max-time 3 https://icanhazip.com 2>/dev/null) ||
+    ip=$(curl -fsSL --max-time 3 https://api.ipify.org 2>/dev/null) ||
+    ip=$(curl -fsSL --max-time 3 https://ifconfig.me 2>/dev/null) ||
+    ip=$(curl -fsSL --max-time 3 https://icanhazip.com 2>/dev/null) ||
     ip=""
-    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ : ]]; then
+    ip="${ip//$'\r'/}"; ip="${ip//$'\n'/}"
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ ^[0-9a-fA-F:]+:[0-9a-fA-F:]+$ ]]; then
         _PUBLIC_IP_CACHE="$ip"
         _PUBLIC_IP_CACHE_AGE=$now
         echo "$ip"
+        return 0
     fi
+    return 1
+}
+
+get_cached_ip() {
+    get_public_ip 2>/dev/null || true
 }
 
 get_export_dir() {
@@ -529,10 +583,10 @@ get_export_dir() {
     echo "$edir"
 }
 
-# Validate port number
+# Validate port number (reject leading zeros for TOML)
 validate_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+    [[ "$port" =~ ^[1-9][0-9]*$ ]] && [ "$port" -le 65535 ]
 }
 
 # Is anything listening on the given TCP port?
@@ -635,12 +689,22 @@ check_dependencies() {
     if [ ${#missing[@]} -gt 0 ]; then
         log_warn "Missing dependencies: ${missing[*]}"
         log_info "Installing..."
-        local os
+        local os pkgs=() p
         os=$(detect_os)
+        for p in "${missing[@]}"; do
+            if [ "$p" = "awk" ]; then
+                case "$os" in
+                    rhel|alpine) pkgs+=("gawk") ;;
+                    *)           pkgs+=("mawk") ;;
+                esac
+            else
+                pkgs+=("$p")
+            fi
+        done
         case "$os" in
-            debian) apt-get update -qq && apt-get install -y -qq "${missing[@]}" ;;
-            rhel)   yum install -y -q "${missing[@]}" ;;
-            alpine) apk add --no-cache "${missing[@]}" ;;
+            debian) apt-get update -qq && apt-get install -y -qq "${pkgs[@]}" ;;
+            rhel)   if command -v dnf &>/dev/null; then dnf install -y -q "${pkgs[@]}"; else yum install -y -q "${pkgs[@]}"; fi ;;
+            alpine) apk add --no-cache "${pkgs[@]}" ;;
         esac
     fi
 }
@@ -744,12 +808,32 @@ save_settings() {
     local tmp
     tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
 
-    # Sanitize string variables against single quotes and carriage returns
-    TELEGRAM_SERVER_LABEL="${TELEGRAM_SERVER_LABEL//\'/}"
-    TELEGRAM_SERVER_LABEL="${TELEGRAM_SERVER_LABEL//$'\r'/}"
-    AD_TAG="${AD_TAG//\'/}"
-    PROXY_DOMAIN="${PROXY_DOMAIN//\'/}"
-    BLOCKLIST_COUNTRIES="${BLOCKLIST_COUNTRIES//\'/}"
+    # Sanitize all persisted string variables against single quotes and newlines
+    local _sv
+    for _sv in PROXY_DOMAIN CLIENT_MSS PROXY_CPUS PROXY_MEMORY CUSTOM_IP \
+               PROXY_PROTOCOL_TRUSTED_CIDRS PROXY_BIND_IPV4 PROXY_BIND_IPV6 AD_TAG \
+               GEOBLOCK_MODE BLOCKLIST_COUNTRIES MASKING_ENABLED MASKING_HOST \
+               MASKING_RELAY_MAX_BYTES UNKNOWN_SNI_ACTION PROXY_SECRET_URL \
+               PROXY_CONFIG_V4_URL PROXY_CONFIG_V6_URL TELEGRAM_ENABLED TELEGRAM_BOT_TOKEN \
+               TELEGRAM_CHAT_ID TELEGRAM_ALERTS_ENABLED TELEGRAM_SERVER_LABEL \
+               TELEGRAM_HISTORY_ENABLED TELEGRAM_REPORT_DETAIL AUTO_UPDATE_ENABLED \
+               QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP \
+               LOCKDOWN_MODE PORT_POOL_PORTS QOS_LIMIT_MBPS HAPPY_HOURS_WINDOW \
+               REPLICATION_ENABLED REPLICATION_ROLE REPLICATION_SSH_USER \
+               REPLICATION_DELETE_EXTRA REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE \
+               REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG DDNS_ENABLED DDNS_CF_TOKEN \
+               DDNS_CF_ZONE_ID DDNS_RECORD_NAME TCP_BOOST_ENABLED TCP_CLEAN_ENABLED \
+               SOCKET_BOOST_ENABLED TLS_PAD_ENABLED HONEYPOT_ENABLED AUTO_HEAL_ENABLED \
+               TCP_FASTPATH_ENABLED RAM_TUNE_ENABLED PORT_HOP_RANGES CPU_TUNE_ENABLED \
+               SCANNER_SHIELD_ENABLED BBR_ECN_ENABLED ANTI_DPI_SHIELD_ENABLED \
+               COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED WEBUI_ENABLED \
+               WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME; do
+        local _val="${!_sv:-}"
+        _val="${_val//\'/}"
+        _val="${_val//$'\r'/}"
+        _val="${_val//$'\n'/}"
+        printf -v "$_sv" '%s' "$_val"
+    done
 
     cat > "$tmp" << SETTINGS_EOF
 # MTProxyMax Settings — v${VERSION}
@@ -765,6 +849,8 @@ CLIENT_MSS='${CLIENT_MSS}'
 PROXY_CPUS='${PROXY_CPUS}'
 PROXY_MEMORY='${PROXY_MEMORY}'
 CUSTOM_IP='${CUSTOM_IP}'
+PROXY_BIND_IPV4='${PROXY_BIND_IPV4:-0.0.0.0}'
+PROXY_BIND_IPV6='${PROXY_BIND_IPV6:-::}'
 FAKE_CERT_LEN='${FAKE_CERT_LEN}'
 PROXY_PROTOCOL='${PROXY_PROTOCOL}'
 PROXY_PROTOCOL_TRUSTED_CIDRS='${PROXY_PROTOCOL_TRUSTED_CIDRS}'
@@ -827,6 +913,9 @@ REPLICATION_DELETE_EXTRA='${REPLICATION_DELETE_EXTRA}'
 REPLICATION_SSH_KEY_PATH='${REPLICATION_SSH_KEY_PATH}'
 REPLICATION_EXCLUDE='${REPLICATION_EXCLUDE}'
 REPLICATION_RESTART_ON_CHANGE='${REPLICATION_RESTART_ON_CHANGE}'
+REPLICATION_LOG='${REPLICATION_LOG:-/var/log/mtproxymax-sync.log}'
+DAILY_REPORT_ENABLED='${DAILY_REPORT_ENABLED:-false}'
+DAILY_REPORT_TIME='${DAILY_REPORT_TIME:-09:00}'
 # Cloudflare Dynamic DNS (DDNS)
 DDNS_ENABLED='${DDNS_ENABLED}'
 DDNS_CF_TOKEN='${DDNS_CF_TOKEN}'
@@ -882,7 +971,7 @@ load_settings() {
         # Whitelist of allowed keys
         case "$key" in
             PROXY_PORT|PROXY_METRICS_PORT|PROXY_DOMAIN|PROXY_CONCURRENCY|CLIENT_MSS|\
-            PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|FAKE_CERT_LEN|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|\
+            PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_BIND_IPV4|PROXY_BIND_IPV6|FAKE_CERT_LEN|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|\
             MASKING_ENABLED|MASKING_HOST|MASKING_PORT|MASKING_RELAY_MAX_BYTES|UNKNOWN_SNI_ACTION|\
             PROXY_SECRET_URL|PROXY_CONFIG_V4_URL|PROXY_CONFIG_V6_URL|\
             TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
@@ -896,21 +985,23 @@ load_settings() {
             DDNS_ENABLED|DDNS_CF_TOKEN|DDNS_CF_ZONE_ID|DDNS_RECORD_NAME|\
             TCP_BOOST_ENABLED|TCP_CLEAN_ENABLED|SOCKET_BOOST_ENABLED|TLS_PAD_ENABLED|HONEYPOT_ENABLED|AUTO_HEAL_ENABLED|\
             TCP_FASTPATH_ENABLED|RAM_TUNE_ENABLED|PORT_HOP_RANGES|CPU_TUNE_ENABLED|\
-            SCANNER_SHIELD_ENABLED|BBR_ECN_ENABLED|ANTI_DPI_SHIELD_ENABLED|COVER_SHIELD_ENABLED|COVER_FALLBACK_TARGET|PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|WEBUI_BIND)
+            SCANNER_SHIELD_ENABLED|BBR_ECN_ENABLED|ANTI_DPI_SHIELD_ENABLED|COVER_SHIELD_ENABLED|COVER_FALLBACK_TARGET|PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|WEBUI_BIND|DAILY_REPORT_ENABLED|DAILY_REPORT_TIME)
                 printf -v "$key" '%s' "$val"
                 ;;
         esac
     done < "$SETTINGS_FILE"
 
-    # Post-load validation for numeric fields
-    [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_PORT" -ge 1 ] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
-    [[ "$PROXY_METRICS_PORT" =~ ^[0-9]+$ ]] && [ "$PROXY_METRICS_PORT" -ge 1 ] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
-    [[ "$MASKING_PORT" =~ ^[0-9]+$ ]] && [ "$MASKING_PORT" -ge 1 ] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
-    [[ "$PORTAL_PORT" =~ ^[0-9]+$ ]] && [ "$PORTAL_PORT" -ge 1 ] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
-    [[ "$WEBUI_PORT" =~ ^[0-9]+$ ]] && [ "$WEBUI_PORT" -ge 1 ] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
+    # Post-load validation for numeric & boolean fields (reject leading zeros for TOML)
+    [[ "$PROXY_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
+    [[ "$PROXY_METRICS_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
+    [[ "$MASKING_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
+    [[ "$PORTAL_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
+    [[ "$WEBUI_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
     [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
-    [[ "$FAKE_CERT_LEN" =~ ^[0-9]+$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
-    [[ "$PROXY_CONCURRENCY" =~ ^[0-9]+$ ]] || PROXY_CONCURRENCY=8192
+    [[ "${MASKING_ENABLED:-true}" == "false" ]] || MASKING_ENABLED="true"
+    [[ -z "${MASKING_RELAY_MAX_BYTES:-}" ]] || [[ "$MASKING_RELAY_MAX_BYTES" =~ ^([1-9][0-9]*|0)$ ]] || MASKING_RELAY_MAX_BYTES=""
+    [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
+    [[ "$PROXY_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || PROXY_CONCURRENCY=8192
     [[ "$PROXY_PROTOCOL" == "true" ]] || PROXY_PROTOCOL="false"
     case "${CLIENT_MSS:-}" in tspu) ;; *) CLIENT_MSS="" ;; esac
     [[ "$GEOBLOCK_MODE" == "whitelist" ]] || GEOBLOCK_MODE="blacklist"
@@ -942,7 +1033,7 @@ save_secrets() {
     mkdir -p "$INSTALL_DIR"
 
     local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot create temp file"; return 1; }
 
     echo "# MTProxyMax Secrets Database — v${VERSION}" > "$tmp"
     echo "# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG" >> "$tmp"
@@ -951,7 +1042,11 @@ save_secrets() {
     if [ ${#SECRETS_LABELS[@]} -gt 0 ]; then
         local i
         for i in "${!SECRETS_LABELS[@]}"; do
-            echo "${SECRETS_LABELS[$i]}|${SECRETS_KEYS[$i]}|${SECRETS_CREATED[$i]}|${SECRETS_ENABLED[$i]}|${SECRETS_MAX_CONNS[$i]:-0}|${SECRETS_MAX_IPS[$i]:-0}|${SECRETS_QUOTA[$i]:-0}|${SECRETS_EXPIRES[$i]:-0}|${SECRETS_NOTES[$i]:-}|${SECRETS_AD_TAGS[$i]:-}" >> "$tmp"
+            local _sn="${SECRETS_NOTES[$i]:-}"
+            _sn="${_sn//|/}"
+            _sn="${_sn//$'\r'/}"
+            _sn="${_sn//$'\n'/ }"
+            echo "${SECRETS_LABELS[$i]}|${SECRETS_KEYS[$i]}|${SECRETS_CREATED[$i]}|${SECRETS_ENABLED[$i]}|${SECRETS_MAX_CONNS[$i]:-0}|${SECRETS_MAX_IPS[$i]:-0}|${SECRETS_QUOTA[$i]:-0}|${SECRETS_EXPIRES[$i]:-0}|${_sn}|${SECRETS_AD_TAGS[$i]:-}" >> "$tmp"
         done
     fi
 
@@ -959,6 +1054,7 @@ save_secrets() {
     local web_state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$web_state" ] || [ -L "$web_state" ]; then
         if ! (
+            umask 077
             exec 8>>"${CONFIG_DIR}/.config.lock" || exit 1
             _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; exit 1; }
             _telemt_web_config check-native "$tmp" "$web_state" "${CONFIG_DIR}/config.toml" &&
@@ -970,7 +1066,15 @@ save_secrets() {
         fi
         return 0
     fi
-    mv "$tmp" "$SECRETS_FILE"
+    if ! (
+        umask 077
+        exec 8>>"${INSTALL_DIR}/.secrets.lock" || exit 1
+        _lock_fd 8 || exit 1
+        mv "$tmp" "$SECRETS_FILE"
+    ); then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 # Arrays for secret management
@@ -1002,6 +1106,7 @@ load_secrets() {
     SECRETS_EXPIRES=()
     SECRETS_NOTES=()
     SECRETS_AD_TAGS=()
+    _SECRETS_LOADED=true
 
     if [ -f "$SECRETS_FILE" ]; then
         while IFS='|' read -r label secret created enabled max_conns max_ips quota expires notes ad_tag || [ -n "$label" ]; do
@@ -1078,6 +1183,8 @@ save_upstreams() {
 
 # Load upstreams database
 load_upstreams() {
+    local name type addr user pass weight iface enabled
+    _UPSTREAMS_LOADED=true
     UPSTREAM_NAMES=()
     UPSTREAM_TYPES=()
     UPSTREAM_ADDRS=()
@@ -1172,7 +1279,9 @@ install_docker() {
             [ "$_distro_id" = "fedora" ] && _repo_url="https://download.docker.com/linux/fedora/docker-ce.repo"
 
             if command -v dnf &>/dev/null; then
-                # dnf5 (Fedora 41+) uses --addrepo, older dnf uses --add-repo
+                dnf install -y -q dnf5-plugins dnf-plugins-core 2>/dev/null || true
+                # dnf5 uses `config-manager addrepo --from-repofile=`, dnf4 uses `--add-repo`
+                dnf config-manager addrepo --from-repofile="$_repo_url" 2>/dev/null ||
                 dnf config-manager --add-repo "$_repo_url" 2>/dev/null ||
                 dnf config-manager --addrepo "$_repo_url" 2>/dev/null ||
                 yum-config-manager --add-repo "$_repo_url"
@@ -1193,7 +1302,7 @@ install_docker() {
     esac
 
     systemctl enable docker 2>/dev/null || rc-update add docker default 2>/dev/null || true
-    systemctl start docker 2>/dev/null || service docker start 2>/dev/null || true
+    systemctl start docker 2>/dev/null || rc-service docker start 2>/dev/null || service docker start 2>/dev/null || true
 
     if command -v docker &>/dev/null; then
         log_success "Docker installed successfully"
@@ -1243,7 +1352,7 @@ build_telemt_image() {
     log_info "Includes: Prometheus metrics, ME perf fixes, critical ME bug fixes"
 
     local build_dir
-    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/mtproxymax-build.XXXXXX")
+    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/mtproxymax-build.XXXXXX") || { log_error "Cannot create build temp dir"; return 1; }
     _TEMP_FILES+=("$build_dir")
 
     cat > "${build_dir}/Dockerfile" << 'DOCKERFILE_EOF'
@@ -1290,11 +1399,11 @@ DOCKERFILE_EOF
 # Get installed telemt version
 get_telemt_version() {
     # Try saved version file first
-    local ver
-    ver=$(cat "${INSTALL_DIR}/.telemt_version" 2>/dev/null)
+    local ver=""
+    ver=$(cat "${INSTALL_DIR}/.telemt_version" 2>/dev/null || true)
     if [ -n "$ver" ]; then echo "$ver"; return; fi
     # Fallback: check Docker image tags
-    ver=$(docker images --format '{{.Tag}}' "${DOCKER_IMAGE_BASE}" 2>/dev/null | grep -E '^[0-9]+\.' | head -1)
+    ver=$(docker images --format '{{.Tag}}' "${DOCKER_IMAGE_BASE}" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)
     if [ -n "$ver" ]; then echo "$ver"; return; fi
     echo "unknown"
 }
@@ -1328,6 +1437,8 @@ domain_to_hex() {
 # Build the full FakeTLS secret for sharing (ee + raw_secret + domain_hex)
 build_faketls_secret() {
     local raw_secret="$1" domain="${2:-$PROXY_DOMAIN}"
+    domain="${domain%%,*}"
+    domain="${domain// /}"
     if [ "${MASKING_ENABLED:-true}" = "false" ]; then
         echo "dd${raw_secret}"
     else
@@ -1351,14 +1462,21 @@ generate_telemt_config() {
     local mask_enabled="${MASKING_ENABLED:-true}"
     local mask_host="${MASKING_HOST:-}"
     local mask_port="${MASKING_PORT:-443}"
+    local unknown_sni="${UNKNOWN_SNI_ACTION:-mask}"
     if [ "${COVER_SHIELD_ENABLED:-false}" = "true" ]; then
         mask_enabled="true"
-        UNKNOWN_SNI_ACTION="mask"
+        unknown_sni="mask"
         # Fallback to COVER_FALLBACK_TARGET only if no explicit MASKING_HOST is set
         if [ -z "$mask_host" ] && [ -n "${COVER_FALLBACK_TARGET:-}" ]; then
             local _t="${COVER_FALLBACK_TARGET#*://}" # strip https:// or http://
             _t="${_t%%/*}"                           # strip path
-            if [[ "$_t" == *":"* ]]; then
+            if [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+                mask_host="${BASH_REMATCH[1]}"
+                mask_port="${BASH_REMATCH[2]}"
+            elif [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\]$ ]]; then
+                mask_host="${BASH_REMATCH[1]}"
+                mask_port="443"
+            elif [[ "$_t" == *":"* ]] && [[ "${_t//[^:]/}" = ":" ]]; then
                 mask_host="${_t%%:*}"
                 mask_port="${_t#*:}"
             else
@@ -1383,7 +1501,7 @@ generate_telemt_config() {
         fi
     fi
     local metrics_port="${PROXY_METRICS_PORT:-9090}"
-    local stats_port=$((metrics_port + 1))
+    local stats_port=$((metrics_port < 65535 ? metrics_port + 1 : 65534))
 
     local domains_toml=""
     if [[ "$raw_domain" == *","* ]]; then
@@ -1392,7 +1510,7 @@ generate_telemt_config() {
         local _dlist=""
         for part in "${_dparts[@]}"; do
             part="${part// /}"
-            [ -n "$part" ] && _dlist="${_dlist:+$_dlist, }\"${part}\""
+            [ -n "$part" ] && _dlist="${_dlist:+$_dlist, }\"$(_toml_escape "$part")\""
         done
         [ -n "$_dlist" ] && domains_toml="tls_domains = [${_dlist}]"
     fi
@@ -1417,9 +1535,9 @@ fast_mode = true
 use_middle_proxy = true
 log_level = "normal"
 $([ -n "$ad_tag" ] && echo "ad_tag = \"$ad_tag\"" || echo "# ad_tag = \"\"  # Get from @MTProxyBot")
-$([ -n "${PROXY_SECRET_URL:-}" ] && echo "proxy_secret_url = \"${PROXY_SECRET_URL}\"")
-$([ -n "${PROXY_CONFIG_V4_URL:-}" ] && echo "proxy_config_v4_url = \"${PROXY_CONFIG_V4_URL}\"")
-$([ -n "${PROXY_CONFIG_V6_URL:-}" ] && echo "proxy_config_v6_url = \"${PROXY_CONFIG_V6_URL}\"")
+$([ -n "${PROXY_SECRET_URL:-}" ] && echo "proxy_secret_url = \"$(_toml_escape "${PROXY_SECRET_URL}")\"")
+$([ -n "${PROXY_CONFIG_V4_URL:-}" ] && echo "proxy_config_v4_url = \"$(_toml_escape "${PROXY_CONFIG_V4_URL}")\"")
+$([ -n "${PROXY_CONFIG_V6_URL:-}" ] && echo "proxy_config_v6_url = \"$(_toml_escape "${PROXY_CONFIG_V6_URL}")\"")
 tg_connect = 10
 
 [general.modes]
@@ -1434,15 +1552,15 @@ show = [$(get_enabled_labels_quoted)]
 
 [server]
 port = ${port}
-listen_addr_ipv4 = "${PROXY_BIND_IPV4:-0.0.0.0}"
-listen_addr_ipv6 = "${PROXY_BIND_IPV6:-::}"
+listen_addr_ipv4 = "$(_toml_escape "${PROXY_BIND_IPV4:-0.0.0.0}")"
+listen_addr_ipv6 = "$(_toml_escape "${PROXY_BIND_IPV6:-::}")"
 proxy_protocol = ${PROXY_PROTOCOL:-false}
-$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo "proxy_protocol_trusted_cidrs = [$(echo "$PROXY_PROTOCOL_TRUSTED_CIDRS" | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/[[:space:]]*,[[:space:]]*/", "/g;s/^/"/;s/$/"/' )]")
+$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo "proxy_protocol_trusted_cidrs = [$(echo "$(_toml_escape "$PROXY_PROTOCOL_TRUSTED_CIDRS")" | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/[[:space:]]*,[[:space:]]*/", "/g;s/^/"/;s/$/"/' )]")
 metrics_listen = "127.0.0.1:${metrics_port}"
 internal_stats_listen = "127.0.0.1:${stats_port}"
 stats_listen = "127.0.0.1:${stats_port}"
 metrics_whitelist = ["127.0.0.1", "::1"]
-${CLIENT_MSS:+client_mss = \"${CLIENT_MSS}\"}
+$([ -n "${CLIENT_MSS}" ] && echo "client_mss = \"${CLIENT_MSS}\"")
 
 [timeouts]
 client_handshake = 30
@@ -1450,12 +1568,12 @@ client_keepalive = 15
 client_ack = 90
 
 [censorship]
-tls_domain = "${domain}"
+tls_domain = "$(_toml_escape "${domain}")"
 $([ -n "${domains_toml}" ] && echo "${domains_toml}")
-unknown_sni_action = "${UNKNOWN_SNI_ACTION:-mask}"
+unknown_sni_action = "${unknown_sni}"
 mask = ${mask_enabled}
 mask_port = ${mask_port}
-$([ "$mask_enabled" = "true" ] && [ -n "$mask_host" ] && echo "mask_host = \"${mask_host}\"")
+$([ "$mask_enabled" = "true" ] && [ -n "$mask_host" ] && echo "mask_host = \"$(_toml_escape "$mask_host")\"")
 $([ -n "${MASKING_RELAY_MAX_BYTES:-}" ] && echo "mask_relay_max_bytes = ${MASKING_RELAY_MAX_BYTES}")
 fake_cert_len = ${FAKE_CERT_LEN:-2048}
 # Note: geo-blocking is enforced at the host firewall level (iptables/nftables),
@@ -1556,18 +1674,18 @@ TOML_EOF
         echo "type = \"${UPSTREAM_TYPES[$i]}\"" >> "$tmp"
         echo "weight = ${UPSTREAM_WEIGHTS[$i]}" >> "$tmp"
         if [ "${UPSTREAM_TYPES[$i]}" != "direct" ] && [ -n "${UPSTREAM_ADDRS[$i]}" ]; then
-            echo "address = \"${UPSTREAM_ADDRS[$i]}\"" >> "$tmp"
+            echo "address = \"$(_toml_escape "${UPSTREAM_ADDRS[$i]}")\"" >> "$tmp"
         fi
         # SOCKS5 uses username/password; SOCKS4 uses user_id
         if [ "${UPSTREAM_TYPES[$i]}" = "socks5" ]; then
-            [ -n "${UPSTREAM_USERS[$i]}" ] && echo "username = \"${UPSTREAM_USERS[$i]}\"" >> "$tmp"
-            [ -n "${UPSTREAM_PASSES[$i]}" ] && echo "password = \"${UPSTREAM_PASSES[$i]}\"" >> "$tmp"
+            [ -n "${UPSTREAM_USERS[$i]}" ] && echo "username = \"$(_toml_escape "${UPSTREAM_USERS[$i]}")\"" >> "$tmp"
+            [ -n "${UPSTREAM_PASSES[$i]}" ] && echo "password = \"$(_toml_escape "${UPSTREAM_PASSES[$i]}")\"" >> "$tmp"
         elif [ "${UPSTREAM_TYPES[$i]}" = "socks4" ] && [ -n "${UPSTREAM_USERS[$i]}" ]; then
-            echo "user_id = \"${UPSTREAM_USERS[$i]}\"" >> "$tmp"
+            echo "user_id = \"$(_toml_escape "${UPSTREAM_USERS[$i]}")\"" >> "$tmp"
         fi
         # Bind outbound to specific IP
         if [ -n "${UPSTREAM_IFACES[$i]}" ]; then
-            echo "interface = \"${UPSTREAM_IFACES[$i]}\"" >> "$tmp"
+            echo "interface = \"$(_toml_escape "${UPSTREAM_IFACES[$i]}")\"" >> "$tmp"
         fi
     done
     if ! $_has_enabled_up; then
@@ -1577,52 +1695,48 @@ TOML_EOF
         echo "weight = 10" >> "$tmp"
     fi
 
-    # Apply engine tunings (replace matching keys in-place before the final copy)
+    # Apply engine tunings (section-aware so [access.users] labels cannot be clobbered)
     if [ -f "${_TUNE_FILE:-/dev/null}" ] && [ -s "${_TUNE_FILE}" ]; then
         while IFS='|' read -r _tp _tv; do
             [ -z "$_tp" ] && continue
-            # Only allow whitelisted params
-            _tune_lookup "$_tp" >/dev/null 2>&1 || continue
-            # Format value (quote strings, leave numbers/booleans bare)
+            local _tentry _tsec
+            _tentry=$(_tune_lookup "$_tp" 2>/dev/null) || continue
+            IFS=':' read -r _ _tsec _ <<< "$_tentry"
+            [ "$_tsec" = "rate_limit" ] && continue
+            [ -n "$_tsec" ] || _tsec="general"
             local _tv_out
             if [[ "$_tv" =~ ^(true|false|[0-9]+)$ ]]; then
                 _tv_out="$_tv"
             else
-                _tv_out="\"$_tv\""
+                _tv_out="\"$(_toml_escape "$_tv")\""
             fi
-            # Escape for sed
-            local _esc_tp _esc_tv
-            _esc_tp=$(printf '%s' "$_tp" | sed 's/[][\/.*^$]/\\&/g')
-            _esc_tv=$(printf '%s' "$_tv_out" | sed 's/[\/&]/\\&/g')
-            # Replace existing line if present; otherwise append to [general] section
-            if grep -qE "^${_esc_tp} *=" "$tmp"; then
-                sed -i.bak "s/^${_esc_tp} *=.*/${_tp} = ${_tv_out}/" "$tmp" && rm -f "${tmp}.bak"
-            else
-                # Append after [general] header if not elsewhere (safe fallback)
-                awk -v p="$_tp" -v v="$_tv_out" '
-                    BEGIN{inserted=0}
-                    {print}
-                    /^\[general\]$/ && !inserted {print p " = " v; inserted=1}
-                ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp"
-            fi
+            awk -v sec="[${_tsec}]" -v p="$_tp" -v v="$_tv_out" '
+                BEGIN { in_sec=0; replaced=0; line_out = p " = " v }
+                {
+                    if ($0 ~ /^\[/) {
+                        if (in_sec && !replaced) { print line_out; replaced=1 }
+                        in_sec = ($0 == sec) ? 1 : 0
+                        print
+                        next
+                    }
+                    if (in_sec && $0 ~ "^" p " *=") {
+                        if (!replaced) { print line_out; replaced=1 }
+                        next
+                    }
+                    print
+                }
+                END { if (in_sec && !replaced) print line_out }
+            ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp"
         done < "$_TUNE_FILE"
     fi
 
-    chmod 644 "$tmp"
-    # Write in place. `cp` onto a file that is itself the source of a bind mount
-    # (i.e. the file is a mount point) unlinks and recreates it instead of
-    # truncating it, so the inode changes and every container mounting that file
-    # keeps reading the unlinked original -- each reload then silently does
-    # nothing until the container is recreated. A shell redirect can only
-    # truncate. The guard stops a failed generation from clobbering a good
-    # config with an empty file, and the mode is set explicitly because `>`
-    # creates with the umask when the destination does not exist yet.
+    chmod 600 "$tmp"
     [ -f "$tmp" ] || { log_error "Config generation produced no output"; return 1; }
     local result=0
     if [ "$dest" = "${CONFIG_DIR}/config.toml" ]; then
         _publish_primary_telemt_config "$tmp" "$dest" || result=$?
     else
-        { cat "$tmp" > "$dest" && chmod 644 "$dest"; } || result=$?
+        { cat "$tmp" > "$dest" && chmod 600 "$dest"; } || result=$?
     fi
     rm -f "$tmp"
     return "$result"
@@ -1639,7 +1753,7 @@ _publish_primary_telemt_config() (
         cat "$candidate" > "$dest"
         return $?
     fi
-    cat "$candidate" > "$dest" && chmod 644 "$dest"
+    cat "$candidate" > "$dest" && chmod 600 "$dest"
 )
 
 # Get comma-separated quoted list of enabled labels for config
@@ -1701,13 +1815,13 @@ traffic_tracking_setup() {
     fi
 
     iptables -N "$IPTABLES_CHAIN" 2>/dev/null || true
-    iptables -F "$IPTABLES_CHAIN" 2>/dev/null
-    iptables -A "$IPTABLES_CHAIN" -p tcp --dport "$port" -m comment --comment "mtproxymax-in" 2>/dev/null
-    iptables -A "$IPTABLES_CHAIN" -p tcp --sport "$port" -m comment --comment "mtproxymax-out" 2>/dev/null
+    iptables -F "$IPTABLES_CHAIN" 2>/dev/null || return 0
+    iptables -A "$IPTABLES_CHAIN" -p tcp --dport "$port" -m comment --comment "mtproxymax-in" 2>/dev/null || true
+    iptables -A "$IPTABLES_CHAIN" -p tcp --sport "$port" -m comment --comment "mtproxymax-out" 2>/dev/null || true
     iptables -C INPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null || \
-        iptables -I INPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null
+        iptables -I INPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null || true
     iptables -C OUTPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null || \
-        iptables -I OUTPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null
+        iptables -I OUTPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null || true
 
     _TRACKED_PORT="$port"
 }
@@ -1749,27 +1863,23 @@ get_proxy_stats() {
     local port="${PROXY_PORT:-443}"
     if [ "$_TRACKED_PORT" != "$port" ] || \
        ! iptables -C "$IPTABLES_CHAIN" -p tcp --dport "$port" -m comment --comment "mtproxymax-in" 2>/dev/null; then
-        traffic_tracking_setup
+        traffic_tracking_setup || true
     fi
 
     local stats
-    stats=$(iptables -L "$IPTABLES_CHAIN" -v -n -x 2>/dev/null)
+    stats=$(iptables -L "$IPTABLES_CHAIN" -v -n -x 2>/dev/null || true)
     local bytes_in bytes_out
     bytes_in=$(echo "$stats" | awk '/mtproxymax-in/ {print $2; exit}')
     bytes_out=$(echo "$stats" | awk '/mtproxymax-out/ {print $2; exit}')
-    local connections
-    # Established connections to this port. ss and netstat need different patterns: ss is
-    # invoked with a state filter and prints no State column, while netstat prints one.
-    # With neither tool installed the count is unknown and reported as 0, which is what
-    # this returned unconditionally before (ss is absent on a stock Debian, Fedora and
-    # Alpine, so the fallback below is what makes this work on a stock host at all).
+    local connections=0
     if command -v ss &>/dev/null; then
-        connections=$(ss -tn state established 2>/dev/null | grep -c ":${port} " || echo "0")
+        connections=$(ss -tn state established 2>/dev/null | grep -c ":${port} " || true)
     elif command -v netstat &>/dev/null; then
-        connections=$(netstat -tn 2>/dev/null | grep -cE "[:.]${port}[[:space:]].*ESTABLISHED" || echo "0")
+        connections=$(netstat -tn 2>/dev/null | grep -cE "[:.]${port}[[:space:]].*ESTABLISHED" || true)
     else
         connections=0
     fi
+    [[ "${connections:-}" =~ ^[0-9]+$ ]] || connections=0
 
     echo "${bytes_in:-0} ${bytes_out:-0} ${connections:-0}"
 }
@@ -1782,14 +1892,14 @@ get_cumulative_proxy_stats() {
 
     local saved_in=0 saved_out=0
     if [ -f "$_tf" ]; then
-        IFS='|' read -r saved_in saved_out < "$_tf"
+        IFS='|' read -r saved_in saved_out < "$_tf" || true
     fi
     [[ "${saved_in:-0}" =~ ^[0-9]+$ ]] || saved_in=0
     [[ "${saved_out:-0}" =~ ^[0-9]+$ ]] || saved_out=0
 
     local snap_in=0 snap_out=0
     if [ -f "$_gsnap" ]; then
-        IFS='|' read -r snap_in snap_out < "$_gsnap"
+        IFS='|' read -r snap_in snap_out < "$_gsnap" || true
     fi
     [[ "${snap_in:-0}" =~ ^[0-9]+$ ]] || snap_in=0
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
@@ -1812,9 +1922,9 @@ get_user_stats() {
     local m
     if m=$(_fetch_metrics); then
         local i o c
-        i=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {print $NF}')
-        o=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {print $NF}')
-        c=$(echo "$m" | awk -v u="$user" '$0 ~ "^telemt_user_connections_current\\{.*user=\"" u "\"" {print $NF}')
+        i=$(echo "$m" | awk -v u="$user" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_from_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {printf "%.0f", s+0}')
+        o=$(echo "$m" | awk -v u="$user" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_to_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {printf "%.0f", s+0}')
+        c=$(echo "$m" | awk -v u="$user" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_connections_current\{/ && lbl($0,"user")==u {s+=$NF} END {printf "%.0f", s+0}')
         echo "${i:-0} ${o:-0} ${c:-0}"
         return
     fi
@@ -1962,7 +2072,7 @@ flush_traffic_to_disk() {
     # Load existing cumulative totals
     local cum_in=0 cum_out=0
     if [ -f "$_tf" ]; then
-        IFS='|' read -r cum_in cum_out < "$_tf"
+        IFS='|' read -r cum_in cum_out < "$_tf" || true
     fi
     [[ "${cum_in:-0}" =~ ^[0-9]+$ ]] || cum_in=0
     [[ "${cum_out:-0}" =~ ^[0-9]+$ ]] || cum_out=0
@@ -1991,14 +2101,14 @@ flush_traffic_to_disk() {
     # Load previous global snapshot
     local snap_gin=0 snap_gout=0
     if [ -f "${_stats_dir}/global_traffic_snapshot" ]; then
-        IFS='|' read -r snap_gin snap_gout < "${_stats_dir}/global_traffic_snapshot"
+        IFS='|' read -r snap_gin snap_gout < "${_stats_dir}/global_traffic_snapshot" || true
     fi
     [[ "${snap_gin:-0}" =~ ^[0-9]+$ ]] || snap_gin=0
     [[ "${snap_gout:-0}" =~ ^[0-9]+$ ]] || snap_gout=0
 
     # Fetch current live metrics
     local _metrics _have_metrics=false
-    _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || true
+    _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
     [ -n "$_metrics" ] && _have_metrics=true
 
     if $_have_metrics; then
@@ -2038,10 +2148,12 @@ flush_traffic_to_disk() {
         while IFS='|' read -r label transport; do
             [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
             local ui uo
-            ui=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {print $NF}')
-            uo=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {print $NF}')
+            ui=$(echo "$_metrics" | awk -v u="$label" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_from_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {if(NR) printf "%.0f", s+0}')
+            uo=$(echo "$_metrics" | awk -v u="$label" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_to_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {if(NR) printf "%.0f", s+0}')
             if [ "$transport" = web ] && [ -z "$ui$uo" ]; then continue; fi
             ui=${ui:-0}; uo=${uo:-0}
+            [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
+            [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
             local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
             local di=$((ui - si)) doo=$((uo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$ui
@@ -2098,6 +2210,7 @@ flush_traffic_to_disk() {
         echo "0|0" > "$_tmp"
     fi
     mv "$_tmp" "${_stats_dir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    echo "flush" >> "${_stats_dir}/.traffic_reset_pending"
     exec 9>&-  # Release lock
 }
 
@@ -2621,7 +2734,7 @@ secret_set_limits() {
         elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
             # Date only — append time component for RFC 3339
             SECRETS_EXPIRES[$idx]="${expires}T23:59:59Z"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
             SECRETS_EXPIRES[$idx]="$expires"
         else
             log_error "Invalid expiry format (use YYYY-MM-DD or 0 for never)"
@@ -2656,14 +2769,16 @@ secret_edit_note() {
         read -r note
     fi
 
+    [ "$note" = "-" ] && note=""
+
     # Validate: no pipe characters or newlines
-    if [[ "$note" == *"|"* ]]; then
-        log_error "Notes cannot contain the pipe character (|)"
+    if [[ "$note" == *"|"* ]] || [[ "$note" == *$'\n'* ]] || [[ "$note" == *$'\r'* ]]; then
+        log_error "Notes cannot contain pipe (|) or newline characters"
         return 1
     fi
 
     SECRETS_NOTES[$idx]="$note"
-    save_secrets
+    save_secrets || return 1
     if [ -n "$note" ]; then
         log_success "Note set for '${label}': ${note}"
     else
@@ -2748,8 +2863,11 @@ secret_reenable() {
         echo -en "  ${BOLD}Reset traffic counter for quota? [y/N]:${NC} "
         local _ans; read -r _ans
         if [[ "$_ans" =~ ^[yY] ]]; then
-            secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1 || true
-            log_success "Traffic counter reset for '${label}'"
+            if secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1; then
+                log_success "Traffic counter reset for '${label}'"
+            else
+                log_warn "Could not reset traffic counter for '${label}'"
+            fi
         fi
     fi
 
@@ -3006,9 +3124,12 @@ secret_bulk_extend() {
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
 
-        local base_epoch
+        local base_epoch was_expired=false
         base_epoch=$(_iso_to_epoch "$exp")
-        [ "$base_epoch" -le "$now_epoch" ] && base_epoch=$now_epoch
+        if [ "$base_epoch" -le "$now_epoch" ]; then
+            was_expired=true
+            base_epoch=$now_epoch
+        fi
 
         local new_epoch=$((base_epoch + days * 86400))
         local new_date
@@ -3016,7 +3137,9 @@ secret_bulk_extend() {
         [ -z "$new_date" ] && continue
 
         SECRETS_EXPIRES[$i]="$new_date"
-        [ "${SECRETS_ENABLED[$i]}" = "false" ] && SECRETS_ENABLED[$i]="true"
+        if [ "${SECRETS_ENABLED[$i]}" = "false" ] && [ "$was_expired" = "true" ]; then
+            SECRETS_ENABLED[$i]="true"
+        fi
         extended=$((extended + 1))
         log_info "${SECRETS_LABELS[$i]} → ${new_date%%T*}"
     done
@@ -3057,8 +3180,10 @@ secret_import() {
             skipped=$((skipped + 1))
             continue
         fi
-        # Validate
-        [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_warn "Skipping invalid label: ${label}"; continue; }
+        # Strip CR/LF and validate
+        label="${label//$'\r'/}"
+        key="${key//$'\r'/}"
+        [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_warn "Skipping invalid label: ${label}"; continue; }
         [[ "$key" =~ ^[a-fA-F0-9]{32}$ ]] || { log_warn "Skipping invalid key for ${label}"; continue; }
 
         local created enabled max_conns max_ips quota expires notes ad_tag
@@ -3082,19 +3207,36 @@ secret_import() {
             notes="$col9"
             ad_tag="$col10"
         fi
+        [ "$enabled" = "false" ] || enabled="true"
+        [[ "${max_conns:-0}" =~ ^[0-9]+$ ]] || max_conns=0
+        [[ "${max_ips:-0}" =~ ^[0-9]+$ ]] || max_ips=0
+        [[ "${quota:-0}" =~ ^[0-9]+$ ]] || quota=0
+        if [ -z "${expires:-}" ] || [ "$expires" = "0" ]; then
+            expires="0"
+        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            expires="${expires}T23:59:59Z"
+        elif ! [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+            expires="0"
+        fi
+        notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"; notes="${notes//|/}"
+        [[ "${ad_tag:-}" =~ ^[0-9a-fA-F]{32}$ ]] || ad_tag=""
 
         SECRETS_LABELS+=("$label")
         SECRETS_KEYS+=("$key")
         SECRETS_CREATED+=("$created")
-        SECRETS_ENABLED+=("${enabled:-true}")
-        SECRETS_MAX_CONNS+=("${max_conns:-0}")
-        SECRETS_MAX_IPS+=("${max_ips:-0}")
-        SECRETS_QUOTA+=("${quota:-0}")
-        SECRETS_EXPIRES+=("${expires:-0}")
-        SECRETS_NOTES+=("${notes:-}")
-        SECRETS_AD_TAGS+=("${ad_tag:-}")
+        SECRETS_ENABLED+=("$enabled")
+        SECRETS_MAX_CONNS+=("$max_conns")
+        SECRETS_MAX_IPS+=("$max_ips")
+        SECRETS_QUOTA+=("$quota")
+        SECRETS_EXPIRES+=("$expires")
+        SECRETS_NOTES+=("$notes")
+        SECRETS_AD_TAGS+=("$ad_tag")
         added=$((added + 1))
-    done < <(sed 's/,/|/g' "$file" 2>/dev/null || cat "$file")
+    done < <(awk '
+        { gsub(/\r/, "") }
+        index($0, "|") > 0 { print; next }
+        { gsub(/,/, "|"); print }
+    ' "$file" 2>/dev/null)
 
     if [ "${added:-0}" -gt 0 ]; then
         save_secrets
@@ -3142,7 +3284,7 @@ show_connections() {
     ')
 
     local total=0
-    IFS='|' read -r _ total <<< "$(echo "$parsed" | grep '^T|')"
+    IFS='|' read -r _ total <<< "$(echo "$parsed" | grep '^T|' || true)"
 
     draw_header "ACTIVE CONNECTIONS"
     echo ""
@@ -3150,7 +3292,7 @@ show_connections() {
     echo ""
 
     local user_lines
-    user_lines=$(echo "$parsed" | grep '^U|' | sort -t'|' -k3 -rn)
+    user_lines=$(echo "$parsed" | grep '^U|' | sort -t'|' -k3 -rn || true)
     if [ -n "$user_lines" ]; then
         printf "  ${BOLD}%-16s %8s %8s %6s %12s %12s${NC}\n" "USER" "ACTIVE" "TOTAL" "IPs" "DOWN" "UP"
         echo -e "  ${DIM}$(_repeat '─' 68)${NC}"
@@ -3177,23 +3319,25 @@ secret_disable_expired() {
         [ "$exp" = "0" ] && continue
         [ "${SECRETS_ENABLED[$i]}" = "false" ] && continue
 
+        local exp_norm="$exp"
+        [[ "$exp_norm" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp_norm="${exp_norm}T23:59:59Z"
         local exp_epoch
-        exp_epoch=$(_iso_to_epoch "$exp")
+        exp_epoch=$(_iso_to_epoch "$exp_norm")
         [ "$exp_epoch" -le 0 ] && continue
 
         if [ "$exp_epoch" -le "$now_epoch" ]; then
             SECRETS_ENABLED[$i]="false"
             disabled=$((disabled + 1))
-            _disabled_list+="${_disabled_list:+\n}  • *$(_esc "${SECRETS_LABELS[$i]}")* (exp: ${exp%%T*})"
+            _disabled_list+="${_disabled_list:+\n}  • *$(escape_md "${SECRETS_LABELS[$i]}")* (exp: ${exp%%T*})"
             log_info "Disabled expired secret: ${SECRETS_LABELS[$i]} (expired ${exp%%T*})"
         fi
     done
 
     if [ "${disabled:-0}" -gt 0 ]; then
-        save_secrets
+        save_secrets || return 1
         reload_proxy_config
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-            tg_send "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${disabled} user secret(s) whose expiration date passed:\n${_disabled_list}"
+            telegram_send_message "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${disabled} user secret(s) whose expiration date passed:\n${_disabled_list}" || true
         fi
         log_success "Disabled ${disabled} expired secret(s)"
     else
@@ -3257,9 +3401,16 @@ secret_stats() {
             /^telemt_user_octets_from_client_total\{/   { u=lbl($0,"user"); if(u) rx[u]+=$NF }
             /^telemt_user_octets_to_client_total\{/     { u=lbl($0,"user"); if(u) tx[u]+=$NF }
             /^telemt_user_unique_ips_current\{/   { u=lbl($0,"user"); if(u) ip[u]+=$NF }
-            END { for (u in uc) printf "%s|%.0f|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0, ip[u]+0 }
+            END {
+                for (u in uc) users[u]=1
+                for (u in rx) users[u]=1
+                for (u in tx) users[u]=1
+                for (u in ip) users[u]=1
+                for (u in users) printf "%s|%.0f|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0, ip[u]+0
+            }
         ')
     fi
+    _load_all_cumulative_user_stats 2>/dev/null || true
 
     draw_header "USER STATS"
     echo ""
@@ -3277,17 +3428,18 @@ secret_stats() {
         # Live metrics for this user
         local conns=0 rx=0 tx=0 ips=0
         if [ -n "$parsed" ]; then
-            local line; line=$(echo "$parsed" | grep "^${label}|" | head -1)
+            local line; line=$(echo "$parsed" | grep "^${label}|" | head -1 || true)
             if [ -n "$line" ]; then
                 IFS='|' read -r _ conns rx tx ips <<< "$line"
             fi
         fi
 
-        # Quota usage
+        # Quota usage (prefer cumulative traffic over session counters)
         local quota_str="${DIM}—${NC}" used_str="${DIM}—${NC}"
         if [ "$quota" != "0" ] && [ "$quota" -gt 0 ] 2>/dev/null; then
             quota_str=$(format_bytes "$quota")
-            local total_bytes=$((rx + tx))
+            local ci=${_batch_cum_in["$label"]:-$rx} co=${_batch_cum_out["$label"]:-$tx}
+            local total_bytes=$((ci + co))
             local pct=$(awk -v b="$total_bytes" -v q="$quota" 'BEGIN {printf "%.0f", (q>0 ? b/q*100 : 0)}')
             [ "$pct" -ge 80 ] 2>/dev/null && used_str="${YELLOW}${pct}%${NC}" || used_str="${pct}%"
         fi
@@ -3295,14 +3447,18 @@ secret_stats() {
         # Expiry
         local exp_str="${DIM}—${NC}"
         if [ "$exp" != "0" ]; then
-            local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp")
-            local days_left=$(( (exp_epoch - now_epoch) / 86400 ))
-            if [ "${days_left:-0}" -lt 0 ]; then
-                exp_str="${RED}expired${NC}"
-            elif [ "${days_left:-0}" -le 3 ]; then
-                exp_str="${YELLOW}${days_left}d${NC}"
-            else
-                exp_str="${days_left}d"
+            local exp_norm="$exp"
+            [[ "$exp_norm" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp_norm="${exp_norm}T23:59:59Z"
+            local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp_norm")
+            if [ "${exp_epoch:-0}" -gt 0 ]; then
+                local days_left=$(( (exp_epoch - now_epoch) / 86400 ))
+                if [ "${days_left:-0}" -lt 0 ]; then
+                    exp_str="${RED}expired${NC}"
+                elif [ "${days_left:-0}" -le 3 ]; then
+                    exp_str="${YELLOW}${days_left}d${NC}"
+                else
+                    exp_str="${days_left}d"
+                fi
             fi
         fi
 
@@ -3314,6 +3470,7 @@ secret_stats() {
 
 # Sort secrets by field
 secret_sort() {
+    [ ${#SECRETS_LABELS[@]} -eq 0 ] && return 0
     local field="${1:-traffic}"
     _load_all_cumulative_user_stats 2>/dev/null
 
@@ -3630,12 +3787,16 @@ secret_info() {
 
 # Bulk export all proxy links to file
 secret_generate_links() {
-    local fmt="${1:-txt}" outfile="${2:-}"
+    local fmt="${1#--}"
+    fmt="${fmt:-txt}"
+    local outfile="${2:-}"
     local server_ip; server_ip=$(get_public_ip)
     [ -z "$server_ip" ] && { log_error "Cannot detect server IP"; return 1; }
 
     if [ "$fmt" = "html" ]; then
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).html"
+        mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
+        (umask 077
         {
             echo "<html><head><meta charset='utf-8'><title>MTProxyMax Links</title>"
             echo "<style>body{font-family:monospace;background:#1a1a2e;color:#e0e0e0;padding:20px}a{color:#4fc3f7}.user{margin:20px 0;padding:15px;border:1px solid #333;border-radius:8px}img{margin:10px 0}</style></head><body>"
@@ -3658,9 +3819,11 @@ secret_generate_links() {
                 echo "<div class='user'><h2>${h_label}</h2><a href='${h_link}'>${h_link}</a>${qr_tag}</div>"
             done
             echo "</body></html>"
-        } > "$outfile"
+        } > "$outfile")
     else
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).txt"
+        mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
+        (umask 077
         {
             echo "# MTProxyMax Proxy Links — $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
@@ -3673,7 +3836,7 @@ secret_generate_links() {
                 echo "  tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${fs}"
                 echo ""
             done
-        } > "$outfile"
+        } > "$outfile")
     fi
     chmod 600 "$outfile" 2>/dev/null || true
     log_success "Links exported to ${outfile}"
@@ -3715,11 +3878,9 @@ secret_archive() {
     # Prevent archiving the last secret
     [ ${#SECRETS_LABELS[@]} -le 1 ] && { log_error "Cannot archive the last secret"; return 1; }
 
-    local archive_file="${INSTALL_DIR}/secrets_archive.conf"
-    echo "${SECRETS_LABELS[$idx]}|${SECRETS_KEYS[$idx]}|${SECRETS_CREATED[$idx]}|${SECRETS_ENABLED[$idx]}|${SECRETS_MAX_CONNS[$idx]:-0}|${SECRETS_MAX_IPS[$idx]:-0}|${SECRETS_QUOTA[$idx]:-0}|${SECRETS_EXPIRES[$idx]:-0}|${SECRETS_NOTES[$idx]:-}|${SECRETS_AD_TAGS[$idx]:-}" >> "$archive_file"
-    chmod 600 "$archive_file"
+    local archived_row="${SECRETS_LABELS[$idx]}|${SECRETS_KEYS[$idx]}|${SECRETS_CREATED[$idx]}|${SECRETS_ENABLED[$idx]}|${SECRETS_MAX_CONNS[$idx]:-0}|${SECRETS_MAX_IPS[$idx]:-0}|${SECRETS_QUOTA[$idx]:-0}|${SECRETS_EXPIRES[$idx]:-0}|${SECRETS_NOTES[$idx]:-}|${SECRETS_AD_TAGS[$idx]:-}"
 
-    # Remove from active arrays (inline, no log output)
+    # Remove from active arrays first and persist so WEB conflicts leave archive clean
     local -a _new=() _nk=() _nc=() _ne=() _nmc=() _nmi=() _nq=() _nex=() _nn=() _nat=()
     local j
     for j in "${!SECRETS_LABELS[@]}"; do
@@ -3734,6 +3895,10 @@ secret_archive() {
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
     save_secrets || return 1
+
+    local archive_file="${INSTALL_DIR}/secrets_archive.conf"
+    echo "$archived_row" >> "$archive_file"
+    chmod 600 "$archive_file"
     reload_proxy_config
     log_success "Secret '${label}' archived (restore with: mtproxymax secret unarchive ${label})"
 }
@@ -3742,11 +3907,12 @@ secret_archive() {
 secret_unarchive() {
     local label="$1"
     [ -z "$label" ] && { log_error "Usage: mtproxymax secret unarchive <label>"; return 1; }
+    [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Invalid secret label: '${label}'"; return 1; }
 
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     [ -f "$archive_file" ] || { log_error "No archived secrets"; return 1; }
 
-    local line; line=$(grep "^${label}|" "$archive_file" | head -1)
+    local line; line=$(awk -F'|' -v l="$label" '$1 == l {print; exit}' "$archive_file" 2>/dev/null || true)
     [ -z "$line" ] && { log_error "Secret '${label}' not found in archive"; return 1; }
 
     # Check not already active
@@ -3756,7 +3922,7 @@ secret_unarchive() {
     done
 
     IFS='|' read -r _l key created enabled mc mi q ex notes ad_tag <<< "$line"
-    SECRETS_LABELS+=("$label")
+    SECRETS_LABELS+=("$_l")
     SECRETS_KEYS+=("$key")
     SECRETS_CREATED+=("$created")
     SECRETS_ENABLED+=("${enabled:-true}")
@@ -3769,12 +3935,14 @@ secret_unarchive() {
     [[ "$_at" =~ ^[0-9a-fA-F]{32}$ ]] || _at=""
     SECRETS_AD_TAGS+=("$_at")
 
-    # Remove from archive
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${label}|" "$archive_file" > "$tmp" 2>/dev/null || true
-    mv "$tmp" "$archive_file"
-
     save_secrets || return 1
+
+    # Remove from archive only after save_secrets succeeds
+    local tmp; tmp=$(_mktemp) || return 1
+    awk -F'|' -v l="$label" '$1 != l' "$archive_file" > "$tmp" 2>/dev/null || true
+    mv "$tmp" "$archive_file"
+    chmod 600 "$archive_file" 2>/dev/null || true
+
     reload_proxy_config
     log_success "Secret '${label}' restored from archive"
 }
@@ -3789,7 +3957,7 @@ secret_archive_list() {
     echo ""
     draw_header "ARCHIVED SECRETS"
     echo ""
-    while IFS='|' read -r label key created enabled _mc _mi _q _ex notes; do
+    while IFS='|' read -r label key created enabled _mc _mi _q _ex notes _adtag; do
         [ -z "$label" ] && continue
         local date_str; date_str=$(_local_from_epoch "$created" '+%Y-%m-%d') || date_str="$created"
         echo -e "  ${DIM}${SYM_OK}${NC} ${BOLD}${label}${NC}  created: ${date_str}$([ -n "$notes" ] && echo "  ${DIM}— ${notes}${NC}")"
@@ -3800,6 +3968,7 @@ secret_archive_list() {
 # Top N users by traffic or connections
 secret_top() {
     local field="${1:-traffic}" count="${2:-5}"
+    [[ "$count" =~ ^[1-9][0-9]*$ ]] || count=5
     local m; m=$(_fetch_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
 
     local parsed
@@ -3808,7 +3977,12 @@ secret_top() {
         /^telemt_user_connections_current\{/  { u=lbl($0,"user"); if(u) uc[u]+=$NF }
         /^telemt_user_octets_from_client_total\{/   { u=lbl($0,"user"); if(u) rx[u]+=$NF }
         /^telemt_user_octets_to_client_total\{/     { u=lbl($0,"user"); if(u) tx[u]+=$NF }
-        END { for(u in uc) printf "%s|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0 }
+        END {
+            for(u in uc) users[u]=1
+            for(u in rx) users[u]=1
+            for(u in tx) users[u]=1
+            for(u in users) printf "%s|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0
+        }
     ')
 
     echo ""
@@ -3858,8 +4032,9 @@ secret_purge_disabled() {
         local l count=0
         for l in "${to_purge[@]}"; do
             log_info "Purging secret: '${l}'"
-            secret_remove "$l" "true" "true"
-            count=$((count + 1))
+            if secret_remove "$l" "true" "true"; then
+                count=$((count + 1))
+            fi
         done
         if is_proxy_running; then restart_proxy_container; fi
         log_success "Purged ${count} disabled/expired secret(s)"
@@ -3892,43 +4067,65 @@ secret_sub() {
 
 # Export users as JSON
 secret_export_json() {
-    local json="[\n" i first=true
+    printf '[\n'
+    local i first=true
     for i in "${!SECRETS_LABELS[@]}"; do
-        if [ "$first" = "true" ]; then first=false; else json="${json},\n"; fi
+        [ "$first" = "true" ] && first=false || printf ',\n'
         local enabled_bool=true
         [ "${SECRETS_ENABLED[$i]}" = "false" ] && enabled_bool=false
         local exp_raw="${SECRETS_EXPIRES[$i]:-0}"
         local exp_epoch=0
-        [ "$exp_raw" != "0" ] && exp_epoch=$(_iso_to_epoch "$exp_raw")
-        local notes_clean="${SECRETS_NOTES[$i]:-}"
-        notes_clean="${notes_clean//\"/\\\"}"
-        local adtag_clean="${SECRETS_AD_TAGS[$i]:-}"
-        adtag_clean="${adtag_clean//\"/\\\"}"
-        json="${json}  {\"label\": \"${SECRETS_LABELS[$i]}\", \"key\": \"${SECRETS_KEYS[$i]}\", \"enabled\": ${enabled_bool}, \"max_conns\": ${SECRETS_MAX_CONNS[$i]:-0}, \"max_ips\": ${SECRETS_MAX_IPS[$i]:-0}, \"quota_bytes\": ${SECRETS_QUOTA[$i]:-0}, \"expires_iso\": \"${exp_raw}\", \"expires_epoch\": ${exp_epoch}, \"notes\": \"${notes_clean}\", \"ad_tag\": \"${adtag_clean}\"}"
+        if [ "$exp_raw" != "0" ]; then
+            local exp_norm="$exp_raw"
+            [[ "$exp_norm" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp_norm="${exp_norm}T23:59:59Z"
+            exp_epoch=$(_iso_to_epoch "$exp_norm")
+        fi
+        printf '  {"label": "%s", "key": "%s", "enabled": %s, "max_conns": %s, "max_ips": %s, "quota_bytes": %s, "expires_iso": "%s", "expires_epoch": %s, "notes": "%s", "ad_tag": "%s"}' \
+            "$(_json_escape "${SECRETS_LABELS[$i]}")" \
+            "$(_json_escape "${SECRETS_KEYS[$i]}")" \
+            "$enabled_bool" \
+            "${SECRETS_MAX_CONNS[$i]:-0}" \
+            "${SECRETS_MAX_IPS[$i]:-0}" \
+            "${SECRETS_QUOTA[$i]:-0}" \
+            "$(_json_escape "$exp_raw")" \
+            "${exp_epoch:-0}" \
+            "$(_json_escape "${SECRETS_NOTES[$i]:-}")" \
+            "$(_json_escape "${SECRETS_AD_TAGS[$i]:-}")"
     done
-    json="${json}\n]\n"
-    printf "%b" "$json"
+    printf '\n]\n'
 }
 
 # Rename secret labels by prefix
 secret_rename_prefix() {
-    local old_p="$1" new_p="$2" count=0 i
+    local old_p="$1" new_p="$2" count=0 i j
     [ -z "$old_p" ] && { log_error "Usage: mtproxymax secret rename-prefix <old_prefix> <new_prefix>"; return 1; }
+    declare -A _planned_seen=()
     for i in "${!SECRETS_LABELS[@]}"; do
         local label="${SECRETS_LABELS[$i]}"
         if [[ "$label" == "$old_p"* ]]; then
             local new_label="${new_p}${label#$old_p}"
-            if [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] && [ ${#new_label} -le 32 ]; then
-                log_info "Renaming '${label}' -> '${new_label}'"
-                SECRETS_LABELS[$i]="$new_label"
-                count=$((count + 1))
-            else
+            if ! [[ "$new_label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]]; then
                 log_error "Skipping '${label}' -> '${new_label}' (invalid label format)"
+                continue
             fi
+            local collision=false
+            for j in "${!SECRETS_LABELS[@]}"; do
+                if [ "$j" -ne "$i" ] && [ "${SECRETS_LABELS[$j]}" = "$new_label" ]; then
+                    collision=true; break
+                fi
+            done
+            if $collision || [ -n "${_planned_seen[$new_label]:-}" ]; then
+                log_error "Skipping '${label}' -> '${new_label}' (label already exists)"
+                continue
+            fi
+            _planned_seen["$new_label"]=1
+            log_info "Renaming '${label}' -> '${new_label}'"
+            SECRETS_LABELS[$i]="$new_label"
+            count=$((count + 1))
         fi
     done
     if [ "$count" -gt 0 ]; then
-        save_secrets
+        save_secrets || return 1
         reload_proxy_config
         log_success "Renamed ${count} secret(s) with prefix '${old_p}'"
     else
@@ -4023,13 +4220,15 @@ profile_save() {
 profile_load() {
     local name="$1"
     [ -z "$name" ] && { log_error "Usage: mtproxymax profile load <name>"; return 1; }
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Profile name must be alphanumeric"; return 1; }
 
     local dir="${PROFILES_DIR}/${name}"
     [ -d "$dir" ] || { log_error "Profile '${name}' not found"; return 1; }
 
+    local f b
     for f in "${MIGRATION_FILES[@]}"; do
-        local b; b=$(basename "$f")
-        [ -f "${dir}/${b}" ] && cp "${dir}/${b}" "$f" 2>/dev/null || true
+        b=$(basename "$f")
+        [ -f "${dir}/${b}" ] && { cp "${dir}/${b}" "$f" && chmod 600 "$f"; } 2>/dev/null || true
     done
 
     load_settings
@@ -4066,6 +4265,7 @@ profile_list() {
 profile_delete() {
     local name="$1"
     [ -z "$name" ] && { log_error "Usage: mtproxymax profile delete <name>"; return 1; }
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Profile name must be alphanumeric"; return 1; }
     local dir="${PROFILES_DIR}/${name}"
     [ -d "$dir" ] || { log_error "Profile '${name}' not found"; return 1; }
     rm -rf "$dir"
@@ -4086,10 +4286,12 @@ secret_get_tags() {
 secret_set_tags() {
     local label="$1" tags="$2"
     [ -z "$label" ] && { log_error "Usage: secret_set_tags <label> <tags>"; return 1; }
+    [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Invalid secret label"; return 1; }
+    tags="${tags//$'\r'/}"; tags="${tags//$'\n'/}"; tags="${tags//|/}"
     mkdir -p "$INSTALL_DIR"
     touch "$_TAGS_FILE"; chmod 600 "$_TAGS_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${label}|" "$_TAGS_FILE" > "$tmp" 2>/dev/null || true
+    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    awk -F'|' -v l="$label" '$1 != l' "$_TAGS_FILE" > "$tmp" 2>/dev/null || true
     [ -n "$tags" ] && echo "${label}|${tags}" >> "$tmp"
     mv "$tmp" "$_TAGS_FILE"
     chmod 600 "$_TAGS_FILE"
@@ -4159,11 +4361,15 @@ MAINTENANCE_FILE="${INSTALL_DIR}/.maintenance"
 maintenance_on() {
     check_root
     local port="${PROXY_PORT:-443}"
-    # Idempotent: skip if rule already exists
-    if ! iptables -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; then
-        iptables -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null
-    fi
-    touch "$MAINTENANCE_FILE"
+    local cmd
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        if ! $cmd -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; then
+            $cmd -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || true
+        fi
+    done
+    printf '%s\n' "$port" > "$MAINTENANCE_FILE"
+    chmod 600 "$MAINTENANCE_FILE" 2>/dev/null || true
     log_success "Maintenance mode ON — new connections rejected on port ${port}"
     log_info "Existing connections remain active. Use 'mtproxymax maintenance off' to restore."
 }
@@ -4172,15 +4378,29 @@ maintenance_on() {
 maintenance_reapply() {
     [ -f "$MAINTENANCE_FILE" ] || return 0
     local port="${PROXY_PORT:-443}"
-    iptables -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || \
-    iptables -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null
+    local saved_port; saved_port=$(cat "$MAINTENANCE_FILE" 2>/dev/null || true)
+    [[ "${saved_port:-}" =~ ^[1-9][0-9]*$ ]] && port="$saved_port"
+    local cmd
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        $cmd -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || \
+        $cmd -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || true
+    done
 }
 
 maintenance_off() {
     check_root
-    # Remove all rules tagged with our comment
-    while iptables -C INPUT -p tcp --dport "${PROXY_PORT:-443}" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; do
-        iptables -D INPUT -p tcp --dport "${PROXY_PORT:-443}" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null
+    local port="${PROXY_PORT:-443}"
+    local saved_port; saved_port=$(cat "$MAINTENANCE_FILE" 2>/dev/null || true)
+    local p cmd
+    for p in "$port" "$saved_port"; do
+        [[ "${p:-}" =~ ^[1-9][0-9]*$ ]] || continue
+        for cmd in iptables ip6tables; do
+            command -v "$cmd" >/dev/null 2>&1 || continue
+            while $cmd -C INPUT -p tcp --dport "$p" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; do
+                $cmd -D INPUT -p tcp --dport "$p" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || break
+            done
+        done
     done
     rm -f "$MAINTENANCE_FILE"
     log_success "Maintenance mode OFF — accepting new connections"
@@ -4199,8 +4419,14 @@ BANLIST_FILE="${INSTALL_DIR}/banlist.conf"
 
 _valid_ip_or_cidr() {
     local x="$1"
-    [[ "$x" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(/[0-9]{1,2})?$ ]] || \
-    [[ "$x" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]]
+    if [[ "$x" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+        [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] && \
+        [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ] && \
+        { [ -z "${BASH_REMATCH[6]}" ] || [ "${BASH_REMATCH[6]}" -le 32 ]; }
+        return $?
+    fi
+    [[ "$x" =~ ^[0-9a-fA-F:]+:[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]] && \
+        { [ -z "${BASH_REMATCH[1]}" ] || [ "${BASH_REMATCH[1]#/}" -le 128 ]; }
 }
 
 ban_ip() {
@@ -4270,8 +4496,9 @@ bans_reapply() {
         _valid_ip_or_cidr "$ip" || continue
         local cmd=iptables
         [[ "$ip" =~ : ]] && cmd=ip6tables
+        command -v "$cmd" >/dev/null 2>&1 || continue
         $cmd -C INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || \
-        $cmd -I INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null
+        $cmd -I INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || true
     done < "$BANLIST_FILE"
 }
 
@@ -4289,7 +4516,7 @@ secret_logs() {
     echo ""
     draw_header "ACTIVITY: ${label}"
     echo ""
-    local matches; matches=$(grep -F " ${label}: " "$CONNECTION_LOG" | tail -n "$lines")
+    local matches; matches=$(grep -F " ${label}: " "$CONNECTION_LOG" | tail -n "$lines" || true)
     if [ -z "$matches" ]; then
         echo -e "  ${DIM}No activity logged for '${label}'${NC}"
     else
@@ -4299,7 +4526,7 @@ secret_logs() {
 }
 
 # ── Server migration: export/import ──
-MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE")
+MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
 
 migrate_export() {
     local out="${1:-$(get_export_dir)/mtproxymax-migrate-$(date +%Y%m%d-%H%M%S).tar.gz}"
@@ -4321,7 +4548,8 @@ migrate_export() {
         [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "$tmp/web_state/config.toml" 2>/dev/null && count=$((count + 1))
     fi
     echo "v${VERSION}" > "$tmp/MIGRATE_VERSION"
-    tar -czf "$out" -C "$tmp" . 2>/dev/null && log_success "Exported ${count} file(s) to ${out}" || { log_error "Export failed"; rm -rf "$tmp"; return 1; }
+    mkdir -p "$(dirname "$out")" 2>/dev/null || true
+    (umask 077 && tar -czf "$out" -C "$tmp" . 2>/dev/null) && log_success "Exported ${count} file(s) to ${out}" || { rm -f "$out"; log_error "Export failed"; rm -rf "$tmp"; return 1; }
     rm -rf "$tmp"
     chmod 600 "$out"
 }
@@ -4331,16 +4559,26 @@ migrate_import() {
     local file="$1"
     [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz>"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
+    if tar -tzf "$file" 2>/dev/null | grep -Ec '(^|/)\.\.(/|$)|^/' >/dev/null; then
+        log_error "Unsafe path detected in migration archive"
+        return 1
+    fi
 
     # Backup current state before overwriting
     local backup_before="${BACKUP_DIR}/pre-migrate-$(date +%s).tar.gz"
     mkdir -p "$BACKUP_DIR"
-    migrate_export "$backup_before" 2>/dev/null
+    migrate_export "$backup_before" 2>/dev/null || true
     log_info "Current state backed up to: ${backup_before}"
 
     local tmp; tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    chmod 700 "$tmp"
     _TEMP_FILES+=("$tmp")
     tar -xzf "$file" -C "$tmp" 2>/dev/null || { log_error "Invalid tarball"; rm -rf "$tmp"; return 1; }
+    if find "$tmp" -type l 2>/dev/null | grep -c . >/dev/null; then
+        log_error "Symlinks are not permitted in migration archives"
+        rm -rf "$tmp"
+        return 1
+    fi
 
     # Copy each file back (but not replication.conf to preserve role)
     local restored=0 f base
@@ -4354,6 +4592,7 @@ migrate_import() {
     [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
     [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
     [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
+    [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
     if [ -f "${tmp}/web_state/.web-import.json" ]; then
         mkdir -p "$CONFIG_DIR"
         cp -p "${tmp}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json" && restored=$((restored + 1))
@@ -4369,6 +4608,7 @@ migrate_import() {
     rm -rf "$tmp"
     load_settings
     load_secrets
+    load_upstreams 2>/dev/null || true
     log_success "Imported ${restored} file(s) from ${file}"
     if is_proxy_running; then
         restart_proxy_container
@@ -4382,13 +4622,6 @@ backup_create_encrypted() {
     check_root
     command -v openssl &>/dev/null || { log_error "openssl is required for encrypted backups"; return 1; }
 
-    mkdir -p "$BACKUP_DIR"
-    local ts; ts=$(date +%Y%m%d-%H%M%S)
-    local plain="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
-    local enc="${plain}.enc"
-
-    migrate_export "$plain" >/dev/null || { log_error "Backup export failed"; return 1; }
-
     local pw1 pw2
     echo -en "  ${BOLD}Encryption password:${NC} "
     read -rs pw1; echo ""
@@ -4396,30 +4629,35 @@ backup_create_encrypted() {
     read -rs pw2; echo ""
     if [ "$pw1" != "$pw2" ]; then
         log_error "Passwords don't match"
-        rm -f "$plain"
         unset pw1 pw2
         return 1
     fi
     if [ ${#pw1} -lt 8 ]; then
         log_error "Password must be at least 8 characters"
-        rm -f "$plain"
         unset pw1 pw2
         return 1
     fi
+
+    mkdir -p "$BACKUP_DIR"
+    local ts; ts=$(date +%Y%m%d-%H%M%S)
+    local plain; plain=$(_mktemp "$BACKUP_DIR") || { unset pw1 pw2; return 1; }
+    local enc="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz.enc"
+
+    migrate_export "$plain" >/dev/null || { rm -f "$plain"; unset pw1 pw2; log_error "Backup export failed"; return 1; }
 
     # Encrypt with AES-256-CBC + PBKDF2 (password via env to avoid exposing in process list)
     local _rc=0
     MTPMXPW="$pw1" openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -in "$plain" -out "$enc" -pass env:MTPMXPW 2>/dev/null || _rc=1
     unset pw1 pw2 MTPMXPW
+    rm -f "$plain"
     if [ "$_rc" -eq 0 ]; then
         chmod 600 "$enc"
-        rm -f "$plain"
         log_success "Encrypted backup saved: ${enc}"
         backup_cloud_push "$enc" 2>/dev/null || true
         log_info "Keep your password safe — backup cannot be decrypted without it."
     else
         log_error "Encryption failed"
-        rm -f "$plain" "$enc"
+        rm -f "$enc"
         return 1
     fi
 }
@@ -4671,9 +4909,12 @@ backup_autoclean() {
     [ -d "$BACKUP_DIR" ] || return 0
 
     local before=0 after=0
-    before=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
-    find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+${days}" -delete 2>/dev/null
-    after=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+    before=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || true)
+    find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+${days}" -delete 2>/dev/null || \
+        find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+${days}" -exec rm -f {} + 2>/dev/null || true
+    after=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || true)
+    [[ "${before:-0}" =~ ^[0-9]+$ ]] || before=0
+    [[ "${after:-0}" =~ ^[0-9]+$ ]] || after=0
 
     local removed=$((before - after))
     log_success "Removed ${removed} backup(s) older than ${days} day(s) (${after} remaining)"
@@ -4686,7 +4927,7 @@ template_save() {
     check_root
     local name="$1" conns="${2:-0}" ips="${3:-0}" quota="${4:-0}" expires="${5:-0}" notes="${6:-}"
     [ -z "$name" ] && { log_error "Usage: mtproxymax template save <name> <conns> <ips> <quota> [expires] [notes]"; return 1; }
-    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Name must be alphanumeric"; return 1; }
+    [[ "$name" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Name must be alphanumeric (max 32 chars)"; return 1; }
     [[ "$conns" =~ ^[0-9]+$ ]] || { log_error "Conns must be a number"; return 1; }
     [[ "$ips" =~ ^[0-9]+$ ]] || { log_error "IPs must be a number"; return 1; }
 
@@ -4695,13 +4936,18 @@ template_save() {
     if [[ "$quota" =~ ^[0-9]+$ ]]; then
         quota_bytes="$quota"
     else
-        quota_bytes=$(parse_human_bytes "$quota" 2>/dev/null) || quota_bytes="0"
+        quota_bytes=$(parse_human_bytes "$quota" 2>/dev/null) || { log_error "Invalid quota format: '${quota}'"; return 1; }
     fi
+    if [ -n "$expires" ] && [ "$expires" != "0" ] && ! [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}))?$ ]] && ! [[ "$expires" =~ ^[0-9]+$ ]]; then
+        log_error "Invalid expiry in template: '${expires}'"
+        return 1
+    fi
+    notes="${notes//|/}"; notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"
 
     mkdir -p "$INSTALL_DIR"
     touch "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${name}|" "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
+    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
     echo "${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}" >> "$tmp"
     mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
     log_success "Template '${name}' saved: conns=${conns} ips=${ips} quota=${quota} expires=${expires:-never}"
@@ -4730,10 +4976,11 @@ template_delete() {
     check_root
     local name="$1"
     [ -z "$name" ] && { log_error "Usage: mtproxymax template delete <name>"; return 1; }
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid template name"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
 
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${name}|" "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
+    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
+    awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
     mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
     log_success "Template '${name}' deleted"
 }
@@ -4745,7 +4992,7 @@ template_apply() {
     [ -z "$name" ] || [ -z "$label" ] && { log_error "Usage: mtproxymax template apply <name> <label>"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
 
-    local line; line=$(grep "^${name}|" "$_TEMPLATES_FILE" | head -1)
+    local line; line=$(awk -F'|' -v n="$name" '$1 == n {print; exit}' "$_TEMPLATES_FILE" 2>/dev/null || true)
     [ -z "$line" ] && { log_error "Template '${name}' not found"; return 1; }
 
     IFS='|' read -r _tn tconns tips tquota texpires tnotes <<< "$line"
@@ -4772,6 +5019,7 @@ _get_secret_idx() {
 secret_rotate_all() {
     check_root
     local dry_run="${1:-false}"
+    [ "$dry_run" = "--dry-run" ] && dry_run="true"
 
     [ ${#SECRETS_LABELS[@]} -eq 0 ] && { log_info "No secrets to rotate"; return 0; }
 
@@ -4860,8 +5108,9 @@ _TUNE_FILE="${_TUNE_FILE:-${INSTALL_DIR}/tunings.conf}"
 
 _tune_lookup() {
     local param="$1" entry
+    [[ "$param" =~ ^[A-Za-z0-9_]+$ ]] || return 1
     for entry in "${_TUNE_WHITELIST[@]}"; do
-        [[ "$entry" =~ ^${param}: ]] && { echo "$entry"; return 0; }
+        [[ "$entry" == "${param}:"* ]] && { echo "$entry"; return 0; }
     done
     return 1
 }
@@ -4932,8 +5181,9 @@ tune_clear() {
         rm -f "$_TUNE_FILE"
         log_success "All tunings cleared"
     else
-        local tmp; tmp=$(_mktemp) || return 1
-        grep -v "^${param}|" "$_TUNE_FILE" > "$tmp" 2>/dev/null || true
+        [[ "$param" =~ ^[A-Za-z0-9_]+$ ]] || { log_error "Invalid param name '${param}'"; return 1; }
+        local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
+        awk -F'|' -v p="$param" '$1 != p' "$_TUNE_FILE" > "$tmp" 2>/dev/null || true
         mv "$tmp" "$_TUNE_FILE"; chmod 600 "$_TUNE_FILE"
         log_success "Tune '${param}' cleared"
     fi
@@ -4969,13 +5219,13 @@ _emit_tunings_for_section() {
     while IFS='|' read -r tune_p tune_v || [ -n "$tune_p" ]; do
         [ -z "$tune_p" ] && continue
         entry=$(_tune_lookup "$tune_p") || continue
-        IFS=':' read -r p s <<< "$entry"
+        IFS=':' read -r p s _ <<< "$entry"
         if [ "$s" = "$target_section" ]; then
             # Boolean / numeric — no quotes. String values wrap in quotes.
             if [[ "$tune_v" =~ ^(true|false|[0-9]+)$ ]]; then
                 echo "${tune_p} = ${tune_v}"
             else
-                echo "${tune_p} = \"${tune_v}\""
+                echo "${tune_p} = \"$(_toml_escape "${tune_v}")\""
             fi
         fi
     done < "$_TUNE_FILE"
@@ -5042,7 +5292,8 @@ audit_log() {
     # Rotate if over 10000 lines
     local lines; lines=$(wc -l < "$_AUDIT_LOG" 2>/dev/null | tr -d ' ')
     if [[ "$lines" =~ ^[0-9]+$ ]] && [ "$lines" -gt 10000 ] 2>/dev/null; then
-        tail -n 8000 "$_AUDIT_LOG" > "${_AUDIT_LOG}.tmp" && mv "${_AUDIT_LOG}.tmp" "$_AUDIT_LOG"
+        local _atmp; _atmp=$(_mktemp "$INSTALL_DIR") || return 0
+        tail -n 8000 "$_AUDIT_LOG" > "$_atmp" && chmod 600 "$_atmp" && mv "$_atmp" "$_AUDIT_LOG" || rm -f "$_atmp"
     fi
     return 0
 }
@@ -5076,7 +5327,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -5089,7 +5340,7 @@ _mtproxymax_completion() {
             ;;
         secret)
             if [ "$COMP_CWORD" -eq 2 ]; then
-                COMPREPLY=( $(compgen -W "add remove list info rotate clone rename enable disable limits setlimit setlimits link qr note stats sort top search archive unarchive archives generate-links extend bulk-extend disable-expired export import reset-traffic tag untag tags logs quota-reset purge-disabled sub export-json rename-prefix" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "add add-batch remove remove-batch list info rotate clone rename enable disable reenable limits setlimit setlimits link qr note adtag stats sort top search archive unarchive archives generate-links extend bulk-extend disable-expired export import reset-traffic tag untag tags logs quota-reset purge-disabled sub export-json rename-prefix" -- "${cur}") )
             fi
             ;;
         upstream)
@@ -5114,7 +5365,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "get set clear" -- "${cur}") )
             ;;
         geoblock)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list mode" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list mode clear" -- "${cur}") )
             ;;
         maintenance)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
@@ -5132,7 +5383,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list" -- "${cur}") )
             ;;
         telegram)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup status test disable remove interval label alerts" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup status test disable remove interval label alerts sync-commands commands history" -- "${cur}") )
             ;;
         replication)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup status add remove list enable disable sync test logs reset promote" -- "${cur}") )
@@ -5168,13 +5419,16 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "issue status clear" -- "${cur}") )
             ;;
         backup-cloud)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "toggle push status off" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "telegram rclone s3 toggle push status off" -- "${cur}") )
             ;;
         instance)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list status sync" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list" -- "${cur}") )
             ;;
         voucher)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "generate list redeem revoke purge" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create list revoke redeem" -- "${cur}") )
+            ;;
+        admin|rbac)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list checkrole" -- "${cur}") )
             ;;
         portal)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable port generate serve stop status" -- "${cur}") )
@@ -5186,7 +5440,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "manager engine status" -- "${cur}") )
             ;;
         ddns)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup update status disable" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set run update off disable status" -- "${cur}") )
             ;;
         web)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare users add link info setlimit enable disable rotate remove" -- "${cur}") )
@@ -5490,18 +5744,21 @@ apply_firewall_rules() {
     apply_port_pool_rules
     apply_port_hop_rules
     [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] && run_anti_dpi_shield on >/dev/null 2>&1 || true
+    [ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && scanner_shield_on >/dev/null 2>&1 || true
 }
 
 apply_port_pool_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
     if command -v iptables >/dev/null 2>&1; then
+        while iptables -t nat -S PREROUTING 2>/dev/null | grep -c "mtproxymax_portpool" >/dev/null; do
+            local num; num=$(iptables -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk '/mtproxymax_portpool/{print $1; exit}')
+            [ -n "$num" ] && iptables -t nat -D PREROUTING "$num" 2>/dev/null || break
+        done
         if [ -n "${PORT_POOL_PORTS:-}" ]; then
             IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS}"
             for _p in "${_plist[@]}"; do
                 _p="${_p// /}"
                 [ -z "$_p" ] && continue
-                while iptables -t nat -D PREROUTING -p tcp --dport "$_p" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null; do :; done
-                while iptables -t nat -D PREROUTING -p tcp --dport "$_p" -m comment --comment "mtproxymax_portpool" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null; do :; done
                 iptables -t nat -I PREROUTING -p tcp --dport "$_p" -m comment --comment "mtproxymax_portpool" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || true
             done
         fi
@@ -5522,6 +5779,14 @@ apply_port_pool_rules() {
 
 apply_port_hop_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -t nat -S PREROUTING 2>/dev/null | grep -c "mtproxymax_porthop" >/dev/null; do
+            local num; num=$(iptables -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk '/mtproxymax_porthop/{print $1; exit}')
+            [ -n "$num" ] && iptables -t nat -D PREROUTING "$num" 2>/dev/null || break
+        done
+    elif command -v nft >/dev/null 2>&1; then
+        nft delete table inet mtproxymax_hop 2>/dev/null || true
+    fi
     if [ -n "${PORT_HOP_RANGES:-}" ]; then
         IFS=',' read -ra _rlist <<< "${PORT_HOP_RANGES}"
         for _r in "${_rlist[@]}"; do
@@ -5529,8 +5794,6 @@ apply_port_hop_rules() {
             [ -z "$_r" ] && continue
             local s="${_r%%:*}" e="${_r##*:}"
             if command -v iptables >/dev/null 2>&1; then
-                while iptables -t nat -D PREROUTING -p tcp --dport "${s}:${e}" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null; do :; done
-                while iptables -t nat -D PREROUTING -p tcp --dport "${s}:${e}" -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null; do :; done
                 iptables -t nat -I PREROUTING -p tcp --dport "${s}:${e}" -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || true
             elif command -v nft >/dev/null 2>&1; then
                 nft add table inet mtproxymax_hop 2>/dev/null || true
@@ -5675,6 +5938,7 @@ run_client_mss() {
 
 run_stealth_preset() {
     load_settings
+    load_secrets
     local preset="${1:-status}"
     case "$preset" in
         ultra|high|max)
@@ -5717,6 +5981,7 @@ run_stealth_preset() {
 
 run_domain_pool() {
     load_settings
+    load_secrets
     local pool="$1"
     case "$pool" in
         ""|get|list|show)
@@ -5867,12 +6132,13 @@ run_cover_watchdog() {
         auto)
             check_root
             load_settings
+            load_secrets
             [ -z "${PROXY_DOMAIN:-}" ] && return 0
             local primary="${PROXY_DOMAIN%%,*}"
             primary="${primary// /}"
             # Test primary domain
             if ! curl -o /dev/null -s --connect-timeout 4 "https://${primary}:443" 2>/dev/null; then
-                log_warning "Primary domain '${primary}' failed watchdog probe. Attempting rotation..."
+                log_warn "Primary domain '${primary}' failed watchdog probe. Attempting rotation..."
                 local pool_str="${PROXY_DOMAIN:-}"
                 if [ -n "${PROXY_TLS_DOMAINS:-}" ]; then
                     pool_str="${pool_str},${PROXY_TLS_DOMAINS}"
@@ -5912,6 +6178,7 @@ run_lockdown() {
         on|enable)
             check_root
             load_settings
+            load_secrets
             LOCKDOWN_MODE="true"
             STEALTH_SHIELD="true"
             STEALTH_PRESET="ultra"
@@ -5921,14 +6188,19 @@ run_lockdown() {
             if is_proxy_running; then reload_proxy_config; fi
             log_success "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON"
             if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                tg_send "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\n\nServer has entered maximum defensive posture.\n• Kernel SYN Shield: ACTIVE\n• Stealth Preset: ULTRA\n• MSS Clamping: ACTIVE"
+                telegram_send_message "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\n\nServer has entered maximum defensive posture.\n• Kernel SYN Shield: ACTIVE\n• Stealth Preset: ULTRA\n• MSS Clamping: ACTIVE" || true
             fi
             ;;
         off|disable)
             check_root
             load_settings
+            load_secrets
             LOCKDOWN_MODE="false"
+            STEALTH_PRESET="normal"
+            STEALTH_MSS_CLAMP="false"
             save_settings
+            apply_firewall_rules
+            if is_proxy_running; then reload_proxy_config; fi
             log_success "Lockdown deactivated. Server restored to normal operating posture."
             ;;
         status|"")
@@ -5957,9 +6229,7 @@ run_port_pool() {
             fi
             PORT_POOL_PORTS="${PORT_POOL_PORTS:+${PORT_POOL_PORTS},}${port}"
             save_settings
-            if command -v iptables >/dev/null 2>&1 && [ -n "${PROXY_PORT:-}" ]; then
-                iptables -t nat -I PREROUTING -p tcp --dport "$port" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || true
-            fi
+            apply_port_pool_rules
             log_success "Added port ${port} to multi-port listener pool pointing to engine port ${PROXY_PORT}."
             ;;
         remove)
@@ -5977,9 +6247,7 @@ run_port_pool() {
             joined=$(IFS=','; echo "${new_ports[*]}")
             PORT_POOL_PORTS="$joined"
             save_settings
-            if command -v iptables >/dev/null 2>&1 && [ -n "${PROXY_PORT:-}" ]; then
-                while iptables -t nat -D PREROUTING -p tcp --dport "$port" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null; do :; done
-            fi
+            apply_port_pool_rules
             log_success "Removed port ${port} from multi-port listener pool."
             ;;
         list|"")
@@ -6041,20 +6309,20 @@ apply_qos_rules() {
             num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_in/{print $1; exit}')
             [ -n "$num" ] && iptables -D INPUT "$num" 2>/dev/null || break
         done
-        while iptables -S FORWARD 2>/dev/null | grep -c "mtproxy_qos_out" >/dev/null; do
-            local num
-            num=$(iptables -L FORWARD --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_out/{print $1; exit}')
-            [ -n "$num" ] && iptables -D FORWARD "$num" 2>/dev/null || break
+        local _out_ch
+        for _out_ch in OUTPUT FORWARD; do
+            while iptables -S "$_out_ch" 2>/dev/null | grep -c "mtproxy_qos_out" >/dev/null; do
+                local num
+                num=$(iptables -L "$_out_ch" --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_out/{print $1; exit}')
+                [ -n "$num" ] && iptables -D "$_out_ch" "$num" 2>/dev/null || break
+            done
         done
-        # Fallback exact match cleans
-        while iptables -D INPUT -p tcp --dport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "${QOS_LIMIT_MBPS:-0}mb/s" -j DROP 2>/dev/null; do :; done
-        while iptables -D FORWARD -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${QOS_LIMIT_MBPS:-0}mb/s" -j DROP 2>/dev/null; do :; done
     fi
 
-    if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] && command -v iptables >/dev/null 2>&1; then
+    if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null && command -v iptables >/dev/null 2>&1; then
         local kbps=$(( QOS_LIMIT_MBPS * 1000 ))
         iptables -I INPUT -p tcp --dport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
-        iptables -I FORWARD -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
+        iptables -I OUTPUT -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
     fi
 }
 
@@ -6147,6 +6415,7 @@ run_quota_mode() {
         manager)
             check_root
             load_settings
+            load_secrets
             QUOTA_ENFORCEMENT_MODE="manager"
             save_settings
             reload_proxy_config
@@ -6155,6 +6424,7 @@ run_quota_mode() {
         engine)
             check_root
             load_settings
+            load_secrets
             QUOTA_ENFORCEMENT_MODE="engine"
             save_settings
             restart_proxy_container
@@ -6211,7 +6481,7 @@ The following user secrets are expiring soon:
         fi
     done
     if [ "$count" -gt 0 ]; then
-        tg_send "$msg"
+        telegram_send_message "$msg" || true
         log_success "Sent Telegram expiry reminder for ${count} secret(s)."
     else
         log_info "No secrets expiring within 3 days."
@@ -6259,20 +6529,20 @@ run_abuse_watch() {
 }
 
 run_broadcast() {
-    local msg="$1"
+    local msg="$*"
     [ -z "$msg" ] && { log_error "Usage: mtproxymax broadcast <message>"; return 1; }
     load_settings
     if [ "${TELEGRAM_ENABLED:-false}" != "true" ] || [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
         log_error "Telegram bot notifications are not enabled or configured (TELEGRAM_CHAT_ID missing)."
         return 1
     fi
-    local formatted="📢 *System Announcement*\n\n${msg}"
-    tg_send "$formatted"
+    local formatted="📢 *System Announcement*\n\n$(escape_md "$msg")"
+    tg_send "$formatted" || true
     local count=1
     if [ -s "${INSTALL_DIR}/bot_users.txt" ]; then
         while read -r uid; do
             [ -z "$uid" ] || [ "$uid" = "$TELEGRAM_CHAT_ID" ] && continue
-            tg_send_to "$uid" "$formatted"
+            tg_send_to "$uid" "$formatted" || true
             count=$((count + 1))
         done < "${INSTALL_DIR}/bot_users.txt"
     fi
@@ -6376,43 +6646,53 @@ run_ddns() {
             run_ddns run
             ;;
         run|update)
+            check_root
             load_settings
             if [ "${DDNS_ENABLED:-false}" != "true" ] || [ -z "${DDNS_CF_TOKEN:-}" ]; then
                 log_error "DDNS is not enabled or configured. Run: mtproxymax ddns set <token> <zone_id> <record_name>"
                 return 1
             fi
-            local cur_ip
-            cur_ip=$(get_public_ip)
+            [[ "${DDNS_CF_ZONE_ID:-}" =~ ^[A-Za-z0-9_-]+$ ]] || { log_error "Invalid Cloudflare Zone ID"; return 1; }
+            [[ "${DDNS_RECORD_NAME:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { log_error "Invalid Cloudflare DNS record name"; return 1; }
+            local cur_ip rec_type="A"
+            cur_ip=$(get_public_ip) || { log_error "Failed to detect public IP"; return 1; }
             [ -z "$cur_ip" ] && { log_error "Failed to detect public IP"; return 1; }
+            [[ "$cur_ip" =~ : ]] && rec_type="AAAA"
             log_info "Checking Cloudflare DNS record '${DDNS_RECORD_NAME}' against IP ${cur_ip}..."
+            local _cf_cfg; _cf_cfg=$(_mktemp) || return 1
+            printf 'header = "Authorization: Bearer %s"\n' "$DDNS_CF_TOKEN" > "$_cf_cfg"
             local rec_json
-            rec_json=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${DDNS_CF_ZONE_ID}/dns_records?type=A&name=${DDNS_RECORD_NAME}" \
-                -H "Authorization: Bearer ${DDNS_CF_TOKEN}" \
-                -H "Content-Type: application/json" --max-time 10) || { log_error "Failed to query Cloudflare API"; return 1; }
-            
+            rec_json=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${DDNS_CF_ZONE_ID}/dns_records?type=${rec_type}&name=${DDNS_RECORD_NAME}" \
+                -K "$_cf_cfg" \
+                -H "Content-Type: application/json" --max-time 10) || { rm -f "$_cf_cfg"; log_error "Failed to query Cloudflare API"; return 1; }
+
             local rec_id old_ip
-            rec_id=$(echo "$rec_json" | grep -o '"id":"[^"]*' | head -1 | cut -d'"' -f4)
-            old_ip=$(echo "$rec_json" | grep -o '"content":"[^"]*' | head -1 | cut -d'"' -f4)
-            
+            rec_id=$(echo "$rec_json" | tr -d ' \n\r' | grep -o '"id":"[^"]*' | head -1 | cut -d'"' -f4 || true)
+            old_ip=$(echo "$rec_json" | tr -d ' \n\r' | grep -o '"content":"[^"]*' | head -1 | cut -d'"' -f4 || true)
+
             if [ -z "$rec_id" ]; then
+                rm -f "$_cf_cfg"
                 log_error "DNS record '${DDNS_RECORD_NAME}' not found in zone ${DDNS_CF_ZONE_ID}"
                 return 1
             fi
             if [ "$old_ip" = "$cur_ip" ]; then
+                rm -f "$_cf_cfg"
                 log_success "DNS record '${DDNS_RECORD_NAME}' is already up to date (${cur_ip})."
                 return 0
             fi
-            
+
             log_info "Updating DNS record from ${old_ip:-unknown} to ${cur_ip}..."
             local update_res
             update_res=$(curl -s -X PUT "https://api.cloudflare.com/client/v4/zones/${DDNS_CF_ZONE_ID}/dns_records/${rec_id}" \
-                -H "Authorization: Bearer ${DDNS_CF_TOKEN}" \
+                -K "$_cf_cfg" \
                 -H "Content-Type: application/json" \
-                --data "{\"type\":\"A\",\"name\":\"${DDNS_RECORD_NAME}\",\"content\":\"${cur_ip}\",\"ttl\":120,\"proxied\":false}" --max-time 10)
+                --data "{\"type\":\"${rec_type}\",\"name\":\"$(_json_escape "${DDNS_RECORD_NAME}")\",\"content\":\"${cur_ip}\",\"ttl\":120,\"proxied\":false}" --max-time 10)
+            rm -f "$_cf_cfg"
             if echo "$update_res" | grep -c '"success":true' >/dev/null; then
                 log_success "Cloudflare DDNS record '${DDNS_RECORD_NAME}' successfully updated to ${cur_ip}!"
             else
                 log_error "Failed to update Cloudflare DNS record."
+                return 1
             fi
             ;;
         off|disable)
@@ -6471,7 +6751,7 @@ run_diag_dump() {
     docker logs --tail 500 "$CONTAINER_NAME" > "${dump_dir}/docker_logs.txt" 2>&1 || true
     
     if [ -f "$SETTINGS_FILE" ]; then
-        sed 's/TELEGRAM_BOT_TOKEN=.*/TELEGRAM_BOT_TOKEN="[REDACTED]"/' "$SETTINGS_FILE" > "${dump_dir}/settings.conf" 2>/dev/null || true
+        sed -E 's/(TELEGRAM_BOT_TOKEN|DDNS_CF_TOKEN)=.*/\1="[REDACTED]"/' "$SETTINGS_FILE" > "${dump_dir}/settings.conf" 2>/dev/null || true
     fi
     
     local tar_path="$(get_export_dir)/mtproxymax_diag_$(date +%Y%m%d_%H%M%S).tar.gz"
@@ -6497,7 +6777,11 @@ run_snapshot() {
             done
             [ -d "${INSTALL_DIR}/profiles" ] && _snap_files+=("profiles")
             [ -d "${INSTALL_DIR}/ssl" ] && _snap_files+=("ssl")
-            tar -czf "$target" -C "$INSTALL_DIR" "${_snap_files[@]}" 2>/dev/null || true
+            if [ ${#_snap_files[@]} -eq 0 ]; then
+                log_error "No configuration files found to snapshot."
+                return 1
+            fi
+            (umask 077 && tar -czf "$target" -C "$INSTALL_DIR" "${_snap_files[@]}" 2>/dev/null) && chmod 600 "$target" || { log_error "Failed to create snapshot"; return 1; }
             log_success "Config snapshot created: ${CYAN}${target}${NC}"
             ;;
         list|"")
@@ -6514,6 +6798,7 @@ run_snapshot() {
             check_root
             local name="$2"
             [ -z "$name" ] && { log_error "Usage: mtproxymax snapshot restore <name>"; return 1; }
+            [[ "$name" =~ ^[a-zA-Z0-9_.-]+$ ]] && [[ "$name" != *".."* ]] || { log_error "Invalid snapshot name"; return 1; }
             local target="${snap_dir}/${name}"
             [[ "$name" != *.tar.gz ]] && target="${snap_dir}/${name}.tar.gz"
             if [ ! -f "$target" ]; then
@@ -6523,6 +6808,8 @@ run_snapshot() {
             log_info "Restoring configuration from ${target}..."
             tar -xzf "$target" -C "$INSTALL_DIR" 2>/dev/null || { log_error "Failed to extract snapshot"; return 1; }
             load_settings
+            load_secrets
+            load_upstreams 2>/dev/null || true
             log_success "Snapshot restored successfully. Reloading proxy..."
             reload_proxy_config
             ;;
@@ -6544,11 +6831,12 @@ run_top() {
         if command -v tput >/dev/null 2>&1; then tput clear 2>/dev/null || printf "\033c"; else printf "\033c"; fi
         load_settings
         load_secrets
-        
+        _load_all_cumulative_user_stats 2>/dev/null || true
+
         local up_str; up_str=$(uptime -p 2>/dev/null || uptime 2>/dev/null | awk -F', ' '{print $1}' || awk '{print int($1/3600)"h "int(($1%3600)/60)"m"}' /proc/uptime 2>/dev/null || echo "unknown")
         local load_str; load_str=$(uptime 2>/dev/null | awk -F'load average:' '{print $2}' | awk '{print $1,$2,$3}' 2>/dev/null || awk '{print $1,$2,$3}' /proc/loadavg 2>/dev/null || echo "0.00 0.00 0.00")
         local mem_str; mem_str=$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%dMB / %dMB (%.0f%%)", $3, $2, $3/$2*100}' || awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if(t>0) printf "%dMB / %dMB (%.0f%%)", (t-a)/1024, t/1024, (t-a)/t*100}' /proc/meminfo 2>/dev/null || echo "unknown")
-        
+
         echo -e "${BOLD}╔══════════════════════════════════════════════════════════════════════════════════════╗${NC}"
         echo -e "${BOLD}║          🚀 MTProxyMax Live Terminal Radar — Anti-DPI Traffic Leaderboard            ║${NC}"
         echo -e "${BOLD}╚══════════════════════════════════════════════════════════════════════════════════════╝${NC}"
@@ -6557,7 +6845,7 @@ run_top() {
         echo "  ──────────────────────────────────────────────────────────────────────────────────────"
         printf "  %-18s %-12s %-14s %-16s %-20s\n" "USER / LABEL" "STATUS" "CONNECTIONS" "DATA USED" "QUOTA PROGRESS"
         echo "  ──────────────────────────────────────────────────────────────────────────────────────"
-        
+
         local count=${#SECRETS_LABELS[@]}
         if [ "$count" -eq 0 ]; then
             echo -e "  ${DIM}No active users found.${NC}"
@@ -6566,16 +6854,9 @@ run_top() {
                 local label="${SECRETS_LABELS[$i]}"
                 local st="${GREEN}ACTIVE${NC}"
                 [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="${RED}DISABLED${NC}"
-                
-                local conns=0 bytes_used=0
-                if [ -f "$USERS_JSON_FILE" ]; then
-                    conns=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; if($0 ~ "connections") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$USERS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$conns" ] && conns=0
-                fi
-                if [ -f "$STATUS_JSON_FILE" ]; then
-                    bytes_used=$(awk -v l="$label" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                    [ -z "$bytes_used" ] && bytes_used=0
-                fi
+
+                local conns=${_batch_cum_conns["$label"]:-0}
+                local bytes_used=$(( ${_batch_cum_in["$label"]:-0} + ${_batch_cum_out["$label"]:-0} ))
                 
                 local used_fmt; used_fmt=$(format_bytes "$bytes_used")
                 local quota="${SECRETS_QUOTA[$i]:-0}"
@@ -6622,6 +6903,9 @@ run_tag() {
         echo -e "  ${DIM}       mtproxymax tag <label> clear${NC}\n"
         return 0
     fi
+    check_root
+    load_settings
+    load_secrets
     if [ "$tag_str" = "clear" ] || [ "$tag_str" = "remove" ]; then
         secret_edit_note "$label" ""
     else
@@ -6641,15 +6925,16 @@ run_export_client() {
         return 1
     fi
     
-    local ip; ip=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || echo "127.0.0.1")
+    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
+    [ -z "$ip" ] && ip="127.0.0.1"
     local port="${PROXY_PORT:-443}"
-    
+
     echo -e "\n  ── 📄 ${BOLD}Multi-Client Configuration Exporter (${format^^})${NC} ──\n"
-    
+
     for ((i=0; i<count; i++)); do
         local label="${SECRETS_LABELS[$i]}"
         [ "$target" != "all" ] && [ "$target" != "$label" ] && continue
-        local sec="${SECRETS_KEYS[$i]}"
+        local sec; sec=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
         
         echo -e "  ${BOLD}Client:${NC} ${CYAN}${label}${NC}"
         echo "  ─────────────────────────────────────────────────────────────────"
@@ -6727,7 +7012,10 @@ PY
                 local st="ACTIVE"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="DISABLED"
                 local bytes_used; bytes_used=$(_report_lookup_bytes "$label")
                 local notes="${SECRETS_NOTES[$i]:-}"
+                notes="${notes//$'\r'/}"
+                notes="${notes//$'\n'/ }"
                 notes="${notes//\"/\"\"}"
+                [[ "$notes" =~ ^[=+@-] ]] && notes="'${notes}"
                 echo "${label},MTProto,${SECRETS_KEYS[$i]},${st},${SECRETS_CREATED[$i]},${SECRETS_MAX_CONNS[$i]:-0},${SECRETS_QUOTA[$i]:-0},${bytes_used},\"${notes}\"" >> "$outfile"
             done
             if [ -n "$web_rows" ]; then
@@ -7076,6 +7364,7 @@ run_pool() {
                 return 0
             fi
             load_secrets
+            _load_all_cumulative_user_stats 2>/dev/null || true
             printf "  %-16s %-14s %-16s %-25s %-20s\n" "POOL NAME" "LIMIT" "COMBINED USED" "MEMBERS" "PROGRESS"
             echo "  ─────────────────────────────────────────────────────────────────────────────────────────────"
             while IFS='|' read -r p_name p_limit p_members p_notes; do
@@ -7083,10 +7372,8 @@ run_pool() {
                 local comb_bytes=0
                 IFS=',' read -ra mem_arr <<< "$p_members"
                 for mem in "${mem_arr[@]}"; do
-                    if [ -f "$STATUS_JSON_FILE" ]; then
-                        local ub; ub=$(awk -v l="$mem" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                        comb_bytes=$(( comb_bytes + ${ub:-0} ))
-                    fi
+                    [ -n "$mem" ] || continue
+                    comb_bytes=$(( comb_bytes + ${_batch_cum_in["$mem"]:-0} + ${_batch_cum_out["$mem"]:-0} ))
                 done
                 local lim_fmt; [ "$p_limit" -eq 0 ] && lim_fmt="Unmetered" || lim_fmt=$(format_bytes "$p_limit")
                 local comb_fmt; comb_fmt=$(format_bytes "$comb_bytes")
@@ -7110,8 +7397,12 @@ run_pool() {
             check_root
             local p_name="$2" p_limit_str="${3:-0}" p_notes="${4:-}"
             [ -z "$p_name" ] && { log_error "Usage: mtproxymax pool create <pool_name> <limit_mb/gb>"; return 1; }
+            [[ "$p_name" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Invalid pool name"; return 1; }
+            p_notes="${p_notes//|/}"; p_notes="${p_notes//$'\r'/}"; p_notes="${p_notes//$'\n'/ }"
             local p_limit=0
-            [ "$p_limit_str" != "0" ] && p_limit=$(parse_human_bytes "$p_limit_str")
+            if [ "$p_limit_str" != "0" ]; then
+                p_limit=$(parse_human_bytes "$p_limit_str") || { log_error "Invalid pool quota: '${p_limit_str}'"; return 1; }
+            fi
             awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
             echo "${p_name}|${p_limit}||${p_notes}" >> "${pool_file}.tmp"
             mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
@@ -7433,22 +7724,26 @@ run_ip_score() {
     local action="${1:-check}"
     case "${action,,}" in
         check|status|"")
+            load_settings
             echo -e "\n  ── 🛡️ ${BOLD}IP Reputation & Block Probability Index${NC} ──\n"
             local pub_ip; pub_ip=$(get_public_ip 2>/dev/null || echo "127.0.0.1")
             log_info "Analyzing IP reputation and censorship risk for: ${CYAN}${pub_ip}${NC}..."
             echo ""
-            
+
             local score=100
-            local rev_ip
-            rev_ip=$(echo "$pub_ip" | awk -F. '{print $4"."$3"."$2"."$1}')
-            
-            # Check Spamhaus ZEN
             local sh_res="Clean (Not Listed)"
-            if [ "$pub_ip" != "127.0.0.1" ] && command -v host >/dev/null 2>&1; then
-                if host "${rev_ip}.zen.spamhaus.org" >/dev/null 2>&1; then
-                    sh_res="${RED}LISTED on Spamhaus DNSBL${NC}"
-                    score=$((score - 40))
-                fi
+            if [[ "$pub_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$pub_ip" != "127.0.0.1" ] && command -v host >/dev/null 2>&1; then
+                local rev_ip; rev_ip=$(echo "$pub_ip" | awk -F. '{print $4"."$3"."$2"."$1}')
+                local dnsbl_out; dnsbl_out=$(host -W 3 "${rev_ip}.zen.spamhaus.org" 2>/dev/null || true)
+                case "$dnsbl_out" in
+                    *"has address 127.0.0."*)
+                        sh_res="${RED}LISTED on Spamhaus DNSBL${NC}"
+                        score=$((score - 40))
+                        ;;
+                    *"127.255.255."*)
+                        sh_res="${YELLOW}Query blocked by public resolver${NC}"
+                        ;;
+                esac
             fi
             
             # Check proxy port reachability / firewall posture
@@ -7485,13 +7780,14 @@ webhook_send() {
     local msg="$1"
     local wh_file="${INSTALL_DIR}/webhooks.conf"
     [ ! -f "$wh_file" ] || [ ! -s "$wh_file" ] && return 0
-    
-    # Strip markdown symbols and escape quotes/newlines for clean Slack/Discord JSON
+
+    # Strip markdown symbols and escape cleanly for JSON
     local clean_msg
-    clean_msg=$(echo "$msg" | sed -E 's/(\*|_|`|~)//g' | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')
-    
+    clean_msg=$(echo "$msg" | sed -E 's/(\*|_|`|~)//g' | tr '\n\r\t' '   ')
+    clean_msg=$(_json_escape "$clean_msg")
+
     while read -r url; do
-        [[ "$url" =~ ^# ]] || [ -z "$url" ] && continue
+        [[ "$url" =~ ^https?:// ]] || continue
         if [[ "$url" =~ discord\.com|discordapp\.com ]]; then
             curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"content\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
         elif [[ "$url" =~ slack\.com|hooks\.slack\.com ]]; then
@@ -7508,16 +7804,17 @@ run_webhooks() {
     local action="${1:-status}"
     local wh_file="${INSTALL_DIR}/webhooks.conf"
     touch "$wh_file" 2>/dev/null && chmod 600 "$wh_file" 2>/dev/null || true
-    
+
     case "${action,,}" in
         status|"")
             echo -e "\n  ── 🔔 ${BOLD}Enterprise Webhook Event Dispatcher (Discord, Slack, DingTalk)${NC} ──\n"
             local cnt=0
-            [ -s "$wh_file" ] && cnt=$(grep -c -v "^#" "$wh_file" 2>/dev/null || echo 0)
-            
+            [ -s "$wh_file" ] && cnt=$(grep -c -E '^https?://' "$wh_file" 2>/dev/null || true)
+            [[ "${cnt:-0}" =~ ^[0-9]+$ ]] || cnt=0
+
             local st="${YELLOW}DISABLED (No endpoints configured)${NC}"
             [ "$cnt" -gt 0 ] && st="${GREEN}ACTIVE (${cnt} webhook URL(s) registered)${NC}"
-            
+
             echo -e "  ${BOLD}Status:${NC}          ${st}"
             echo -e "  ${BOLD}Registered URLs:${NC}"
             if [ "$cnt" -gt 0 ]; then
@@ -7534,7 +7831,8 @@ run_webhooks() {
             check_root
             local url="${2:-}"
             [ -z "$url" ] && { log_error "Usage: mtproxymax webhook add <https://discord.com/api/webhooks/...>"; return 1; }
-            if grep -q -F "$url" "$wh_file" 2>/dev/null; then
+            [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || { log_error "Webhook URL must start with http:// or https:// without spaces"; return 1; }
+            if grep -q -Fx "$url" "$wh_file" 2>/dev/null; then
                 log_info "Webhook URL already registered."
             else
                 echo "$url" >> "$wh_file"
@@ -7546,7 +7844,7 @@ run_webhooks() {
             check_root
             local url="${2:-}"
             [ -z "$url" ] && { log_error "Usage: mtproxymax webhook remove <url>"; return 1; }
-            grep -v -F "$url" "$wh_file" > "${wh_file}.tmp" 2>/dev/null || true
+            grep -v -Fx "$url" "$wh_file" > "${wh_file}.tmp" 2>/dev/null || true
             mv "${wh_file}.tmp" "$wh_file" && chmod 600 "$wh_file"
             log_success "Removed webhook endpoint."
             ;;
@@ -7677,7 +7975,7 @@ run_chaos_test() {
         latency|jitter)
             check_root
             if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root root 2>/dev/null || true
+                tc qdisc del dev lo root 2>/dev/null || true
                 tc qdisc add dev lo root netem delay 100ms 20ms >/dev/null 2>&1 || true
                 log_success "Injected +100ms simulated latency & jitter on loopback interface."
             else
@@ -7699,6 +7997,7 @@ run_chaos_test() {
 }
 
 run_evacuate() {
+    check_root
     echo -e "\n  ── 🚑 ${BOLD}1-Click Emergency Server Migration & Data Sanitization${NC} ──\n"
     local target_ip="${1:-}" target_user="${2:-root}"
     local conf_files=()
@@ -7707,24 +8006,27 @@ run_evacuate() {
     done
     if [ -z "$target_ip" ]; then
         echo -e "  ${BOLD}Emergency Evacuation Bundle Generator${NC}"
-        log_info "Creating encrypted portable backup archive of all secrets, pools, and configs..."
-        mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null || true
+        log_info "Creating portable backup archive of all secrets, pools, and configs..."
+        mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null && chmod 700 "${INSTALL_DIR}/evacuation" 2>/dev/null || true
         local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
         if [ ${#conf_files[@]} -gt 0 ]; then
-            tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null || true
+            (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) || true
+            chmod 600 "$evac_file" 2>/dev/null || true
         fi
         echo ""
         log_success "Evacuation archive generated: ${CYAN}${evac_file}${NC}"
-        echo -e "  ${DIM}To import on new VPS, copy this archive and run: tar -xzf <archive> -C /opt/mtproxymax${NC}\n"
+        echo -e "  ${DIM}To import on new VPS, transfer via SSH/SCP and extract into /opt/mtproxymax${NC}\n"
         echo -e "  ${BOLD}Usage for direct SCP transfer:${NC} mtproxymax evacuate <target_vps_ip> [user]${NC}\n"
     else
-        check_root
+        [[ "$target_ip" =~ ^[a-zA-Z0-9._-]+$ ]] && [[ "$target_ip" != -* ]] || { log_error "Invalid target host"; return 1; }
+        [[ "$target_user" =~ ^[a-zA-Z0-9._-]+$ ]] && [[ "$target_user" != -* ]] || { log_error "Invalid target user"; return 1; }
         log_info "Initiating direct emergency SSH transfer to ${target_user}@${target_ip}..."
         if command -v scp >/dev/null 2>&1; then
-            mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null || true
+            mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null && chmod 700 "${INSTALL_DIR}/evacuation" 2>/dev/null || true
             local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
             if [ ${#conf_files[@]} -gt 0 ]; then
-                tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null || true
+                (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) || true
+                chmod 600 "$evac_file" 2>/dev/null || true
             fi
             scp -o StrictHostKeyChecking=no "$evac_file" "${target_user}@${target_ip}:/tmp/" || { log_error "SCP transfer failed."; return 1; }
             log_success "Evacuation archive successfully transferred to ${target_ip}:/tmp/!"
@@ -7754,8 +8056,11 @@ run_backup_send_tg() {
         return 1
     fi
     log_info "Sending backup archive (${target_file}) to Telegram admin chat..."
+    local _tg_cfg; _tg_cfg=$(_mktemp) || return 1
+    printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$TELEGRAM_BOT_TOKEN" > "$_tg_cfg"
     local res
-    res=$(curl -s --max-time 60 -F "chat_id=${TELEGRAM_CHAT_ID}" -F "document=@${target_file}" -F "caption=📦 MTProxyMax Server Backup (${SCRIPT_NAME} v${VERSION})" "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument")
+    res=$(curl -s --max-time 60 -K "$_tg_cfg" -F "chat_id=${TELEGRAM_CHAT_ID}" -F "document=@${target_file}" -F "caption=📦 MTProxyMax Server Backup (${SCRIPT_NAME} v${VERSION})" || true)
+    rm -f "$_tg_cfg"
     if echo "$res" | grep -c '"ok":true' >/dev/null; then
         log_success "Backup archive successfully dispatched to Telegram chat!"
     else
@@ -7805,10 +8110,10 @@ run_daily_report() {
             msg+="👥 *Users:* ${active_users} active (${total_users} total)\n"
             msg+="🛡️ *Anti-DPI Score:* ${score}/100\n"
             msg+="🏎️ *QoS Limit:* ${QOS_LIMIT_MBPS:-Disabled} Mbps\n"
-            msg+="🌐 *Multi-Domain Pool:* ${PROXY_DOMAIN:-Default}\n"
+            msg+="🌐 *Multi-Domain Pool:* $(escape_md "${PROXY_DOMAIN:-Default}")\n"
             # v1.4 LTS details
             load_ssl_config 2>/dev/null || true
-            local ssl_brief="Disabled"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_brief="Active (${SSL_DOMAIN})"
+            local ssl_brief="Disabled"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_brief="Active ($(escape_md "${SSL_DOMAIN}"))"
             msg+="🔐 *SSL Shield:* ${ssl_brief}\n"
             load_speed_limits 2>/dev/null || true
             local sl_brief="None"; [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && sl_brief="${#SPEED_LIMIT_TARGETS[@]} rule(s)"
@@ -7925,10 +8230,13 @@ run_net_grade() {
     if [ "$cf_ms" -eq 999 ]; then points=$((points - 30)); cf_ms="Timeout"; else cf_ms="${cf_ms} ms"; fi
 
     log_info "Testing Telegram Datacenter reachability..."
-    local dc1_ok="❌" dc2_ok="❌" dc4_ok="❌"
-    if curl -s --connect-timeout 2 "https://149.154.175.50" >/dev/null 2>&1 || [ "$?" -eq 52 ] || [ "$?" -eq 60 ]; then dc1_ok="✅"; else points=$((points - 15)); fi
-    if curl -s --connect-timeout 2 "https://149.154.167.50" >/dev/null 2>&1 || [ "$?" -eq 52 ] || [ "$?" -eq 60 ]; then dc2_ok="✅"; else points=$((points - 15)); fi
-    if curl -s --connect-timeout 2 "https://149.154.167.91" >/dev/null 2>&1 || [ "$?" -eq 52 ] || [ "$?" -eq 60 ]; then dc4_ok="✅"; else points=$((points - 15)); fi
+    local dc1_ok="❌" dc2_ok="❌" dc4_ok="❌" rc
+    rc=0; curl -s --connect-timeout 2 "https://149.154.175.50" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc1_ok="✅"; else points=$((points - 15)); fi
+    rc=0; curl -s --connect-timeout 2 "https://149.154.167.50" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc2_ok="✅"; else points=$((points - 15)); fi
+    rc=0; curl -s --connect-timeout 2 "https://149.154.167.91" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc4_ok="✅"; else points=$((points - 15)); fi
 
     if [ "$points" -ge 90 ]; then grade="${GREEN}${BOLD}A+ (Excellent Routing)${NC}"
     elif [ "$points" -ge 75 ]; then grade="${CYAN}${BOLD}A (Good Routing)${NC}"
@@ -8057,7 +8365,8 @@ run_leak_scan() {
         label="${SECRETS_LABELS[$i]}"
         [ "${SECRETS_ENABLED[$i]}" != "true" ] && continue
         local subnet_cnt
-        subnet_cnt=$(tail -n 10000 "$CONNECTION_LOG" 2>/dev/null | grep -F "|${label}|" | awk -F'|' '{ip=$3; if(ip ~ /\./){split(ip,a,"."); print a[1]"."a[2]"."a[3]} else if(ip ~ /:/){split(ip,a,":"); print a[1]":"a[2]":"a[3]":"a[4]}}' | sort -u | grep -c '^[0-9a-fA-F]' || echo "0")
+        subnet_cnt=$(tail -n 10000 "$CONNECTION_LOG" 2>/dev/null | grep -F "|${label}|" | awk -F'|' '{ip=$3; if(ip ~ /\./){split(ip,a,"."); print a[1]"."a[2]"."a[3]} else if(ip ~ /:/){split(ip,a,":"); print a[1]":"a[2]":"a[3]":"a[4]}}' | sort -u | grep -c '^[0-9a-fA-F]' || true)
+        subnet_cnt="${subnet_cnt%%$'\n'*}"
         if [ "${subnet_cnt:-0}" -ge "$thresh" ]; then
             leaks_found=$((leaks_found + 1))
             echo -e "  🚨 ${RED}${BOLD}LEAK DETECTED:${NC} Secret ${YELLOW}${BOLD}${label}${NC} connected from ${RED}${BOLD}${subnet_cnt}${NC} distinct /24 or /64 IP subnets!"
@@ -8072,6 +8381,7 @@ run_leak_scan() {
 run_cert_check() {
     load_settings
     local target="${1:-${PROXY_DOMAIN:-www.cloudflare.com}}"
+    target="${target%%,*}"
     target="${target#https://}"
     target="${target#http://}"
     target="${target%%/*}"
@@ -8941,9 +9251,19 @@ run_cpu_tune() {
             if [ "$num_cpus" -le 1 ]; then
                 log_info "Single-core CPU detected. RPS/RFS tuning provides minimal benefit on single-core."
             fi
-            # Calculate RPS bitmask (all cores enabled)
-            local rps_mask
-            rps_mask=$(printf "%x" $(( (1 << num_cpus) - 1 )))
+            # Calculate RPS bitmask (all cores enabled; split into 32-bit comma groups for 64+ CPUs)
+            local rps_mask="" _rem_cpus="$num_cpus"
+            [[ "$_rem_cpus" =~ ^[0-9]+$ ]] && [ "$_rem_cpus" -ge 1 ] || _rem_cpus=1
+            while [ "$_rem_cpus" -gt 32 ]; do
+                rps_mask="${rps_mask:+${rps_mask},}ffffffff"
+                _rem_cpus=$((_rem_cpus - 32))
+            done
+            if [ "$_rem_cpus" -eq 32 ]; then
+                rps_mask="ffffffff${rps_mask:+,${rps_mask}}"
+            else
+                local _top_word; _top_word=$(printf "%x" $(( (1 << _rem_cpus) - 1 )))
+                rps_mask="${_top_word}${rps_mask:+,${rps_mask}}"
+            fi
             # Calculate RFS flow entries (32768 per core, capped at 262144)
             local rfs_entries=$(( num_cpus * 32768 ))
             [ "$rfs_entries" -gt 262144 ] && rfs_entries=262144
@@ -9225,7 +9545,8 @@ run_cover_shield() {
             save_settings
             if is_proxy_running; then
                 log_info "Restarting telemt engine to apply Cover Shield fallback routing..."
-                restart_proxy >/dev/null 2>&1 || true
+                load_secrets
+                restart_proxy_container >/dev/null 2>&1 || true
             fi
             log_success "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})"
             ;;
@@ -9234,11 +9555,13 @@ run_cover_shield() {
             COVER_SHIELD_ENABLED="false"
             save_settings
             if is_proxy_running; then
-                restart_proxy >/dev/null 2>&1 || true
+                load_secrets
+                restart_proxy_container >/dev/null 2>&1 || true
             fi
             log_success "Reverse-Proxy Cover Shield disabled."
             ;;
         target|set-target)
+            check_root
             [ -z "$target" ] && { log_error "Usage: mtproxymax cover-shield target <https://domain.com>"; return 1; }
             target="${target//\'/}" # strip single quotes for safe settings persistence
             target="${target// /}"  # strip whitespace
@@ -9255,7 +9578,8 @@ run_cover_shield() {
             save_settings
             if [ "${COVER_SHIELD_ENABLED:-false}" = "true" ] && is_proxy_running; then
                 log_info "Restarting telemt engine to apply updated Cover Shield target..."
-                restart_proxy >/dev/null 2>&1 || true
+                load_secrets
+                restart_proxy_container >/dev/null 2>&1 || true
             fi
             log_success "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}"
             ;;
@@ -9652,6 +9976,10 @@ run_proxy_container() {
         return 1
     }
 
+    # Ensure secrets and upstreams are loaded before checking/generating config
+    [ "${_SECRETS_LOADED:-false}" != "true" ] && [ -f "$SECRETS_FILE" ] && load_secrets
+    [ "${_UPSTREAMS_LOADED:-false}" != "true" ] && [ -f "$UPSTREAMS_FILE" ] && load_upstreams
+
     # Ensure we have at least one secret
     if [ ${#SECRETS_LABELS[@]} -eq 0 ]; then
         log_info "No secrets configured, generating default..."
@@ -9732,6 +10060,7 @@ run_proxy_container() {
                             # If standard retry still fails, attempt fallback with explicit host cgroup namespace
                             docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
                             _run_out=$(docker run -d "${_docker_args[@]}" \
+                                --ulimit nofile=65535:65535 \
                                 --cgroupns host \
                                 -v "${CONFIG_DIR}:/etc/telemt:ro" \
                                 "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || {
@@ -9755,14 +10084,14 @@ run_proxy_container() {
 
     if is_proxy_running; then
         log_success "Proxy is running on port ${PROXY_PORT}"
-        traffic_tracking_setup
-        geoblock_reapply_all
-        bans_reapply 2>/dev/null
-        maintenance_reapply 2>/dev/null
+        traffic_tracking_setup || true
+        geoblock_reapply_all || true
+        bans_reapply 2>/dev/null || true
+        maintenance_reapply 2>/dev/null || true
 
         # Show links for all enabled secrets
-        local server_ip
-        server_ip=$(get_public_ip)
+        local server_ip=""
+        server_ip=$(get_public_ip 2>/dev/null) || server_ip=""
         if [ -n "$server_ip" ]; then
             echo ""
             local i
@@ -9816,6 +10145,7 @@ _stop_all_instances() {
     load_instances 2>/dev/null
     local i
     for i in "${!INSTANCE_PORTS[@]}"; do
+        docker update --restart=no "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
         docker stop --timeout 10 "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
     done
 }
@@ -9913,6 +10243,8 @@ _instance_container_running() {
 # Hot-reload: rewrite config.toml and let the engine pick it up (no restart, no dropped connections)
 # Use this for secret/limit changes. Falls back to restart if container is not running.
 reload_proxy_config() {
+    [ "${_SECRETS_LOADED:-false}" != "true" ] && [ -f "$SECRETS_FILE" ] && load_secrets
+    [ "${_UPSTREAMS_LOADED:-false}" != "true" ] && [ -f "$UPSTREAMS_FILE" ] && load_upstreams
     generate_telemt_config || { log_error "Config generation failed"; return 1; }
 
     # Flush traffic counters to disk before reload (in case SIGHUP triggers a restart)
@@ -9983,6 +10315,7 @@ _iso_to_epoch() {
     [ -z "$ts" ] && { echo "0"; return; }
     # Strip sub-second precision only, keep Z for UTC (e.g. 2026-03-03T10:00:00.123456789Z -> 2026-03-03T10:00:00Z)
     local ts_clean="${ts%%.*}"
+    [[ "$ts_clean" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts_clean="${ts_clean}T23:59:59Z"
     # Restore trailing Z only if stripping the fraction removed it. Doing this
     # unconditionally produced "...ZZ" for the stored format (which has no fractional
     # seconds), and no date accepts that: GNU rejected it and then fell through to the
@@ -10662,6 +10995,9 @@ self_update() {
         if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/mtproxymax-sync.service ]; then
             log_info "Restarting replication sync service..."
             systemctl restart mtproxymax-sync.service 2>/dev/null || true
+        elif command -v rc-service &>/dev/null && [ -f /etc/init.d/mtproxymax-sync ]; then
+            log_info "Restarting replication sync service (OpenRC)..."
+            rc-service mtproxymax-sync restart 2>/dev/null || true
         fi
     fi
 
@@ -10691,13 +11027,13 @@ self_update() {
             [[ "$_old_img" == *":${_expected_ver}" ]] && continue
             [[ "$_old_img" == *":latest" ]] && continue
             docker rmi "$_old_img" 2>/dev/null && log_info "Removed old image: ${_old_img}"
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:")"
+        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" || true)"
         # Also clean registry-prefixed copies
         while IFS= read -r _old_img; do
             [ -z "$_old_img" ] && continue
             [[ "$_old_img" == *":${_expected_ver}" ]] && continue
             docker rmi "$_old_img" 2>/dev/null || true
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${REGISTRY_IMAGE}:")"
+        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${REGISTRY_IMAGE}:" || true)"
     fi
 }
 
@@ -10720,6 +11056,12 @@ voucher_create() {
 
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     load_vouchers
+    exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
+    if ! _lock_fd 8; then
+        exec 8>&-
+        log_error "Voucher database is busy; try again"
+        return 1
+    fi
     local created_at; created_at=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     local i code p1 p2
     echo -e "  ${BOLD}${CYAN}Generating ${count} Voucher(s) (${quota_str}, ${days} days)...${NC}\n"
@@ -10730,6 +11072,7 @@ voucher_create() {
         p1=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | tr '[:lower:]' '[:upper:]')
         p2=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | tr '[:lower:]' '[:upper:]')
         [ ${#p1} -eq 8 ] && [ ${#p2} -eq 8 ] || {
+            exec 8>&-
             log_error "Could not generate a secure voucher code"
             return 1
         }
@@ -10737,6 +11080,7 @@ voucher_create() {
         echo "${code}|${quota_raw}|${days}|${conns}|${ips}|${tier}|ACTIVE|${created_at}|-|-" >> "$VOUCHERS_FILE"
         echo -e "  ${GREEN}✓${NC} Voucher #${i}: ${BOLD}${BRIGHT_GREEN}${code}${NC} (Tier: ${tier}, Quota: ${quota_str}, Valid: ${days}d)"
     done
+    exec 8>&-
     echo ""
 }
 
@@ -10766,11 +11110,19 @@ voucher_revoke() {
     local target="$1"
     [ -z "$target" ] && { log_error "Usage: voucher revoke <code>"; return 1; }
     load_vouchers
-    if ! grep -q "^${target}|" "$VOUCHERS_FILE" 2>/dev/null; then
+    exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
+    if ! _lock_fd 8; then
+        exec 8>&-
+        log_error "Voucher database is busy; try again"
+        return 1
+    fi
+    if ! awk -F'|' -v c="$target" '$1==c {found=1; exit} END{exit (found?0:1)}' "$VOUCHERS_FILE" 2>/dev/null; then
+        exec 8>&-
         log_error "Voucher '${target}' not found"
         return 1
     fi
     awk -F'|' -v c="$target" 'BEGIN{OFS="|"} $1==c && $7=="ACTIVE"{$7="REVOKED"} {print}' "$VOUCHERS_FILE" > "${VOUCHERS_FILE}.tmp" && mv "${VOUCHERS_FILE}.tmp" "$VOUCHERS_FILE"
+    exec 8>&-
     log_success "Voucher '${target}' revoked"
 }
 
@@ -10921,7 +11273,11 @@ admin_remove() {
     local tg_id="$1"
     [ -z "$tg_id" ] && { log_error "Usage: admin remove <telegram_id>"; return 1; }
     load_admins
-    grep -v "^${tg_id}|" "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" 2>/dev/null && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
+    if [ ! -f "$ADMINS_FILE" ] || ! awk -F'|' -v i="$tg_id" '$1==i {f=1; exit} END{exit (f?0:1)}' "$ADMINS_FILE" 2>/dev/null; then
+        log_error "Admin ${tg_id} not found"
+        return 1
+    fi
+    awk -F'|' -v i="$tg_id" '$1!=i {print}' "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
     log_success "Admin ${tg_id} removed"
     # Drop the revoked admin's menu so it stops offering admin commands.
     telegram_clear_commands "$tg_id" &>/dev/null || true
@@ -10976,7 +11332,7 @@ portal_stop() {
             kill "$pid" 2>/dev/null || true
             local i=0
             while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
-                sleep 0.2
+                sleep 0.2 2>/dev/null || sleep 1
                 i=$((i + 1))
             done
             kill -9 "$pid" 2>/dev/null || true
@@ -11203,10 +11559,10 @@ portal_generate() {
 // Pure-JS SHA-256 (works on plain http://<ip> where window.crypto.subtle is unavailable).
 function sha256Hex(str) {
   const bytes = new TextEncoder().encode(str);
-  const words = [];
+  const words = new Array((((bytes.length + 8) >> 6) + 1) * 16).fill(0);
   for (let i = 0; i < bytes.length; i++) words[i >> 2] |= bytes[i] << (24 - (i % 4) * 8);
   words[bytes.length >> 2] |= 0x80 << (24 - (bytes.length % 4) * 8);
-  words[(((bytes.length + 8) >> 6) << 4) + 15] = bytes.length * 8;
+  words[words.length - 1] = (bytes.length * 8) | 0;
   const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
     0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
@@ -11338,9 +11694,10 @@ portal_serve() {
     local pid=$!
     echo "$pid" > "$PORTAL_PID_FILE"
     chmod 600 "$PORTAL_PID_FILE" 2>/dev/null || true
-    sleep 0.3
+    sleep 0.3 2>/dev/null || sleep 1
     if kill -0 "$pid" 2>/dev/null; then
-        log_success "Portal running on http://$(get_cached_ip):${port} (PID ${pid})"
+        local _pip; _pip=$(get_public_ip 2>/dev/null || get_cached_ip 2>/dev/null || echo "127.0.0.1")
+        log_success "Portal running on http://${_pip}:${port} (PID ${pid})"
     else
         rm -f "$PORTAL_PID_FILE"
         log_error "Portal failed to bind port ${port} (port in use or permission denied)."
@@ -11403,6 +11760,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import socketserver
 import subprocess
 import tempfile
@@ -11494,6 +11852,8 @@ def build_native_users(env, settings):
             if len(parts) < 2:
                 continue
             label = parts[0]
+            if not LABEL_RE.fullmatch(label):
+                continue
             sec = parts[1]
             created = parts[2] if len(parts) > 2 else ""
             enabled = (parts[3] if len(parts) > 3 else "true") != "false"
@@ -11525,14 +11885,20 @@ def build_web_users(env):
     cfg_file = env["config_dir"] / "config.toml"
     if not state.is_file() or not cfg_file.is_file():
         return []
-    r = subprocess.run([env["cli"], "_internal-web-dump"], capture_output=True, text=True, timeout=10, check=False)
+    try:
+        r = subprocess.run([env["cli"], "_internal-web-dump"], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
     if r.returncode == 0 and r.stdout.strip().startswith("["):
         try:
             data = json.loads(r.stdout)
+            if not isinstance(data, list):
+                return []
             stats = load_cum_stats(env["install_dir"])
             for u in data:
-                rx, tx = stats.get(u.get("user", ""), (0, 0))
-                u["used"] = rx + tx
+                if isinstance(u, dict):
+                    rx, tx = stats.get(u.get("user", ""), (0, 0))
+                    u["used"] = rx + tx
             return data
         except json.JSONDecodeError:
             pass
@@ -11540,7 +11906,10 @@ def build_web_users(env):
 
 
 def run_cli_action(env, args):
-    return subprocess.run([env["cli"], *args], capture_output=True, text=True, timeout=25, check=False)
+    try:
+        return subprocess.run([env["cli"], *args], capture_output=True, text=True, timeout=25, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
 
 
 ADMIN_HTML = """<!DOCTYPE html>
@@ -11711,14 +12080,29 @@ function renderUsers() {
       <td>${fmtBytes(u.used)} / ${quota}${bar}</td>
       <td>${esc(u.expires || 'never')}</td>
       <td style="display:flex;flex-wrap:wrap;gap:4px;">
-        ${u.link ? `<button onclick="copyTxt('${esc(u.link)}', this)">Copy Link</button>` : ''}
-        <button onclick="doAction('${toggleAct}','${esc(u.name)}')">${u.enabled?'Disable':'Enable'}</button>
-        <button onclick="doAction('${rotAct}','${esc(u.name)}')">Rotate</button>
-        <button class="danger" onclick="if(confirm('Remove user ${esc(u.name)}?')) doAction('${remAct}','${esc(u.name)}')">Remove</button>
+        ${u.link ? `<button data-kind="copy" data-link="${esc(u.link)}">Copy Link</button>` : ''}
+        <button data-kind="act" data-act="${esc(toggleAct)}" data-user="${esc(u.name)}">${u.enabled?'Disable':'Enable'}</button>
+        <button data-kind="act" data-act="${esc(rotAct)}" data-user="${esc(u.name)}">Rotate</button>
+        <button class="danger" data-kind="rem" data-act="${esc(remAct)}" data-user="${esc(u.name)}">Remove</button>
       </td>
     </tr>`;
   }).join('') || '<tr><td colspan="6" style="color:var(--dim);text-align:center;">No matching users.</td></tr>';
 }
+
+document.getElementById('usersBody').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-kind]');
+  if (!btn) return;
+  const kind = btn.dataset.kind;
+  if (kind === 'copy') {
+    copyTxt(btn.dataset.link || '', btn);
+  } else if (kind === 'act') {
+    doAction(btn.dataset.act, btn.dataset.user);
+  } else if (kind === 'rem') {
+    if (confirm('Remove user ' + (btn.dataset.user || '') + '?')) {
+      doAction(btn.dataset.act, btn.dataset.user);
+    }
+  }
+});
 
 function copyTxt(t, btn) {
   navigator.clipboard?.writeText(t);
@@ -11767,6 +12151,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -11791,13 +12178,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         settings = read_settings(env["settings_file"])
         if parsed.path == "/api/summary":
-            r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", env["container"]], capture_output=True, text=True, check=False)
-            running = r.returncode == 0 and r.stdout.strip() == "true"
+            running = False
+            try:
+                r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", env["container"]], capture_output=True, text=True, timeout=10, check=False)
+                running = r.returncode == 0 and r.stdout.strip() == "true"
+            except (OSError, subprocess.SubprocessError):
+                running = False
+            try:
+                port_num = int(settings.get("PROXY_PORT", "443") or 443)
+            except ValueError:
+                port_num = 443
             self._send(200, json.dumps({
                 "version": env["version"],
                 "engine_version": settings.get("TELEMT_VERSION", "3.5.17"),
                 "server_label": settings.get("TELEGRAM_SERVER_LABEL", "MTProxyMax"),
-                "port": int(settings.get("PROXY_PORT", "443") or 443),
+                "port": port_num,
                 "domain": settings.get("PROXY_DOMAIN", "cloudflare.com"),
                 "portal_enabled": settings.get("PORTAL_ENABLED", "false") == "true",
                 "proxy_running": running,
@@ -11856,9 +12251,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             self._send(400, json.dumps({"error": "Invalid JSON"}))
             return
+        if not isinstance(body, dict):
+            self._send(400, json.dumps({"error": "JSON object expected"}))
+            return
 
-        action = body.get("action", "")
-        user = body.get("user", "")
+        action = str(body.get("action", "") or "")
+        user = str(body.get("user", "") or "")
         env = cfg_env()
         cmd = None
         if action in ("native_add", "native_enable", "native_disable", "native_rotate", "native_remove"):
@@ -11894,7 +12292,12 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def main():
     bind = os.environ.get("MTPROXYMAX_WEBUI_BIND", "127.0.0.1")
     port = int(os.environ.get("MTPROXYMAX_WEBUI_PORT", "8440"))
-    server = ReusableTCPServer((bind, port), Handler)
+    server_cls = ReusableTCPServer
+    if ":" in bind:
+        class ReusableTCPServer6(ReusableTCPServer):
+            address_family = socket.AF_INET6
+        server_cls = ReusableTCPServer6
+    server = server_cls((bind, port), Handler)
     server.serve_forever()
 
 
@@ -11912,7 +12315,7 @@ webui_stop() {
             kill "$pid" 2>/dev/null || true
             local i=0
             while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
-                sleep 0.2
+                sleep 0.2 2>/dev/null || sleep 1
                 i=$((i + 1))
             done
             kill -9 "$pid" 2>/dev/null || true
@@ -11939,11 +12342,6 @@ webui_start() {
     webui_ensure_token >/dev/null
     _webui_write_server
 
-    WEBUI_PORT="$port"
-    WEBUI_BIND="$bind"
-    WEBUI_ENABLED="true"
-    save_settings
-
     local cli_bin="${INSTALL_DIR}/mtproxymax"
     [ -x "$cli_bin" ] || cli_bin="$0"
 
@@ -11951,6 +12349,7 @@ webui_start() {
         log_warn "Binding Admin Web UI to ${bind} exposes HTTP directly; terminate TLS via NGINX/Caddy in front of it."
     fi
 
+    local pub_ip; pub_ip=$(get_public_ip 2>/dev/null || get_cached_ip 2>/dev/null || echo '127.0.0.1')
     MTPROXYMAX_CLI="$cli_bin" \
     MTPROXYMAX_INSTALL_DIR="$INSTALL_DIR" \
     MTPROXYMAX_CONFIG_DIR="$CONFIG_DIR" \
@@ -11960,19 +12359,23 @@ webui_start() {
     MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
     MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
     MTPROXYMAX_VERSION="$VERSION" \
-    MTPROXYMAX_PUBLIC_IP="$(get_cached_ip 2>/dev/null || echo '127.0.0.1')" \
+    MTPROXYMAX_PUBLIC_IP="$pub_ip" \
     MTPROXYMAX_WEBUI_BIND="$bind" \
     MTPROXYMAX_WEBUI_PORT="$port" \
         nohup python3 -I "${INSTALL_DIR}/webui_server.py" >/dev/null 2>&1 &
     local pid=$!
     echo "$pid" > "$WEBUI_PID_FILE"
     chmod 600 "$WEBUI_PID_FILE" 2>/dev/null || true
-    sleep 0.4
+    sleep 0.4 2>/dev/null || sleep 1
     if kill -0 "$pid" 2>/dev/null; then
+        WEBUI_PORT="$port"
+        WEBUI_BIND="$bind"
+        WEBUI_ENABLED="true"
+        save_settings
         log_success "Admin Web UI running at http://${bind}:${port} (PID ${pid})"
         log_info "Retrieve token: mtproxymax webui token"
         if [ "$bind" = "127.0.0.1" ]; then
-            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@$(get_cached_ip)"
+            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@${pub_ip}"
         fi
     else
         rm -f "$WEBUI_PID_FILE"
@@ -12015,10 +12418,14 @@ show_webui_menu() {
             1) check_root; webui_start --port "${WEBUI_PORT:-8440}" --bind "${WEBUI_BIND:-127.0.0.1}" || true; press_any_key ;;
             2) check_root; webui_stop; WEBUI_ENABLED="false"; save_settings; press_any_key ;;
             3)
+                check_root
                 echo -en "  ${BOLD}Enter new Admin WebUI port (e.g. 8440):${NC} "
                 local wp; read -r wp
                 if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
                     WEBUI_PORT="$wp"; save_settings; log_success "Admin WebUI port set to $wp"
+                    if webui_is_running; then
+                        webui_start --port "$wp" --bind "${WEBUI_BIND:-127.0.0.1}" || true
+                    fi
                 else
                     log_error "Invalid port"
                 fi
@@ -12166,25 +12573,27 @@ speed_limit_apply() {
         [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || continue
         local target="${SPEED_LIMIT_TARGETS[$i]}" type="${SPEED_LIMIT_TYPES[$i]}" down="${SPEED_LIMIT_DOWN[$i]}" up="${SPEED_LIMIT_UP[$i]}"
         class_idx=$((class_idx + 1))
+        local class_hex; class_hex=$(printf '%x' "$class_idx")
 
         if [ "$type" = "global" ]; then
-            tc class add dev "$iface" parent 1: classid "1:${class_idx}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 1 u32 match ip dst 0.0.0.0/0 flowid "1:${class_idx}" 2>/dev/null || true
+            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
+            tc filter add dev "$iface" protocol ip parent 1:0 prio 1 u32 match ip dst 0.0.0.0/0 flowid "1:${class_hex}" 2>/dev/null || true
         elif [ "$type" = "port" ]; then
             # Egress (Download sent to clients from proxy port)
-            tc class add dev "$iface" parent 1: classid "1:${class_idx}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
+            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
             if command -v iptables &>/dev/null; then
                 iptables -t mangle -A MTPROXYMAX_QOS -p tcp --sport "$target" -j MARK --set-mark "$class_idx" 2>/dev/null || true
             fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx" fw flowid "1:${class_idx}" 2>/dev/null || true
+            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx" fw flowid "1:${class_hex}" 2>/dev/null || true
 
-            # Ingress/Upload (Traffic sent from clients to proxy port)
+            # Ingress/Upload (Traffic sent from clients to proxy port; convert minor classid to hex <= 0xffff)
             local class_idx_up=$((class_idx + 10000))
-            tc class add dev "$iface" parent 1: classid "1:${class_idx_up}" htb rate "${up}kbit" ceil "${up}kbit" 2>/dev/null || true
+            local class_up_hex; class_up_hex=$(printf '%x' "$class_idx_up")
+            tc class add dev "$iface" parent 1: classid "1:${class_up_hex}" htb rate "${up}kbit" ceil "${up}kbit" 2>/dev/null || true
             if command -v iptables &>/dev/null; then
                 iptables -t mangle -A MTPROXYMAX_QOS -p tcp --dport "$target" -j MARK --set-mark "$class_idx_up" 2>/dev/null || true
             fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx_up" fw flowid "1:${class_idx_up}" 2>/dev/null || true
+            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx_up" fw flowid "1:${class_up_hex}" 2>/dev/null || true
         fi
     done
 }
@@ -12277,18 +12686,13 @@ fleet_collect_slave_metrics() {
     mkdir -p "$FLEET_DATA_DIR"
     local hostname_clean; hostname_clean=$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9_-' || true)
     [ -z "$hostname_clean" ] && hostname_clean="node-${RANDOM}"
-    local ip_clean; ip_clean=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null | grep -E '^[0-9a-fA-F.:]+$' | head -1 || true)
+    local ip_clean; ip_clean=$(get_public_ip 2>/dev/null || true)
     [ -z "$ip_clean" ] && ip_clean="local"
     local active_users=0 bytes_total=0
     local _pstats; _pstats=$(get_proxy_stats 2>/dev/null || echo "0 0 0")
     active_users=$(echo "$_pstats" | awk '{print $3+0}')
-    if [ -f "$TRAFFIC_FILE" ]; then
-        local _ci=0 _co=0
-        IFS='|' read -r _ci _co < "$TRAFFIC_FILE" 2>/dev/null || true
-        bytes_total=$((_ci + _co))
-    else
-        bytes_total=$(echo "$_pstats" | awk '{print $1+$2+0}')
-    fi
+    local _cstats; _cstats=$(get_cumulative_proxy_stats 2>/dev/null || echo "$_pstats")
+    bytes_total=$(echo "$_cstats" | awk '{print $1+$2+0}')
     local cpu_load=0
     if [ -f /proc/loadavg ]; then cpu_load=$(awk '{print $1}' /proc/loadavg); fi
     cat <<FLEET_JSON > "${FLEET_DATA_DIR}/node-${hostname_clean}.json"
@@ -12303,11 +12707,11 @@ FLEET_JSON
         for k in "${!REPL_HOSTS[@]}"; do
             _rhost="${REPL_HOSTS[$k]}"
             _rport="${REPL_PORTS[$k]:-22}"
-            _ruser="${REPL_USERS[$k]:-root}"
+            _ruser="${REPLICATION_SSH_USER:-root}"
             _rlbl="${REPL_LABELS[$k]:-slave-$k}"
             [ -z "$_rhost" ] && continue
             local _remote_json
-            _remote_json=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect >/dev/null 2>&1 && cat ${FLEET_DATA_DIR}/node-*.json 2>/dev/null | head -1" 2>/dev/null || true)
+            _remote_json=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect >/dev/null 2>&1 && cat ${FLEET_DATA_DIR}/node-\$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9_-').json 2>/dev/null || head -n 1 ${FLEET_DATA_DIR}/node-*.json 2>/dev/null" 2>/dev/null || true)
             if [ -n "$_remote_json" ] && echo "$_remote_json" | grep -c '"hostname":' >/dev/null; then
                 echo "$_remote_json" > "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
                 chmod 600 "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
@@ -12453,7 +12857,7 @@ backup_cloud_toggle() {
     fi
     [ -z "$target" ] && {
         load_tg_settings
-        target="${TELEGRAM_CHAT_IDS[0]:-}"
+        target="${TELEGRAM_CHAT_ID:-}"
         [ -z "$target" ] && { log_error "Usage: mtproxymax backup-cloud <telegram|rclone> <target_chat_id_or_s3_path>"; return 1; }
     }
     CLOUD_BACKUP_ENABLED="true"
@@ -12476,7 +12880,7 @@ backup_cloud_push() {
     if [ "$CLOUD_BACKUP_MODE" = "telegram" ]; then
         load_tg_settings
         local token="${TELEGRAM_BOT_TOKEN:-}"
-        local chat="${CLOUD_BACKUP_TARGET:-${TELEGRAM_CHAT_IDS[0]:-}}"
+        local chat="${CLOUD_BACKUP_TARGET:-${TELEGRAM_CHAT_ID:-}}"
         if [ -n "$token" ] && [ -n "$chat" ]; then
             local fsize
             fsize=$(stat -c%s "$latest_tar" 2>/dev/null || stat -f%z "$latest_tar" 2>/dev/null || echo 0)
@@ -12484,8 +12888,14 @@ backup_cloud_push() {
                 log_error "Backup tarball size ($(format_bytes "$fsize")) exceeds Telegram Bot API 50MB limit. Use rclone/S3 mode instead."
                 return 1
             fi
-            local caption="☁️ <b>MTProxyMax Daily Backup (${VERSION})</b>%0A🖥 Host: $(hostname 2>/dev/null || echo unknown)%0A📅 Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-            if curl -s --max-time 120 -F "chat_id=${chat}" -F "document=@${latest_tar}" -F "caption=${caption}" -F "parse_mode=HTML" "https://api.telegram.org/bot${token}/sendDocument" | grep -c '"ok":true' >/dev/null; then
+            local _host_esc; _host_esc=$(_html_escape "$(hostname 2>/dev/null || echo unknown)")
+            local caption="☁️ <b>MTProxyMax Daily Backup ($(_html_escape "$VERSION"))</b>"$'\n'"🖥 Host: ${_host_esc}"$'\n'"📅 Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            local _curl_cfg; _curl_cfg=$(_mktemp) || return 1
+            printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" > "$_curl_cfg"
+            local _res
+            _res=$(curl -s --max-time 120 -K "$_curl_cfg" -F "chat_id=${chat}" -F "document=@${latest_tar}" -F "caption=${caption}" -F "parse_mode=HTML" 2>/dev/null || true)
+            rm -f "$_curl_cfg"
+            if printf '%s' "$_res" | grep -c '"ok":true' >/dev/null; then
                 log_success "Backup tarball uploaded to Telegram Admin Chat (${chat}) successfully!"
                 return 0
             else
@@ -12758,6 +13168,8 @@ telegram_history_cmd() {
                 echo -e "  ${DIM}No history to prune.${NC}"
                 return 0
             fi
+            exec 8>"$dir/.history.lock" || { log_error "Cannot lock history"; return 1; }
+            _lock_fd 8 || { exec 8>&-; log_error "History is busy"; return 1; }
             local cutoff=$(( $(date +%s) - ${TELEGRAM_HISTORY_RETENTION_DAYS:-7} * 86400 ))
             local f tmp
             for f in "$dir/global.tsv" "$dir/users.tsv"; do
@@ -12770,6 +13182,7 @@ telegram_history_cmd() {
                     rm -f "$tmp"
                 fi
             done
+            exec 8>&-
             echo -e "  ${GREEN}✓${NC} Pruned history to the last ${TELEGRAM_HISTORY_RETENTION_DAYS:-7} day(s)."
             ;;
         reset)
@@ -12783,7 +13196,10 @@ telegram_history_cmd() {
                 echo -e "  ${DIM}Cancelled.${NC}"
                 return 0
             fi
+            exec 8>"$dir/.history.lock" || { log_error "Cannot lock history"; return 1; }
+            _lock_fd 8 || { exec 8>&-; log_error "History is busy"; return 1; }
             rm -f "$dir/global.tsv" "$dir/users.tsv"
+            exec 8>&-
             echo -e "  ${GREEN}✓${NC} History cleared."
             ;;
         *)
@@ -12803,21 +13219,24 @@ telegram_send_photo_file() {
     [ -s "$file" ] || return 1
 
     local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
-    [ -n "$caption" ] && caption="[${label}] ${caption}"
+    [ -n "$caption" ] && caption="[$(escape_md "$label")] ${caption}"
 
     local _cfg
     _cfg=$(_mktemp) || return 1
     printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$token" > "$_cfg"
 
-    curl -s --max-time 30 -X POST \
+    local _resp rc=1
+    _resp=$(curl -s --max-time 30 -X POST \
         -K "$_cfg" \
         -F "chat_id=${chat_id}" \
         -F "photo=@${file}" \
         --form-string "caption=${caption}" \
         --form-string "parse_mode=Markdown" \
-        >/dev/null 2>&1 || true
-    local rc=$?
+        2>/dev/null) || true
     rm -f "$_cfg"
+    case "$_resp" in
+        *'"ok":true'*) rc=0 ;;
+    esac
     return $rc
 }
 
@@ -12887,12 +13306,12 @@ telegram_notify_proxy_started() {
         local full_secret
         full_secret=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
         [ -z "$_first_secret" ] && _first_secret="$full_secret"
-        msg+="🏷 *${SECRETS_LABELS[$i]}*\n"
+        msg+="🏷 *$(escape_md "${SECRETS_LABELS[$i]}")*\n"
         msg+="🔗 [Connect](https://t.me/proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret})\n"
         msg+="📡 \`${server_ip}:${PROXY_PORT}\` | 🔑 \`${full_secret}\`\n\n"
     done
 
-    msg+="📊 Domain: ${PROXY_DOMAIN}\n"
+    msg+="📊 Domain: $(escape_md "${PROXY_DOMAIN}")\n"
     msg+="_Tap the link above or scan QR code to connect._"
 
     telegram_send_message "$msg"
@@ -13026,12 +13445,15 @@ telegram_setup_wizard() {
 telegram_generate_service_script() {
     local script_path="${INSTALL_DIR}/mtproxymax-telegram.sh"
 
-    cat > "$script_path" << 'TELEGRAM_SCRIPT'
+    cat > "$script_path" << TELEGRAM_HDR
 #!/bin/bash
 # MTProxyMax Telegram Bot Service
 # Auto-generated — do not edit manually
 
-INSTALL_DIR="/opt/mtproxymax"
+INSTALL_DIR="${INSTALL_DIR}"
+VERSION="${VERSION}"
+TELEGRAM_HDR
+    cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
 OFFSET_FILE="${INSTALL_DIR}/relay_stats/tg_offset"
@@ -13113,6 +13535,7 @@ load_tg_settings() {
                 PROXY_PORT|PROXY_DOMAIN|PROXY_METRICS_PORT|PROXY_CONCURRENCY|\
                 PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|MASKING_ENABLED|MASKING_HOST|MASKING_PORT|\
                 AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|AUTO_UPDATE_ENABLED|\
+                PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|\
                 TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
@@ -13145,6 +13568,37 @@ get_cached_ip() {
 }
 
 # Minimal Telegram send (process substitution avoids temp files, keeps token out of process list)
+_tg_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/}"
+    s="${s//$'\t'/ }"
+    printf '%s' "$s"
+}
+
+webhook_send() {
+    local wh_file="${INSTALL_DIR}/webhooks.conf"
+    [ -s "$wh_file" ] || return 0
+    local clean_msg
+    clean_msg=$(printf '%b' "$1" | sed -E 's/(\*|_|`|~)//g')
+    clean_msg=$(_tg_json_escape "$clean_msg")
+    local url
+    while IFS= read -r url || [ -n "$url" ]; do
+        [[ "$url" =~ ^https?:// ]] || continue
+        if [[ "$url" =~ discord\.com|discordapp\.com ]]; then
+            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"content\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
+        elif [[ "$url" =~ slack\.com|hooks\.slack\.com ]]; then
+            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"text\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
+        elif [[ "$url" =~ dingtalk\.com ]]; then
+            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"msgtype\": \"text\", \"text\": {\"content\": \"${clean_msg}\"}}" "$url" >/dev/null 2>&1 &
+        else
+            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"text\": \"${clean_msg}\", \"content\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
+        fi
+    done < "$wh_file"
+}
+
 tg_send() {
     local msg
     msg=$(printf '%b' "$1")
@@ -13386,7 +13840,16 @@ tg_edit() {
     [ -n "$_mid" ] || return 0
     local _args=( "chat_id=${_chat}" "message_id=${_mid}" "text=${_text}" "parse_mode=Markdown" )
     [ -n "$_markup" ] && _args+=( "reply_markup=${_markup}" )
-    _tg_post_method editMessageText "${_args[@]}" >/dev/null
+    local _resp
+    _resp=$(_tg_post_method editMessageText "${_args[@]}")
+    case "$_resp" in
+        *'"ok":true'*|*'"message is not modified"'*) return 0 ;;
+        *'"error_code":400'*)
+            local _plain=( "chat_id=${_chat}" "message_id=${_mid}" "text=${_text}" )
+            [ -n "$_markup" ] && _plain+=( "reply_markup=${_markup}" )
+            _tg_post_method editMessageText "${_plain[@]}" >/dev/null
+            ;;
+    esac
 }
 
 # Swap only the keyboard, leaving the body alone. Cheaper than a full edit and
@@ -13493,6 +13956,7 @@ _iso_to_epoch() {
     local ts="$1"
     [ -z "$ts" ] && { echo "0"; return; }
     local ts_clean="${ts%%.*}"
+    [[ "$ts_clean" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts_clean="${ts_clean}T23:59:59Z"
     [[ "$ts" == *Z && "$ts_clean" != *Z ]] && ts_clean="${ts_clean}Z"
     local epoch
     epoch=$(date -d "${ts_clean}" +%s 2>/dev/null) && [ "$epoch" -gt 0 ] 2>/dev/null && { echo "$epoch"; return; }
@@ -13532,8 +13996,11 @@ apply_pending_traffic_resets() {
     [ -s "$_pending" ] || return 0
 
     local _kind _label _in _out
-    while IFS='|' read -r _kind _label _in _out; do
+    while IFS='|' read -r _kind _label _in _out || [ -n "$_kind" ]; do
         case "$_kind" in
+            flush)
+                load_traffic
+                ;;
             global)
                 [[ "${_label:-}" =~ ^[0-9]+$ ]] || _label=0
                 [[ "${_in:-}" =~ ^[0-9]+$ ]] || _in=0
@@ -13645,6 +14112,32 @@ _lock_fd() {
     fi
 }
 
+_save_traffic_locked() {
+    local _tdir="${INSTALL_DIR}/relay_stats"
+    local _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$_tmp"
+    echo "${_cum_in}|${_cum_out}" > "$_tmp"
+    mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; return 1; }
+    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$_tmp"
+    for _ul in "${!_cum_user_in[@]}"; do
+        echo "${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}" >> "$_tmp"
+    done
+    mv "$_tmp" "$USER_TRAFFIC_FILE" 2>/dev/null || rm -f "$_tmp"
+    # Save raw Prometheus snapshot so secret list can compute deltas
+    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$_tmp"
+    for _ul in "${!_prev_user_in[@]}"; do
+        echo "${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}" >> "$_tmp"
+    done
+    mv "$_tmp" "${_tdir}/user_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    # Save global Prometheus snapshot
+    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$_tmp"
+    echo "${_prev_total_in}|${_prev_total_out}" > "$_tmp"
+    mv "$_tmp" "${_tdir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+}
+
 save_traffic() {
     local _tdir="${INSTALL_DIR}/relay_stats"
     mkdir -p "$_tdir" 2>/dev/null
@@ -13659,28 +14152,7 @@ save_traffic() {
         return 1
     fi
     apply_pending_traffic_resets
-    local _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    echo "${_cum_in}|${_cum_out}" > "$_tmp"
-    mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; exec 9>&-; return; }
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    for _ul in "${!_cum_user_in[@]}"; do
-        echo "${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}" >> "$_tmp"
-    done
-    mv "$_tmp" "$USER_TRAFFIC_FILE" 2>/dev/null || rm -f "$_tmp"
-    # Save raw Prometheus snapshot so secret list can compute deltas
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    for _ul in "${!_prev_user_in[@]}"; do
-        echo "${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}" >> "$_tmp"
-    done
-    mv "$_tmp" "${_tdir}/user_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    # Save global Prometheus snapshot
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || { exec 9>&-; return; }
-    chmod 600 "$_tmp"
-    echo "${_prev_total_in}|${_prev_total_out}" > "$_tmp"
-    mv "$_tmp" "${_tdir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    _save_traffic_locked || { exec 9>&-; return; }
     exec 9>&-  # Release lock
 }
 
@@ -13704,10 +14176,23 @@ _tg_refresh_web_users() {
 }
 
 update_traffic() {
+    local _tdir="${INSTALL_DIR}/relay_stats"
+    mkdir -p "$_tdir" 2>/dev/null
+    exec 9>"${_tdir}/.traffic.lock"
+    if ! _lock_fd 9; then
+        echo "mtproxymax: could not acquire traffic lock — traffic update skipped" >&2
+        exec 9>&-
+        return 1
+    fi
+    # Apply any CLI flush/reset before computing new deltas so they are not overwritten.
+    apply_pending_traffic_resets
     # Fetch metrics once for both global and per-user stats
     local _metrics
     _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || true
-    [ -z "$_metrics" ] && return 0
+    if [ -z "$_metrics" ]; then
+        exec 9>&-
+        return 0
+    fi
     local cur_in cur_out
     cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
     cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -13794,7 +14279,8 @@ update_traffic() {
         done <<< "$_web_users_cache"
     )
 
-    save_traffic
+    _save_traffic_locked || true
+    exec 9>&-
 }
 
 
@@ -13882,14 +14368,14 @@ _tg_parse_updates_awk() {
     function reset() {
         e_upd=""; e_chat=""; e_msgid=""; e_text=""; e_cbid=""; e_cbdata=""; e_cb=0
     }
-    function scalar(k, parent, v) {
+    function scalar(k, path, v) {
         if (!inel) return
-        if      (k == "update_id"  && parent == "")               e_upd    = v
-        else if (k == "message_id" && parent == "message")        e_msgid  = v
-        else if (k == "id"         && parent == "chat")           e_chat   = v
-        else if (k == "text"       && parent == "message")        e_text   = v
-        else if (k == "id"         && parent == "callback_query") e_cbid   = v
-        else if (k == "data"       && parent == "callback_query") e_cbdata = v
+        if      (k == "update_id"  && path == "")                                         e_upd    = v
+        else if (k == "message_id" && (path == ".message" || path == ".callback_query.message")) e_msgid = v
+        else if (k == "id"         && (path == ".message.chat" || path == ".callback_query.message.chat")) e_chat = v
+        else if (k == "text"       && path == ".message")                                 e_text   = v
+        else if (k == "id"         && path == ".callback_query")                          e_cbid   = v
+        else if (k == "data"       && path == ".callback_query")                          e_cbdata = v
     }
     function flush(   kind, cbid, pay, p) {
         if (e_upd == "") return
@@ -13897,6 +14383,7 @@ _tg_parse_updates_awk() {
         else      { kind = "msg"; cbid = "-";    pay = e_text }
         p = index(pay, "\n"); if (p > 0) pay = substr(pay, 1, p - 1)
         gsub(/\r/, "", pay)
+        gsub(/\t/, " ", pay)
         if (length(pay) > 512) pay = substr(pay, 1, 512)
         printf "%s\t%s\t%s\t%s\t%s\t%s\n", e_upd, kind, e_chat, e_msgid, cbid, pay
     }
@@ -13905,7 +14392,7 @@ _tg_parse_updates_awk() {
         n = length(s)
         depth = 0; instr = 0; esc = 0; intok = 0
         arrdepth = -1; inel = 0; want_result = 0
-        curkey = ""; buf = ""; kstk[0] = ""
+        curkey = ""; buf = ""; pstk[0] = ""
         reset()
         for (i = 1; i <= n; i++) {
             c = substr(s, i, 1)
@@ -13934,7 +14421,7 @@ _tg_parse_updates_awk() {
                         curkey = buf
                         if (curkey == "result" && depth == 1) want_result = 1
                     } else {
-                        scalar(curkey, kstk[depth], buf)
+                        scalar(curkey, pstk[depth], buf)
                     }
                     continue
                 }
@@ -13944,7 +14431,7 @@ _tg_parse_updates_awk() {
             if (intok) {
                 if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r") {
                     intok = 0
-                    scalar(curkey, kstk[depth], buf)
+                    scalar(curkey, pstk[depth], buf)
                     buf = ""
                     i--
                     continue
@@ -13956,13 +14443,13 @@ _tg_parse_updates_awk() {
             if (c == "{" || c == "[") {
                 if (c == "[" && want_result) { arrdepth = depth + 1; want_result = 0 }
                 depth++
-                if (c == "{" && inel && curkey == "callback_query") e_cb = 1
                 if (c == "{" && arrdepth >= 0 && depth == arrdepth + 1) {
-                    kstk[depth] = ""
+                    pstk[depth] = ""
                     inel = 1
                     reset()
                 } else {
-                    kstk[depth] = curkey
+                    pstk[depth] = (inel && depth > arrdepth + 1 ? pstk[depth - 1] "." curkey : curkey)
+                    if (c == "{" && pstk[depth] == ".callback_query") e_cb = 1
                 }
                 continue
             }
@@ -13982,8 +14469,10 @@ _tg_parse_updates_awk() {
 # a pipe: a pipeline would run the dispatchers in a subshell and silently
 # discard every global they set.
 _consume_updates() {
-    local _uid _kind _cid _mid _cbid _pay
-    while IFS=$'\t' read -r _uid _kind _cid _mid _cbid _pay || [ -n "$_uid" ]; do
+    local _raw_line _uid _kind _cid _mid _cbid _pay
+    while IFS= read -r _raw_line || [ -n "$_raw_line" ]; do
+        [ -z "$_raw_line" ] && continue
+        IFS=$'\x1f' read -r _uid _kind _cid _mid _cbid _pay <<< "${_raw_line//$'\t'/$'\x1f'}"
         [ -z "$_uid" ] && continue
         [[ "$_uid" =~ ^[0-9]+$ ]] || continue
         # Belt and braces: the extractors already strip CR from the payload and
@@ -14013,6 +14502,7 @@ process_commands() {
 
 _check_tg_role() {
     local cid="$1"
+    [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo "none"; return; }
     [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
     local r="" _c _role
     [ -f "${INSTALL_DIR}/admins.conf" ] && while IFS='|' read -r _c _role _ || [ -n "$_c" ]; do
@@ -14058,7 +14548,7 @@ _process_cmd() {
 
     # Public user or unauthenticated commands
     case "$text" in
-        /start|/start@*)
+        /start|/start@*|/menu|/menu@*)
             tg_send_to_kb "$chat_id" "🛡️ *Welcome to MTProxyMax Self-Service Portal (${VERSION})*\n\n👋 Hello! You can use this bot to check your proxy status, data limits, and connection links without admin assistance.\n\n📱 *Public Commands Available:*\n  /my_status <label> — Check your data quota & expiration\n  /redeem <code> — Redeem a gift code / voucher\n  /voucher <code> — Alias for /redeem\n  /support <message> — Send a support request to server admins" \
                 "$(_tg_button_bar "$chat_id")"
             return
@@ -14089,8 +14579,13 @@ _process_cmd() {
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 local ns=$(grep "^${vlabel}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs
+                if [ "${MASKING_ENABLED:-true}" != "false" ]; then
+                    local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
+                    fs="ee${ns}${dh}"
+                else
+                    fs="dd${ns}"
+                fi
                 tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *$(_esc "$vlabel")*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14101,7 +14596,7 @@ _process_cmd() {
         /support\ *|/support@*\ *|/mp_support\ *|/mp_support@*\ *)
             local msg; msg=$(echo "$text" | cut -d' ' -f2-)
             [ -z "$msg" ] || [ "$msg" = "/support" ] || [ "$msg" = "/mp_support" ] && { tg_send_to "$chat_id" "❌ Usage: /support <your question or issue>"; return; }
-            tg_send "📩 *New Customer Support Ticket*\n\n👤 *User Chat ID*: \`${chat_id}\`\n💬 *Message*:\n${msg}\n\n👉 *To reply*, type: \`/reply ${chat_id} <your answer>\`"
+            tg_send "📩 *New Customer Support Ticket*\n\n👤 *User Chat ID*: \`${chat_id}\`\n💬 *Message*:\n$(_esc "$msg")\n\n👉 *To reply*, type: \`/reply ${chat_id} <your answer>\`"
             tg_send_to "$chat_id" "✅ *Ticket Received!*\n\nYour message has been forwarded to our support team. We will get back to you shortly."
             return
             ;;
@@ -14155,21 +14650,21 @@ _process_cmd() {
                     "${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" &>/dev/null
                     local vbody; vbody=$(_tg_voucher_lines "$_before")
                     if [ -n "$vbody" ]; then
-                        tg_send "🎟 *Generated ${cnt} voucher(s)*${vbody}"
+                        tg_send_to "$chat_id" "🎟 *Generated ${cnt} voucher(s)*${vbody}"
                     else
-                        tg_send "❌ No vouchers were created — check the server log."
+                        tg_send_to "$chat_id" "❌ No vouchers were created — check the server log."
                     fi
                     ;;
                 list)
                     local vbody; vbody=$(_tg_voucher_lines)
                     if [ -n "$vbody" ]; then
-                        tg_send "📋 *Active Vouchers*${vbody}"
+                        tg_send_to "$chat_id" "📋 *Active Vouchers*${vbody}"
                     else
-                        tg_send "📋 *Active Vouchers*\n\n_None yet._"
+                        tg_send_to "$chat_id" "📋 *Active Vouchers*\n\n_None yet._"
                     fi
                     ;;
                 *)
-                    tg_send "🎟 *Voucher Engine*\n\n• /mp\\_voucher create <count> <quota> <days>\n• /mp\\_voucher list"
+                    tg_send_to "$chat_id" "🎟 *Voucher Engine*\n\n• /mp\\_voucher create <count> <quota> <days>\n• /mp\\_voucher list"
                     ;;
             esac
             ;;
@@ -14240,8 +14735,13 @@ _process_cmd() {
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs
+                if [ "${MASKING_ENABLED:-true}" != "false" ]; then
+                    local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
+                    fs="ee${ns}${dh}"
+                else
+                    fs="dd${ns}"
+                fi
                 tg_send "✅ Secret *$(_esc "$label")* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14258,7 +14758,8 @@ _process_cmd() {
                 return
             fi
             local _scount
-            _scount=$(grep -v '^#' "$SECRETS_FILE" 2>/dev/null | grep -c '|' || echo 0)
+            _scount=$(grep -v '^#' "$SECRETS_FILE" 2>/dev/null | grep -c '|' || true)
+            [[ "${_scount:-0}" =~ ^[0-9]+$ ]] || _scount=0
             if [ "${_scount:-0}" -le 1 ]; then
                 tg_send "❌ Cannot remove the last secret"
                 return
@@ -14280,8 +14781,13 @@ _process_cmd() {
                 local ip; ip=$(get_cached_ip)
                 # Re-read the new secret from file
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-                local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
-                local fs="ee${ns}${dh}"
+                local fs
+                if [ "${MASKING_ENABLED:-true}" != "false" ]; then
+                    local dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
+                    fs="ee${ns}${dh}"
+                else
+                    fs="dd${ns}"
+                fi
                 tg_send "🔄 Secret *$(_esc "$label")* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
             else
@@ -14527,8 +15033,11 @@ _process_cmd() {
         /reply\ *|/reply@*\ *)
             local target_cid; target_cid=$(echo "$text" | awk '{print $2}')
             local ans; ans=$(echo "$text" | cut -d' ' -f3-)
-            [ -z "$target_cid" ] || [ -z "$ans" ] && { tg_send "❌ Usage: /reply <chat_id> <message>"; return; }
-            tg_send_to "$target_cid" "💬 *Support Team Reply*:\n\n${ans}\n\n👉 *To reply back*, use \`/support <message>\`"
+            if [ -z "$target_cid" ] || [ -z "$ans" ] || ! [[ "$target_cid" =~ ^-?[0-9]+$ ]]; then
+                tg_send "❌ Usage: /reply <chat_id> <message>"
+                return
+            fi
+            tg_send_to "$target_cid" "💬 *Support Team Reply*:\n\n$(_esc "$ans")\n\n👉 *To reply back*, use \`/support <message>\`"
             tg_send "✅ Reply sent to user \`${target_cid}\`."
             ;;
         /mp_broadcast\ *|/mp_broadcast@*\ *)
@@ -14652,6 +15161,16 @@ _tg_pending_try() {
 # Dispatch a consumed answer to the flow that armed the prompt.
 _tg_pending_run() {
     local chat="$1" verb="$2" target="$3" value="$4"
+    local _role_rank; _role_rank=$(_tg_role_rank "$(_check_tg_role "$chat")")
+    case "$verb" in
+        add|note|adtag|tplnew|tplnotes|tplexpires|broadcast|setq|setc|seti|setx|setr)
+            if [ "$_role_rank" -lt 2 ]; then
+                _tg_security_log "$chat" "pending ${verb} ${target}"
+                tg_send_to "$chat" "⛔ Permission denied."
+                return 1
+            fi
+            ;;
+    esac
     case "$verb" in
         add)
             if ! _cb_label_ok "$value"; then
@@ -14848,6 +15367,10 @@ c:seti=admin
 c:setx=admin
 c:setr=admin
 c:tpl=admin
+c:tplset=admin
+c:tplnew=admin
+a:tpldel=admin
+c:tpldel=admin
 p=public
 p:x=public
 k=admin
@@ -15538,6 +16061,7 @@ _cb_render_confirm() {
         disable) pretty="Disable" ;;
         rotate)  pretty="Rotate" ;;
         remove)  pretty="Remove" ;;
+        tpldel)  pretty="Delete template" ;;
         rotall)  pretty="Rotate all secrets" ;;
         restart) pretty="Restart the proxy" ;;
         update)  pretty="Apply the update" ;;
@@ -15561,7 +16085,12 @@ _cb_render_confirm() {
             cancel_data="g"
             ;;
     esac
-    [ -n "$label" ] && ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
+    if [ "$verb" = "tpldel" ]; then
+        cancel_data="k:e:${label}:0"
+        [ -n "$label" ] && ! _cb_tpl_exists "$label" && { _CB_TOAST="Template '$label' not found"; return 1; }
+    else
+        [ -n "$label" ] && ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
+    fi
 
     local _extra=""
     case "$verb" in
@@ -16546,6 +17075,10 @@ _history_zero_buckets() {
 history_sample() {
     local epoch="${1:-$(date +%s)}"
     _history_init
+    exec 8>"$HISTORY_DIR/.history.lock" || true
+    if command -v flock &>/dev/null; then
+        flock -w 5 8 2>/dev/null || flock -n 8 2>/dev/null || { exec 8>&-; return 1; }
+    fi
     printf '%s|%s|%s|%s|%s\n' "$epoch" "${_bucket_in:-0}" "${_bucket_out:-0}" \
         "${_bucket_conns:-0}" "${_bucket_marker:--}" >> "$HISTORY_DIR/global.tsv" 2>/dev/null
     local _l _di _do
@@ -16554,6 +17087,7 @@ history_sample() {
         [ "${_di:-0}" -eq 0 ] 2>/dev/null && [ "${_do:-0}" -eq 0 ] 2>/dev/null && continue
         printf '%s|%s|%s|%s\n' "$epoch" "$_l" "$_di" "$_do" >> "$HISTORY_DIR/users.tsv" 2>/dev/null
     done
+    exec 8>&-
     _history_zero_buckets
 }
 
@@ -16838,8 +17372,14 @@ _tg_periodic_report() {
 # and nothing here appends to _TEMP_FILES — so `trap _cleanup EXIT` could only ever print
 # "_cleanup: command not found" on every daemon exit while cleaning nothing.
 
-# Main loop
+# Main loop (single-instance guard + clean shutdown)
+exec 7>"${INSTALL_DIR}/mtproxymax-telegram.lock" || exit 1
+if command -v flock &>/dev/null; then
+    flock -n 7 || { echo "mtproxymax-telegram daemon already running" >&2; exit 0; }
+fi
+trap 'rm -f "$PID_FILE"; exit 0' TERM INT
 echo "$$" > "$PID_FILE"
+chmod 600 "$PID_FILE" 2>/dev/null || true
 mkdir -p "$(dirname "$OFFSET_FILE")"
 load_tg_settings
 load_traffic
@@ -16917,7 +17457,7 @@ while true; do
         _last_enforcement=$_now
 
         # Periodic tasks: monthly quota reset, auto-rotate, backup autoclean
-        "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null &
+        "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null || true
 
         # Quota enforcement (auto-disable secrets that exceeded quota)
         _quota_file="${INSTALL_DIR}/relay_stats/.quota_alerts_sent"
@@ -16948,7 +17488,7 @@ while true; do
         # Secret expiry warnings
         if [ "$TELEGRAM_ENABLED" = "true" ] && [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
             _expiry_file="${INSTALL_DIR}/relay_stats/.expiry_alerts_sent"
-            _today=$(date +%Y-%m-%d)
+            _today=$(date -u +%Y-%m-%d)
             [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
                 [ -z "$label" ] && continue
@@ -17067,7 +17607,7 @@ setup_telegram_service() {
 
     case "$init_system" in
     systemd)
-        cat > "${SYSTEMD_DIR}/mtproxymax-telegram.service" << 'SERVICE_EOF'
+        cat > "${SYSTEMD_DIR}/mtproxymax-telegram.service" << SERVICE_EOF
 [Unit]
 Description=MTProxyMax Telegram Bot Service
 After=network-online.target docker.service
@@ -17075,7 +17615,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash /opt/mtproxymax/mtproxymax-telegram.sh
+ExecStart=/bin/bash ${INSTALL_DIR}/mtproxymax-telegram.sh
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
@@ -17253,7 +17793,7 @@ replication_add() {
         return 1
     fi
 
-    if [[ ! "$host" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    if [[ ! "$host" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$host" == -* ]] || [[ "$host" == *..* ]]; then
         log_error "Invalid host format. Use IPv4 or FQDN (letters, digits, dots, hyphens). IPv6 is not supported — use IPv4 or a domain name instead."
         return 1
     fi
@@ -17273,6 +17813,10 @@ replication_add() {
     done
 
     [ -z "$label" ] && label="$host"
+    if [[ ! "$label" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$label" == -* ]] || [[ "$label" == *..* ]]; then
+        log_error "Invalid slave label '${label}'"
+        return 1
+    fi
 
     REPL_HOSTS+=("$host")
     REPL_PORTS+=("$port")
@@ -17376,13 +17920,15 @@ replication_list() {
 replication_generate_sync_script() {
     local script_path="${INSTALL_DIR}/mtproxymax-sync.sh"
 
-    cat > "$script_path" << 'SYNC_SCRIPT_EOF'
+    cat > "$script_path" << SYNC_HDR_EOF
 #!/bin/bash
 # MTProxyMax Replication Sync Script
 # Auto-generated — do not edit manually
 # Managed by: mtproxymax replication
 
-INSTALL_DIR="/opt/mtproxymax"
+INSTALL_DIR="${INSTALL_DIR}"
+SYNC_HDR_EOF
+    cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
 LOCK_FILE="${INSTALL_DIR}/.mtproxymax-sync.lock"
@@ -17390,11 +17936,11 @@ LOCK_FILE="${INSTALL_DIR}/.mtproxymax-sync.lock"
 # Defaults (overridden by load_sync_settings)
 REPLICATION_ENABLED="false"
 REPLICATION_ROLE="standalone"
-REPLICATION_SSH_KEY_PATH="/opt/mtproxymax/.ssh/id_ed25519"
+REPLICATION_SSH_KEY_PATH="${INSTALL_DIR}/.ssh/id_ed25519"
 REPLICATION_SSH_PORT="22"
 REPLICATION_SSH_USER="root"
 REPLICATION_DELETE_EXTRA="true"
-REPLICATION_EXCLUDE="relay_stats,backups,connection.log,.ssh,settings.conf,replication.conf,mtproxymax-telegram.sh,mtproxymax-sync.sh"
+REPLICATION_EXCLUDE="relay_stats,backups,connection.log,.ssh,settings.conf,replication.conf,mtproxymax-telegram.sh,mtproxymax-sync.sh,mtproxy/config.toml,mtproxy/config-*.toml,*.pid,*.lock,exports,snapshots,evacuation,.webui_token"
 REPLICATION_RESTART_ON_CHANGE="true"
 REPLICATION_LOG="/var/log/mtproxymax-sync.log"
 
@@ -17486,7 +18032,7 @@ do_sync() {
         [ -n "$ex" ] && exclude_args+=(--exclude="${ex}")
     done
     # Always exclude these critical files — must never be overwritten on slave
-    exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh")
+    exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh" --exclude="mtproxy/config.toml" --exclude="mtproxy/config-*.toml" --exclude="*.pid" --exclude="*.lock" --exclude="exports" --exclude="snapshots" --exclude="evacuation" --exclude=".webui_token")
 
     local delete_flag=""
     [ "${REPLICATION_DELETE_EXTRA:-true}" = "true" ] && delete_flag="--delete"
@@ -17508,15 +18054,29 @@ do_sync() {
     if echo "$output" | grep -cE '^[<>]' >/dev/null; then
         log_sync "CHANGE [${label}/${host}]: Files synced"
         if [ "${REPLICATION_RESTART_ON_CHANGE}" = "true" ]; then
-            local r_out r_rc
+            local changed_files needs_restart="false"
+            changed_files=$(echo "$output" | awk '/^[<>]/ {print $2}')
+            while IFS= read -r cf; do
+                [ -z "$cf" ] && continue
+                case "$cf" in
+                    secrets.conf|upstreams.conf|tunings.conf|geo/*|portal/*) ;;
+                    *) needs_restart="true"; break ;;
+                esac
+            done <<< "$changed_files"
+            local r_out r_rc remote_cmd
+            if [ "$needs_restart" = "true" ]; then
+                remote_cmd="${INSTALL_DIR}/mtproxymax restart 2>&1 || /usr/local/bin/mtproxymax restart 2>&1 || docker restart mtproxymax 2>&1"
+            else
+                remote_cmd="if docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null | grep -c true >/dev/null; then (${INSTALL_DIR}/mtproxymax secret list >/dev/null 2>&1; docker kill -s HUP mtproxymax 2>&1) || ${INSTALL_DIR}/mtproxymax restart 2>&1; fi"
+            fi
             r_out=$(ssh -i "${ssh_key}" -p "${port}" \
                 -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-                "${REPLICATION_SSH_USER}@${host}" "/usr/local/bin/mtproxymax restart 2>&1 || docker restart mtproxymax 2>&1" 2>&1)
+                "${REPLICATION_SSH_USER}@${host}" "$remote_cmd" 2>&1)
             r_rc=$?
             if [ "${r_rc:--1}" -eq 0 ]; then
-                log_sync "RESTART [${label}/${host}]: Container restarted"
+                log_sync "APPLY [${label}/${host}]: $([ "$needs_restart" = "true" ] && echo "Container restarted" || echo "Hot-reloaded")"
             else
-                log_sync "WARN [${label}/${host}]: Docker restart failed: $(echo "$r_out" | tail -1)"
+                log_sync "WARN [${label}/${host}]: Remote apply failed: $(echo "$r_out" | tail -1)"
             fi
         fi
     else
@@ -17570,17 +18130,26 @@ SYNC_SCRIPT_EOF
     log_success "Sync script generated: ${script_path}"
 }
 
-# Setup systemd service + timer
+# Setup systemd service + timer (or cron fallback for OpenRC/non-systemd)
 setup_replication_service() {
     replication_generate_sync_script
 
     if ! command -v systemctl &>/dev/null; then
+        if [ -d /etc/cron.d ] || mkdir -p /etc/cron.d 2>/dev/null; then
+            local mins=$(( (REPLICATION_SYNC_INTERVAL + 59) / 60 ))
+            [ "$mins" -lt 1 ] && mins=1
+            [ "$mins" -gt 59 ] && mins=59
+            printf '*/%s * * * * root /bin/bash %s/mtproxymax-sync.sh >/dev/null 2>&1\n' "$mins" "${INSTALL_DIR}" > /etc/cron.d/mtproxymax-sync
+            chmod 644 /etc/cron.d/mtproxymax-sync 2>/dev/null || true
+            log_success "Replication cron job installed (/etc/cron.d/mtproxymax-sync, every ${mins}m)"
+            return 0
+        fi
         log_warn "systemd not found. Add cron manually:"
         echo "  * * * * * /bin/bash ${INSTALL_DIR}/mtproxymax-sync.sh"
         return 1
     fi
 
-    cat > "${SYSTEMD_DIR}/mtproxymax-sync.service" << 'REPL_SERVICE_EOF'
+    cat > "${SYSTEMD_DIR}/mtproxymax-sync.service" << REPL_SERVICE_EOF
 [Unit]
 Description=MTProxyMax Replication Sync
 After=network-online.target docker.service
@@ -17588,7 +18157,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /opt/mtproxymax/mtproxymax-sync.sh
+ExecStart=/bin/bash ${INSTALL_DIR}/mtproxymax-sync.sh
 StandardOutput=journal
 StandardError=journal
 REPL_SERVICE_EOF
@@ -17618,12 +18187,14 @@ stop_replication_service() {
         systemctl disable mtproxymax-sync.timer 2>/dev/null || true
         log_info "Replication timer stopped"
     fi
+    rm -f /etc/cron.d/mtproxymax-sync 2>/dev/null || true
 }
 
 remove_replication_service() {
     stop_replication_service
     rm -f "${SYSTEMD_DIR}/mtproxymax-sync.service"
     rm -f "${SYSTEMD_DIR}/mtproxymax-sync.timer"
+    rm -f /etc/cron.d/mtproxymax-sync
     rm -f "${INSTALL_DIR}/mtproxymax-sync.sh"
     command -v systemctl &>/dev/null && systemctl daemon-reload 2>/dev/null || true
 }
@@ -17660,6 +18231,7 @@ replication_setup_wizard() {
     role_choice=$(read_choice "choice" "1")
 
     case "$role_choice" in
+        1) ;;
         2)
             REPLICATION_ROLE="slave"
             REPLICATION_ENABLED="false"
@@ -17672,9 +18244,9 @@ replication_setup_wizard() {
             echo ""
             echo -e "  On the Master server, run:"
             local _hint_ip _hint_host
-            _hint_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-            [ -z "$_hint_ip" ] && _hint_ip=$(ip -4 route get 1 2>/dev/null | awk '{print $7; exit}')
-            _hint_host=$(hostname -s 2>/dev/null)
+            _hint_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+            [ -z "$_hint_ip" ] && _hint_ip=$(ip -4 route get 1 2>/dev/null | awk '{print $7; exit}' || true)
+            _hint_host=$(hostname -s 2>/dev/null || true)
             echo -e "    ${CYAN}mtproxymax replication add ${_hint_ip:-<YOUR_IP>} 22${_hint_host:+ ${_hint_host}}${NC}"
             echo ""
             echo -e "  Ensure Master's SSH public key is in: ${DIM}~/.ssh/authorized_keys${NC}"
@@ -17686,9 +18258,15 @@ replication_setup_wizard() {
             REPLICATION_ROLE="standalone"
             REPLICATION_ENABLED="false"
             save_settings
+            stop_replication_service
             log_info "Replication disabled (standalone)"
             press_any_key
             return 0
+            ;;
+        *)
+            log_error "Invalid selection"
+            press_any_key
+            return 1
             ;;
     esac
 
@@ -17752,6 +18330,19 @@ replication_setup_wizard() {
         local slave_label
         slave_label=$(read_choice "label" "$slave_host")
 
+        if [[ ! "$slave_host" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$slave_host" == -* ]] || [[ "$slave_host" == *..* ]]; then
+            log_error "Invalid slave host '${slave_host}'"
+            continue
+        fi
+        if ! [[ "$slave_port" =~ ^[0-9]+$ ]] || [ "$slave_port" -lt 1 ] || [ "$slave_port" -gt 65535 ]; then
+            log_error "Invalid SSH port '${slave_port}'"
+            continue
+        fi
+        if [[ ! "$slave_label" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$slave_label" == -* ]] || [[ "$slave_label" == *..* ]]; then
+            log_error "Invalid slave label '${slave_label}'"
+            continue
+        fi
+
         echo ""
         echo -e "  ${YELLOW}${SYM_WARN} Note:${NC} The first connection uses Trust-On-First-Use (TOFU)."
         echo -e "  ${DIM}The slave's SSH host key will be automatically accepted and saved.${NC}"
@@ -17806,12 +18397,12 @@ replication_setup_wizard() {
             ex="${ex#"${ex%%[! ]*}"}"
             [ -n "$ex" ] && exclude_args+=(--exclude="${ex}")
         done
-        exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh")
+        exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh" --exclude="mtproxy/config.toml" --exclude="mtproxy/config-*.toml" --exclude="*.pid" --exclude="*.lock" --exclude="exports" --exclude="snapshots" --exclude="evacuation" --exclude=".webui_token")
         rsync -az --dry-run --itemize-changes "${exclude_args[@]}" \
             --timeout=10 \
             -e "ssh -i ${REPLICATION_SSH_KEY_PATH} -p ${REPL_PORTS[0]} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
             "${INSTALL_DIR}/" \
-            "${REPLICATION_SSH_USER}@${REPL_HOSTS[0]}:${INSTALL_DIR}/" 2>&1 | head -20
+            "${REPLICATION_SSH_USER}@${REPL_HOSTS[0]}:${INSTALL_DIR}/" 2>&1 | head -20 || true
         echo ""
     fi
 
@@ -17895,7 +18486,7 @@ replication_test() {
         result=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "${port}" \
             -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
             "${REPLICATION_SSH_USER}@${host}" \
-            "docker ps --filter name=mtproxymax --format '{{.Status}}' 2>/dev/null; echo ssh_ok" 2>&1)
+            "docker ps --filter name=mtproxymax --format '{{.Status}}' 2>/dev/null; echo ssh_ok" 2>&1 || true)
 
         if echo "$result" | grep -c "ssh_ok" >/dev/null; then
             local docker_status
@@ -18002,6 +18593,7 @@ replication_promote() {
 # ── Section 15: Installation Wizard ──────────────────────────
 
 run_installer() {
+    set +eo pipefail
     show_banner
 
     echo -e "  ${BRIGHT_GREEN}Welcome to MTProxyMax — the ultimate Telegram proxy manager${NC}"
@@ -18205,10 +18797,15 @@ run_installer() {
     save_settings
     save_secrets
 
-    # Copy script to install dir
+    # Copy script to install dir (guard against overwriting itself)
     local script_source="${BASH_SOURCE[0]}"
     if [ -f "$script_source" ]; then
-        cp "$script_source" "${INSTALL_DIR}/mtproxymax"
+        local _src_real _dst_real
+        _src_real=$(readlink -f "$script_source" 2>/dev/null || echo "$script_source")
+        _dst_real=$(readlink -f "${INSTALL_DIR}/mtproxymax" 2>/dev/null || echo "${INSTALL_DIR}/mtproxymax")
+        if [ "$_src_real" != "$_dst_real" ]; then
+            cp "$script_source" "${INSTALL_DIR}/mtproxymax"
+        fi
         chmod +x "${INSTALL_DIR}/mtproxymax"
     fi
 
@@ -18243,7 +18840,7 @@ run_installer() {
     # Transition to main menu
     echo ""
     echo -en "  ${DIM}Press any key to open the management menu...${NC}"
-    read -rsn1
+    read -rsn1 || true
     read -rn 256 -t 0.05 _ 2>/dev/null || true
     load_settings
     load_secrets
@@ -18329,6 +18926,7 @@ stop() {
 
 status() {
     /usr/local/bin/mtproxymax status
+    docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null | grep -c '^true$' >/dev/null
 }
 OPENRC_EOF
 
@@ -18433,7 +19031,7 @@ uninstall() {
     echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
     local confirm
     read -r confirm
-    [ "$confirm" != "yes" ] && { log_info "Cancelled"; return; }
+    [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 1; }
 
     # Offer secrets export
     echo -en "  ${BOLD}Export secrets before removal? [y/N]:${NC} "
@@ -18449,12 +19047,14 @@ uninstall() {
     echo ""
     log_info "Removing services..."
     telegram_remove_service
+    remove_replication_service
     main_service_remove
     portal_stop 2>/dev/null || true
     webui_stop 2>/dev/null || true
 
-    log_info "Removing geo-blocking rules..."
+    log_info "Removing geo-blocking, firewall, and kernel rules..."
     geoblock_remove_all
+    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* 2>/dev/null || true
 
     log_info "Removing traffic tracking..."
     traffic_tracking_teardown
@@ -18463,10 +19063,18 @@ uninstall() {
     speed_limit_clear 2>/dev/null || true
     scanner_shield_off 2>/dev/null || true
     syn_shield_off 2>/dev/null || true
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet mtproxymax_scanners 2>/dev/null || true
+        nft delete table inet mtproxymax_geo 2>/dev/null || true
+    fi
 
-    log_info "Removing container..."
-    docker stop "$CONTAINER_NAME" 2>/dev/null || true
-    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+    log_info "Removing containers..."
+    local _cname
+    while IFS= read -r _cname; do
+        [ -z "$_cname" ] && continue
+        docker stop "$_cname" 2>/dev/null || true
+        docker rm -f "$_cname" 2>/dev/null || true
+    done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}(-[0-9]+)?$" || true)
 
     log_info "Removing Docker image..."
     docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" | xargs -r docker rmi 2>/dev/null || true
@@ -18475,7 +19083,7 @@ uninstall() {
 
     log_info "Removing files..."
     [ -n "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ] && rm -rf "$INSTALL_DIR"
-    rm -f /usr/local/bin/mtproxymax
+    rm -f /usr/local/bin/mtproxymax /var/log/mtproxymax*.log 2>/dev/null || true
 
     echo ""
     log_success "MTProxyMax has been fully uninstalled"
@@ -18557,6 +19165,7 @@ _next_free_metrics_port() {
 instance_add() {
     local port="$1" label="${2:-port-${1}}"
     validate_port "$port" || return 1
+    [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Instance label must be alphanumeric (max 32 chars)"; return 1; }
 
     # Check not same as primary
     [ "$port" = "$PROXY_PORT" ] && { log_error "Port ${port} is already the primary proxy port"; return 1; }
@@ -18566,6 +19175,7 @@ instance_add() {
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && { log_error "Instance on port ${port} already exists"; return 1; }
     done
+    is_port_available "$port" || { log_error "Port ${port} is already in use by another process"; return 1; }
 
     local mport
     mport=$(_next_free_metrics_port) || {
@@ -18577,23 +19187,19 @@ instance_add() {
         return 1
     fi
 
-    INSTANCE_PORTS+=("$port")
-    INSTANCE_METRICS_PORTS+=("$mport")
-    INSTANCE_ENABLED+=("true")
-    INSTANCE_LABELS+=("$label")
-    save_instances
-
-    # Generate config for this instance
+    # Generate config before committing instance state
     local inst_config="${CONFIG_DIR}/config-${port}.toml"
-    local _orig_port="$PROXY_PORT" _orig_mport="$PROXY_METRICS_PORT"
+    local _orig_port="$PROXY_PORT" _orig_mport="$PROXY_METRICS_PORT" _gen_rc=0
     PROXY_PORT="$port"
     PROXY_METRICS_PORT="$mport"
-    generate_telemt_config "$inst_config"
+    generate_telemt_config "$inst_config" || _gen_rc=$?
     PROXY_PORT="$_orig_port"
     PROXY_METRICS_PORT="$_orig_mport"
+    [ "$_gen_rc" -eq 0 ] || { rm -f "$inst_config"; return 1; }
 
     # Start container
     local cname="mtproxymax-${port}"
+    docker rm -f "$cname" &>/dev/null || true
     local _docker_args=(
         --name "$cname"
         --restart unless-stopped
@@ -18616,12 +19222,28 @@ instance_add() {
                     -v "${CONFIG_DIR}:/etc/telemt:ro" \
                     "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" &>/dev/null || {
                         docker run -d --name "$cname" --restart unless-stopped --network host \
+                            --ulimit nofile=65535:65535 \
                             --cgroupns host --log-opt max-size=10m --log-opt max-file=3 \
                             -v "${CONFIG_DIR}:/etc/telemt:ro" \
                             "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" &>/dev/null || true
                     }
             fi
         }
+
+    sleep 1
+    if ! is_proxy_running "$cname"; then
+        docker rm -f "$cname" &>/dev/null || true
+        rm -f "$inst_config"
+        log_error "Failed to start instance container on port ${port}"
+        [ -n "${_inst_add_out:-}" ] && echo -e "  ${DIM}${_inst_add_out}${NC}"
+        return 1
+    fi
+
+    INSTANCE_PORTS+=("$port")
+    INSTANCE_METRICS_PORTS+=("$mport")
+    INSTANCE_ENABLED+=("true")
+    INSTANCE_LABELS+=("$label")
+    save_instances
 
     apply_firewall_rules 2>/dev/null || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
@@ -18657,6 +19279,13 @@ instance_remove() {
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
     save_instances
+    # Delete firewall rules for the removed instance port explicitly before reapplying active ports
+    if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
+        iptables -D INPUT -p tcp --dport "$port" -m connlimit --connlimit-above 50 -j DROP -m comment --comment "mtproxymax_shield" 2>/dev/null || true
+        if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
+            iptables -t mangle -D POSTROUTING -p tcp --sport "$port" --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300 -m comment --comment "mtproxymax_mss" 2>/dev/null || true
+        fi
+    fi
     apply_firewall_rules 2>/dev/null || true
 
     log_success "Instance on port ${port} removed"
@@ -18690,7 +19319,7 @@ instance_list() {
 # ── Backup / Restore ────────────────────────────────────────
 
 create_backup() {
-    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR" "$INSTALL_DIR"
     local ts; ts=$(date '+%Y%m%d-%H%M%S')
     local backup_file="${BACKUP_DIR}/mtproxymax-${ts}.tar.gz"
     if [ -e "$backup_file" ]; then
@@ -18701,33 +19330,31 @@ create_backup() {
         backup_file="${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz"
     fi
 
-    # Create metadata
-    local meta_tmp; meta_tmp=$(_mktemp) || return 1
-    echo "version=${VERSION}" > "$meta_tmp"
-    echo "date=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$meta_tmp"
-    echo "hostname=$(hostname 2>/dev/null || echo unknown)" >> "$meta_tmp"
-    cp "$meta_tmp" "${INSTALL_DIR}/backup_meta.txt"
-    rm -f "$meta_tmp"
+    local stage; stage=$(mktemp -d "${INSTALL_DIR}/.bkp-stage.XXXXXX") || return 1
+    chmod 700 "$stage"
+    {
+        echo "version=${VERSION}"
+        echo "date=$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        echo "hostname=$(hostname 2>/dev/null || echo unknown)"
+    } > "${stage}/backup_meta.txt"
 
-    # Build file list (only existing files)
-    local files=("backup_meta.txt")
-    [ -f "${INSTALL_DIR}/connection.log" ] && files+=("connection.log")
+    [ -f "${INSTALL_DIR}/connection.log" ] && cp -p "${INSTALL_DIR}/connection.log" "${stage}/" 2>/dev/null || true
+    local mf
     for mf in "${MIGRATION_FILES[@]}"; do
-        [ -f "$mf" ] && files+=("$(basename "$mf")")
+        [ -f "$mf" ] && cp -p "$mf" "${stage}/$(basename "$mf")" 2>/dev/null || true
     done
-    [ -d "$STATS_DIR" ] && files+=("relay_stats")
-    [ -d "$FLEET_DATA_DIR" ] && files+=("fleet_data")
-    [ -d "$SSL_DIR" ] && files+=("ssl")
+    [ -d "$STATS_DIR" ] && cp -r "$STATS_DIR" "${stage}/" 2>/dev/null || true
+    [ -d "$FLEET_DATA_DIR" ] && cp -r "$FLEET_DATA_DIR" "${stage}/" 2>/dev/null || true
+    [ -d "$SSL_DIR" ] && cp -r "$SSL_DIR" "${stage}/" 2>/dev/null || true
     if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
-        mkdir -p "${INSTALL_DIR}/web_state"
-        cp -p "${CONFIG_DIR}/.web-import.json" "${INSTALL_DIR}/web_state/.web-import.json" 2>/dev/null
-        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "${INSTALL_DIR}/web_state/config.toml" 2>/dev/null
-        files+=("web_state")
+        mkdir -p "${stage}/web_state"
+        cp -p "${CONFIG_DIR}/.web-import.json" "${stage}/web_state/.web-import.json" 2>/dev/null || true
+        [ -f "${CONFIG_DIR}/config.toml" ] && cp -p "${CONFIG_DIR}/config.toml" "${stage}/web_state/config.toml" 2>/dev/null || true
     fi
 
-    tar czf "$backup_file" -C "$INSTALL_DIR" --exclude='*.lock' "${files[@]}" 2>/dev/null
-    local tar_rc=$?
-    rm -rf "${INSTALL_DIR}/backup_meta.txt" "${INSTALL_DIR}/web_state"
+    local tar_rc=0
+    (umask 077 && tar czf "$backup_file" -C "$stage" --exclude='*.lock' . 2>/dev/null) || tar_rc=$?
+    rm -rf "$stage"
     [ "$tar_rc" -eq 0 ] || { rm -f "$backup_file"; log_error "Backup creation failed"; return 1; }
     chmod 600 "$backup_file"
 
@@ -18741,14 +19368,18 @@ restore_backup() {
     [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file>"; return 1; }
     [ ! -f "$backup_file" ] && { log_error "File not found: ${backup_file}"; return 1; }
 
-    # Validate backup
+    # Validate backup paths and required metadata
+    if tar tzf "$backup_file" 2>/dev/null | grep -Ec '(^|/)\.\.(/|$)|^/' >/dev/null; then
+        log_error "Unsafe path detected in backup archive"
+        return 1
+    fi
     if ! tar tzf "$backup_file" 2>/dev/null | grep -c "settings.conf" >/dev/null; then
         log_error "Invalid backup file (missing settings.conf)"
         return 1
     fi
 
-    # Show metadata
-    local meta; meta=$(tar xzf "$backup_file" -O backup_meta.txt 2>/dev/null)
+    # Show metadata if present
+    local meta; meta=$(tar xzf "$backup_file" -O backup_meta.txt 2>/dev/null || tar xzf "$backup_file" -O ./backup_meta.txt 2>/dev/null || true)
     if [ -n "$meta" ]; then
         echo ""
         echo -e "  ${BOLD}Backup Info:${NC}"
@@ -18762,23 +19393,42 @@ restore_backup() {
 
     # Create backup of current state first
     log_info "Backing up current state..."
-    create_backup &>/dev/null
+    create_backup &>/dev/null || true
 
-    # Extract
-    tar xzf "$backup_file" -C "$INSTALL_DIR" --exclude='backup_meta.txt' 2>/dev/null
-    chmod 600 "${SECRETS_FILE}" 2>/dev/null
-    if [ -d "${INSTALL_DIR}/web_state" ]; then
+    # Extract safely into staging directory first
+    local rtmp; rtmp=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
+    chmod 700 "$rtmp"
+    if ! tar xzf "$backup_file" -C "$rtmp" --exclude='backup_meta.txt' --exclude='./backup_meta.txt' 2>/dev/null; then
+        rm -rf "$rtmp"
+        log_error "Failed to extract backup archive"
+        return 1
+    fi
+    if find "$rtmp" -type l 2>/dev/null | grep -c . >/dev/null; then
+        rm -rf "$rtmp"
+        log_error "Symlinks are not permitted in backup archives"
+        return 1
+    fi
+
+    if [ -d "${rtmp}/web_state" ]; then
         mkdir -p "$CONFIG_DIR"
-        [ -f "${INSTALL_DIR}/web_state/.web-import.json" ] && { cp -p "${INSTALL_DIR}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json"; }
-        if [ -f "${INSTALL_DIR}/web_state/config.toml" ]; then
+        [ -f "${rtmp}/web_state/.web-import.json" ] && { cp -p "${rtmp}/web_state/.web-import.json" "${CONFIG_DIR}/.web-import.json" && chmod 600 "${CONFIG_DIR}/.web-import.json"; }
+        if [ -f "${rtmp}/web_state/config.toml" ]; then
             if [ -f "${CONFIG_DIR}/config.toml" ]; then
-                cat "${INSTALL_DIR}/web_state/config.toml" > "${CONFIG_DIR}/config.toml"
+                cat "${rtmp}/web_state/config.toml" > "${CONFIG_DIR}/config.toml"
             else
-                cp -p "${INSTALL_DIR}/web_state/config.toml" "${CONFIG_DIR}/config.toml"
+                cp -p "${rtmp}/web_state/config.toml" "${CONFIG_DIR}/config.toml"
             fi
         fi
-        rm -rf "${INSTALL_DIR}/web_state"
+        rm -rf "${rtmp}/web_state"
     fi
+
+    cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null || cp -r "${rtmp}/"* "$INSTALL_DIR/" 2>/dev/null || true
+    rm -rf "$rtmp"
+    local mf
+    for mf in "${MIGRATION_FILES[@]}"; do
+        [ -f "$mf" ] && chmod 600 "$mf" 2>/dev/null || true
+    done
+    [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
@@ -19078,25 +19728,32 @@ show_status_json() {
     if is_proxy_running; then
         status="running"
         uptime_secs=$(get_proxy_uptime 2>/dev/null) || uptime_secs=0
-        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
     fi
+    read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats 2>/dev/null || echo '0 0 0')"
+    [[ "$uptime_secs" =~ ^[0-9]+$ ]] || uptime_secs=0
+    [[ "$traffic_in" =~ ^[0-9]+$ ]] || traffic_in=0
+    [[ "$traffic_out" =~ ^[0-9]+$ ]] || traffic_out=0
+    [[ "$connections" =~ ^[0-9]+$ ]] || connections=0
 
-    _load_all_cumulative_user_stats 2>/dev/null
+    _load_all_cumulative_user_stats 2>/dev/null || true
 
     local engine_ver
     engine_ver=$(get_telemt_version 2>/dev/null) || engine_ver="unknown"
 
+    local _jport="${PROXY_PORT:-443}"
+    [[ "$_jport" =~ ^[0-9]+$ ]] || _jport=443
+
     # Build JSON
     printf '{\n'
-    printf '  "version": "%s",\n' "$VERSION"
-    printf '  "engine_version": "%s",\n' "$engine_ver"
-    printf '  "status": "%s",\n' "$status"
-    printf '  "port": %d,\n' "$PROXY_PORT"
-    printf '  "domain": "%s",\n' "$PROXY_DOMAIN"
+    printf '  "version": "%s",\n' "$(_json_escape "$VERSION")"
+    printf '  "engine_version": "%s",\n' "$(_json_escape "$engine_ver")"
+    printf '  "status": "%s",\n' "$(_json_escape "$status")"
+    printf '  "port": %d,\n' "$_jport"
+    printf '  "domain": "%s",\n' "$(_json_escape "${PROXY_DOMAIN:-cloudflare.com}")"
     printf '  "uptime_seconds": %d,\n' "$uptime_secs"
-    printf '  "connections": %d,\n' "${connections:-0}"
-    printf '  "traffic_in": %d,\n' "${traffic_in:-0}"
-    printf '  "traffic_out": %d,\n' "${traffic_out:-0}"
+    printf '  "connections": %d,\n' "$connections"
+    printf '  "traffic_in": %d,\n' "$traffic_in"
+    printf '  "traffic_out": %d,\n' "$traffic_out"
     printf '  "secrets": [\n'
 
     local i first=true
@@ -19106,14 +19763,20 @@ show_status_json() {
         local u_in=${_batch_cum_in["$label"]:-0}
         local u_out=${_batch_cum_out["$label"]:-0}
         local u_conns=${_batch_cum_conns["$label"]:-0}
+        local u_quota="${SECRETS_QUOTA[$i]:-0}"
+        local u_en="false"; [ "${SECRETS_ENABLED[$i]:-}" = "true" ] && u_en="true"
+        [[ "$u_in" =~ ^[0-9]+$ ]] || u_in=0
+        [[ "$u_out" =~ ^[0-9]+$ ]] || u_out=0
+        [[ "$u_conns" =~ ^[0-9]+$ ]] || u_conns=0
+        [[ "$u_quota" =~ ^[0-9]+$ ]] || u_quota=0
         printf '    {\n'
-        printf '      "label": "%s",\n' "$label"
-        printf '      "enabled": %s,\n' "${SECRETS_ENABLED[$i]}"
+        printf '      "label": "%s",\n' "$(_json_escape "$label")"
+        printf '      "enabled": %s,\n' "$u_en"
         printf '      "traffic_in": %d,\n' "$u_in"
         printf '      "traffic_out": %d,\n' "$u_out"
         printf '      "connections": %d,\n' "$u_conns"
-        printf '      "quota": %d,\n' "${SECRETS_QUOTA[$i]:-0}"
-        printf '      "expires": "%s",\n' "${SECRETS_EXPIRES[$i]:-0}"
+        printf '      "quota": %d,\n' "$u_quota"
+        printf '      "expires": "%s",\n' "$(_json_escape "${SECRETS_EXPIRES[$i]:-0}")"
         printf '      "notes": "%s"\n' "$(_json_escape "${SECRETS_NOTES[$i]:-}")"
         printf '    }'
     done
@@ -19179,6 +19842,7 @@ show_metrics() {
                 printf "D|%s|%s|%.0f|%.0f|%.1f\n", b, bnames[i], ok, fail, (tot>0 ? ok/tot*100 : -1)
             }
             for (u in uc) users[u]=1
+            for (u in ut) users[u]=1
             for (u in rx) users[u]=1
             for (u in tx) users[u]=1
             for (u in ui) users[u]=1
@@ -19192,7 +19856,7 @@ show_metrics() {
     IFS='|' read -r _ uptime c_tot c_bad c_cur up_att up_ok up_fail \
                        me_att me_ok me_wa me_ww me_quar me_crc pool desync padinv \
                        me_hsp ct_rb \
-        <<< "$(echo "$parsed" | grep '^S|')"
+        <<< "$(echo "$parsed" | grep '^S|' || true)"
 
     local c_good=$(( ${c_tot:-0} - ${c_bad:-0} ))
     local up_rate=0 me_rate=0
@@ -19231,11 +19895,11 @@ show_metrics() {
         local ppct
         ppct=$(awk -v p="$pct" 'BEGIN{if(p+0<0) print "—"; else printf "%.0f%%", p}')
         printf "    %-12s  %6s ok  %6s fail  (%s)\n" "$bn" "$ok" "$fail" "$ppct"
-    done < <(echo "$parsed" | grep '^D|')
+    done < <(echo "$parsed" | grep '^D|' || true)
     echo ""
 
     local user_lines
-    user_lines=$(echo "$parsed" | grep '^U|' | sort -t'|' -k3 -rn)
+    user_lines=$(echo "$parsed" | grep '^U|' | sort -t'|' -k3 -rn || true)
     if [ -n "$user_lines" ]; then
         echo -e "  ${BOLD}Users${NC}"
         while IFS='|' read -r _ uname ucur utot urx utx uips; do
@@ -19452,7 +20116,9 @@ cli_main() {
                 rotate)
                     check_root
                     if [ "${1:-}" = "--all" ]; then
-                        secret_rotate_all "${2:-false}"
+                        local _dry="false"
+                        [ "${2:-}" = "--dry-run" ] && _dry="true"
+                        secret_rotate_all "$_dry"
                     elif [ "${1:-}" = "--dry-run" ]; then
                         secret_rotate_all "true"
                     else
@@ -20158,7 +20824,8 @@ cli_main() {
             ;;
 
         broadcast)
-            run_broadcast "$1"
+            load_settings
+            run_broadcast "$*"
             ;;
 
         export-lb)
@@ -20627,11 +21294,12 @@ cli_main() {
                 local interval="${2:-5}"
                 [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -ge 1 ] || interval=5
                 (
+                    trap 'exit 0' INT
                     while true; do
                         tput clear 2>/dev/null || printf '\033[2J\033[H'
-                        show_metrics
+                        show_metrics || true
                         echo -e "  ${DIM}[live — refreshing every ${interval}s, Ctrl+C to stop]${NC}"
-                        sleep "$interval"
+                        sleep "$interval" || break
                     done
                 )
                 echo ""
@@ -21144,6 +21812,7 @@ cli_main() {
 
         speed-limit)
             check_root
+            load_settings
             local sub="${1:-list}"
             shift 2>/dev/null || true
             case "$sub" in
@@ -21158,6 +21827,7 @@ cli_main() {
 
         fleet)
             check_root
+            load_settings
             local sub="${1:-status}"
             shift 2>/dev/null || true
             case "$sub" in
@@ -21169,6 +21839,7 @@ cli_main() {
 
         ssl)
             check_root
+            load_settings
             local sub="${1:-status}"
             shift 2>/dev/null || true
             case "$sub" in
@@ -21181,6 +21852,7 @@ cli_main() {
 
         backup-cloud)
             check_root
+            load_settings
             local sub="${1:-status}"
             shift 2>/dev/null || true
             case "$sub" in
@@ -21207,6 +21879,7 @@ cli_main() {
             ;;
 
         menu)
+            set +eo pipefail
             load_settings
             load_secrets
             show_main_menu
@@ -21747,9 +22420,9 @@ show_scanner_shield_menu() {
         echo ""
         load_settings
         echo -e "  ${BOLD}Status:${NC} $([ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-        if command -v ipset &>/dev/null && ipset list mtproxymax-scanners &>/dev/null; then
-            local _cnt; _cnt=$(ipset list mtproxymax-scanners 2>/dev/null | grep -E '^[0-9]' | wc -l || echo 0)
-            echo -e "  ${BOLD}Active Blocked Subnets/IPs:${NC} ${_cnt}"
+        if command -v ipset &>/dev/null && ipset list "$SCANNER_SHIELD_SET" &>/dev/null; then
+            local _cnt; _cnt=$(ipset list "$SCANNER_SHIELD_SET" 2>/dev/null | grep -cE '^[0-9]' || true)
+            echo -e "  ${BOLD}Active Blocked Subnets/IPs:${NC} ${_cnt:-0}"
         fi
         echo ""
         echo -e "  ${DIM}[1]${NC} Toggle Scanner Shield On/Off"
@@ -21760,6 +22433,7 @@ show_scanner_shield_menu() {
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1)
+                check_root
                 if [ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ]; then
                     SCANNER_SHIELD_ENABLED="false"
                     save_settings
@@ -21772,6 +22446,7 @@ show_scanner_shield_menu() {
                 press_any_key
                 ;;
             2)
+                check_root
                 scanner_shield_update
                 log_success "Shodan/Censys threat feed updated"
                 press_any_key
@@ -21850,22 +22525,26 @@ show_backup_cloud_menu() {
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1)
+                check_root
                 echo -en "  ${BOLD}Select mode [telegram|rclone|s3|off]:${NC} "
                 local bmode; read -r bmode
+                [ -z "$bmode" ] && { log_error "Mode cannot be empty."; press_any_key; continue; }
                 local btarget=""
                 if [ "$bmode" = "rclone" ] || [ "$bmode" = "s3" ]; then
                     echo -en "  ${BOLD}Enter target path/bucket (e.g. myremote:backups or s3://bucket/path):${NC} "
                     read -r btarget
                 fi
-                backup_cloud_toggle "$bmode" "$btarget"
+                backup_cloud_toggle "$bmode" "$btarget" || true
                 press_any_key
                 ;;
             2)
-                backup_cloud_push
+                check_root
+                backup_cloud_push || true
                 press_any_key
                 ;;
             3)
-                backup_cloud_toggle off
+                check_root
+                backup_cloud_toggle off || true
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
@@ -21912,6 +22591,7 @@ show_enterprise_menu() {
 }
 
 show_main_menu() {
+    set +eo pipefail
     local _cached_telemt_ver _cached_start_epoch=""
     _cached_telemt_ver=$(get_telemt_version)
 
@@ -22005,7 +22685,7 @@ show_main_menu() {
             e|E) show_enterprise_menu ;;
             p|P) show_performance_menu ;;
             r|R) show_replication_menu ;;
-            u|U) uninstall; exit 0 ;;
+            u|U) if uninstall; then exit 0; fi ;;
             0|q|Q) echo ""; exit 0 ;;
             *) ;;
         esac
@@ -22036,8 +22716,8 @@ show_web_menu() {
                 carrier=$(read_choice "Carrier" "https")
                 port=$(read_choice "Private listener port" "18080")
                 base_path=$(read_choice "WEB path (/ for domain root)" "/")
-                prepare_web_config "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" \
-                    --carrier "$carrier" --port "$port" --base-path "$base_path" || true
+                prepare_web_config --carrier "$carrier" --port "$port" --base-path "$base_path" \
+                    -- "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" || true
                 press_any_key
                 ;;
             4) list_web_users || true; press_any_key ;;
@@ -22099,7 +22779,11 @@ show_web_menu() {
                 wuser=$(read_choice "WEB username to remove" "")
                 [ -n "$wuser" ] || continue
                 wconf=$(read_choice "Type yes to confirm removal of $wuser" "no")
-                [ "$wconf" = "yes" ] && change_web_access remove "$wuser" || log_info "Cancelled"
+                if [ "$wconf" = "yes" ]; then
+                    change_web_access remove "$wuser" || true
+                else
+                    log_info "Cancelled"
+                fi
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
@@ -22943,8 +23627,9 @@ show_secrets_menu() {
                 local batch_labels
                 read -r batch_labels
                 if [ -n "$batch_labels" ]; then
-                    # shellcheck disable=SC2086
-                    secret_add_batch $batch_labels || true
+                    local -a _add_lbls=()
+                    read -r -a _add_lbls <<< "$batch_labels"
+                    [ "${#_add_lbls[@]}" -gt 0 ] && secret_add_batch "${_add_lbls[@]}" || true
                 fi
                 press_any_key
                 ;;
@@ -22954,8 +23639,9 @@ show_secrets_menu() {
                 local batch_labels
                 read -r batch_labels
                 if [ -n "$batch_labels" ]; then
-                    # shellcheck disable=SC2086
-                    secret_remove_batch "false" $batch_labels || true
+                    local -a _rm_lbls=()
+                    read -r -a _rm_lbls <<< "$batch_labels"
+                    [ "${#_rm_lbls[@]}" -gt 0 ] && secret_remove_batch "false" "${_rm_lbls[@]}" || true
                 fi
                 press_any_key
                 ;;
@@ -23556,8 +24242,11 @@ show_settings_menu() {
                         for _ri in "${!SECRETS_LABELS[@]}"; do
                             SECRETS_KEYS[$_ri]=$(generate_secret)
                         done
-                        save_secrets
-                        log_success "All secrets rotated — share new links with your users"
+                        if save_secrets; then
+                            log_success "All secrets rotated — share new links with your users"
+                        else
+                            log_error "Failed to save rotated secrets!"
+                        fi
                     fi
                     if is_proxy_running; then
                         load_secrets
@@ -24020,11 +24709,12 @@ show_traffic_menu() {
         3) show_metrics; press_any_key ;;
         4)
             (
+                trap 'exit 0' INT
                 while true; do
                     tput clear 2>/dev/null || printf '\033[2J\033[H'
-                    show_metrics
+                    show_metrics || true
                     echo -e "  ${DIM}[live — refreshing every 5s, Ctrl+C to stop]${NC}"
-                    sleep 5
+                    sleep 5 || break
                 done
             )
             ;;
