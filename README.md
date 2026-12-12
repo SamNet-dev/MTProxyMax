@@ -5,7 +5,7 @@
     One script. Full control. Zero hassle.
   </p>
   <p align="center">
-    <img src="https://img.shields.io/badge/version-1.4.2--LTS-brightgreen" alt="Version"/>
+    <img src="https://img.shields.io/badge/version-1.5--LTS-brightgreen" alt="Version"/>
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="License"/>
     <img src="https://img.shields.io/badge/engine-Rust_(telemt_3.x)-orange" alt="Engine"/>
     <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Platform"/>
@@ -15,6 +15,7 @@
   <p align="center">
     <a href="#-quick-start">Quick Start</a> &bull;
     <a href="#-features">Features</a> &bull;
+    <a href="#-web-ui--self-service-portal">Web UI &amp; Portal</a> &bull;
     <a href="#-comparison">Comparison</a> &bull;
     <a href="#-telegram-bot-27-commands">Telegram Bot</a> &bull;
     <a href="#-cli-reference">CLI Reference</a> &bull;
@@ -39,6 +40,8 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SamNet-dev/MTProxyM
 
 Most MTProxy tools give you a proxy and a link. That's it. MTProxyMax gives you the **absolute maximum of features possible** from a proxy manager with a Rust engine (`telemt`) — providing **everything you need** in one single script:
 
+- 🖥️ **Token-Protected Admin Web UI (`webui`) & Self-Service Portal v2 (`portal`)** — Manage MTProto and Telemt WEB users, inspect live audit logs, and export HTML/CSV reports from a local web console, paired with a zero-enumeration SHA-256 user lookup portal and QR cards.
+- 🌐 **Telemt WEB Proxy Manager & Verified Backups (`web`)** — Opt-in discovery and 3-way TOML preservation for `[[web.vhosts]]` and `[web]` listeners, NGINX/Caddy/HAProxy snippet generation, Telegram/CLI user controls, and SHA-256 verified rollback-safe backup/restore.
 - 🏎️ **Real-Time QoS Bandwidth Shaping (`speed-limit`)** — Linux kernel `tc` and `htb` hierarchical rate limits dynamically mapped to active per-user IP sessions without container restarts.
 - 🌐 **Multi-Server Fleet Federation (`fleet`)** — Centralized Master-Slave telemetry aggregation, global concurrent connection health, and pooled Gbps/TB bandwidth tracking across your entire server mesh.
 - 🔐 **Automated Let's Encrypt / SSL Shield (`ssl-shield`)** — Automated `openssl` certificate issuance and domain TLS SNI validation.
@@ -235,6 +238,69 @@ Activating lockdown instantly engages the **Kernel SYN Shield**, activates **Ult
   - Can be managed via built-in PID-tracked server (`mtproxymax portal serve` / `stop`) or hosted statically behind NGINX/Caddy/HAProxy.
 - **Token-Protected Admin Web UI (`mtproxymax webui [start|stop|status|token [--rotate]]`):** Self-contained Python 3 HTTP admin console bound to `127.0.0.1:8440` by default (opt-in `--bind`) and authenticated with a `0600` 64-hex token (`X-MTProxyMax-Token`).
   - Displays live telemetry, unified MTProto + Telemt WEB user tables with search and quota bars, user provisioning/enable/disable/rotate/remove actions, WEB listener status, audit logs, and HTML/CSV report exports.
+
+---
+
+## 🖥️ Web UI & Self-Service Portal
+
+### Admin Web UI (`mtproxymax webui`)
+
+<p align="center">
+  <img src="assets/admin-webui.png" alt="MTProxyMax Admin Web UI" width="840"/>
+</p>
+
+The built-in **Admin Web UI** provides a fast, lightweight browser console for day-to-day fleet and user administration — binding strictly to `127.0.0.1:8440` by default and protected with a `0600` 64-hex API token (`X-MTProxyMax-Token`).
+
+```bash
+mtproxymax webui start              # Start local admin dashboard (127.0.0.1:8440)
+mtproxymax webui token              # Show current X-MTProxyMax-Token (add --rotate to cycle)
+mtproxymax webui status             # Check listener status & bind address
+mtproxymax webui stop               # Stop the Admin Web UI service
+```
+
+<details>
+<summary><b>SSH Tunneling, Remote Binding & Security Defaults</b></summary>
+
+- **Recommended remote access (SSH local forward, zero public exposure):**
+  ```bash
+  ssh -N -L 8440:127.0.0.1:8440 root@your-server-ip
+  # Open http://127.0.0.1:8440 in your local browser and paste your token
+  ```
+- **What you can manage from the UI:**
+  - Live server KPIs (`Running/Stopped`, Engine version, Port, Native/WEB user counts, Portal v2 status)
+  - Searchable unified user roster covering both **MTProto** secrets and **Telemt WEB** users
+  - One-click **Add User**, **Copy Link**, **Enable/Disable**, **Rotate Secret**, and **Remove**
+  - Live Telemt WEB listener status, recent `audit.log` viewer, and instant **Export HTML / Export CSV** reports
+- **Optional reverse proxy:** If exposing over HTTPS, terminate TLS in NGINX/Caddy with IP allowlisting while keeping `mtproxymax webui` bound to `127.0.0.1:8440`.
+
+</details>
+
+---
+
+### Self-Service Portal v2 (`mtproxymax portal`)
+
+<p align="center">
+  <img src="assets/portal-v2.png" alt="MTProxyMax Self-Service Portal v2" width="420"/>
+</p>
+
+**Portal v2** lets subscribers check their own bandwidth usage, IP device ceiling, expiration date, connection link, and scannable QR code — without exposing any usernames or subscriber lists.
+
+```bash
+mtproxymax portal enable            # Enable static Portal v2 generation
+mtproxymax portal port 8080         # Set built-in HTTP server port
+mtproxymax portal generate          # Rebuild static portal files & hashed user JSONs
+mtproxymax portal serve             # Start background HTTP server (stop with: portal stop)
+```
+
+<details>
+<summary><b>How Portal v2 Zero-Enumeration Hashing Works</b></summary>
+
+- **Zero cleartext roster:** Portal v2 eliminates any global `data.json` dump. Instead, `portal generate` writes individual hashed payloads under `u/<sha256(token)>.json` plus a directory-listing guard (`u/index.html`).
+- **Client-side SHA-256 (HTTP & HTTPS safe):** Built with pure-JS SHA-256 so lookups work identically behind HTTPS domains or plain HTTP reverse proxies (`crypto.subtle` is not required).
+- **Direct link or secret pasting:** Users can paste either their `ee...` / `dd...` / `tg://webproxy` token or full `tg://proxy?server=...&secret=...` link, or open a prefilled URL via `#<token>`.
+- **Zero-downtime static hosting:** Point NGINX, Caddy, or Cloudflare Tunnel at `${PORTAL_WWW}` for zero-CPU static delivery.
+
+</details>
 
 ---
 
@@ -1672,93 +1738,45 @@ mtproxymax update                       # Check for script + engine updates
 
 ## 📋 Changelog
 
-### v1.4.2-LTS — Telemt Engine 3.5.17, Self-Healing Resilience & Enterprise Hardening
+### v1.5-LTS — Telemt 3.5.17, Admin Web UI, Portal v2, Telemt WEB Proxy & Full-Codebase Hardening
 
-- **Portal v2 Privacy Hardening, Admin Web UI & Reporting Fixes:**
-  - Upgraded `mtproxymax portal` (`Portal v2`): removed the cleartext `data.json` roster dump in favor of per-token hashed `u/<sha256>.json` lookups + directory index guard, added `build_faketls_secret()` + Telemt WEB (`tg://webproxy`) user support, pure-JS HTTP-compatible SHA-256 hashing, Copy Link/QR UI, PID tracking (`portal stop`), and bash completion.
-  - Added opt-in **Admin Web UI (`mtproxymax webui`)** bound to `127.0.0.1:8440` by default with constant-time `X-MTProxyMax-Token` authentication, unified MTProto + Telemt WEB user management, telemetry cards, audit viewer, and HTML/CSV report downloads.
-  - Fixed `mtproxymax export-report html` printing literal `$(date)` (single-quoted heredoc bug), added HTML escaping and summary KPI cards/progress bars + Telemt WEB rows, fixed `mtproxymax qr-sheet` using raw keys instead of `build_faketls_secret()`, and expanded TUI `[w] WEB Proxy` menu (`show_web_menu`) with full WEB user management.
-- **Telemt WEB Endpoint Provisioning & Reverse Proxy Snippets ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#169](https://github.com/SamNet-dev/MTProxyMax/pull/169)):**
-  - Added staged `mtproxymax web prepare` and TUI `[3] Prepare a new WEB endpoint` with `https` default carrier, `--port`, and optional `--base-path`, writing private `0700`/`0600` candidate configs and `tg://webproxy` links without disturbing live proxies.
-  - Generates validated NGINX, Caddy 2.8+, and HAProxy reverse-proxy configuration fragments with canonical `Host`, single `X-Forwarded-For`, WebSocket upgrade headers, and `75s` timeouts.
-- **Telemt WEB User Management & Telegram Bot Controls ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#168](https://github.com/SamNet-dev/MTProxyMax/pull/168)):**
-  - Added full CLI user lifecycle (`web users`, `web add`, `web link`, `web info`, `web enable|disable`, `web setlimit <quota|ips|expires>`, `web rotate`, `web remove`) with rollback-safe in-place TOML edits under `.config.lock`.
-  - Added **Users → 🌐 WEB** controls in the Telegram bot (private-chat superadmin RBAC, confirmation prompts, `tg://webproxy` links + local QR codes, and limit pickers).
-  - Included imported WEB users in `mtproxymax traffic` CLI breakdown and daemon traffic sampling with `stat`-based cache invalidation.
-- **Opt-In Telemt WEB Proxy Discovery & Import ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#167](https://github.com/SamNet-dev/MTProxyMax/pull/167)):**
-  - Added `mtproxymax web status`, `mtproxymax web import [--dry-run]`, and interactive `[w] WEB Proxy` menu to inspect and safely adopt existing Telemt WEB proxy endpoints (`[[web.vhosts]]`, `[web]`, WEB listeners).
-  - Preserves imported WEB listeners, routes, credentials, file permissions, and config inodes across primary `config.toml` regenerations via 3-way TOML merge (`.web-import.json`) under `.config.lock`, while blocking conflicting native secret changes and keeping native-only hosts zero-dependency.
-  - Preserves `.web-import.json` and `config.toml` across `mtproxymax backup` / `restore` and `migrate export` / `import` when WEB state is present, and adds `web` subcommand completion.
-- **Telemt Engine 3.5.17 Upgrade & Enhanced JSON API ([telemt #970](https://github.com/telemt/telemt/pull/970)):**
-  - Upgraded core Rust proxy engine to **3.5.17** (`66708d2`), standardizing on the clean short tag layout (`3.5.17-66708d2`).
-  - Added JSON API capabilities and configuration schema discovery, dry-run validation with change preview and runtime guards, desired vs. effective state reporting, scoped DNS override management, access policy management with source deny rules, and cross-generation cache race fixes in observability settings.
-- **Upload Diagnostic Ingress/Egress Metrics ([#163](https://github.com/SamNet-dev/MTProxyMax/issues/163)):** Fixed function call resolution in `mtproxymax upload-test` (`_fetch_metrics`), restoring live ingress vs. egress ratio audits and eliminating false "metrics offline" reports.
-- **Traffic Reset & Daily Monitoring Aliases ([#159](https://github.com/SamNet-dev/MTProxyMax/issues/159)):** Added `mtproxymax traffic reset-all` and `mtproxymax traffic reset-users` (plus `mtproxymax traffic help`) to allow resetting both global and per-user traffic counters in one step for daily consumption monitoring.
-- **Persistent Middle-End NAT Overrides ([#158](https://github.com/SamNet-dev/MTProxyMax/pull/158)):** Added `middle_proxy_nat_ip` and `middle_proxy_nat_probe` to `mtproxymax tune` to persist public IPv4 egress address overrides for policy-routed networks (e.g. WireGuard/MikroTik) across config regenerations.
-- **Telemt Engine 3.5.16 Upgrade & Resilience ([#162](https://github.com/SamNet-dev/MTProxyMax/issues/162), [#165](https://github.com/SamNet-dev/MTProxyMax/pull/165)):**
-  - Upgraded core Rust proxy engine to **3.5.16** (`84e5b82`), adding retry jitter (`X-Telemt-Retry-After-Ms`), RPC ping-pong latency validation, resolving stalled ME relays by observing child task completion (#879), dual-stack metrics allowlist matching (#849), and bounded opt-in wildcard host routing.
-  - Resolved Dockerfile source compilation failure (`/bin/sh: Bad substitution`) by using POSIX `printf '%.7s'` for commit checkout validation under Debian `dash`.
-  - Hardened update and rebuild workflows to safely preserve running proxy containers if image acquisition or compilation fails.
-- **Telemt Engine 3.5.14 & Build Hardening ([#157](https://github.com/SamNet-dev/MTProxyMax/pull/157)):**
-  - Upgraded core Rust proxy engine to **3.5.14** (`9d5b896bb695c55e2905b82f276da84e45a0a2ec`), resolving Middle-End pool convergence failures and writer starvation under egress tunnels (#949), with autonomous conntrack recovery on absent iptables-nft chains (3.5.11) and replay-safe streaming downlink (3.5.13).
-  - Eliminated unsafe `:latest` registry relabeling in `build_telemt_image()`, ensuring missing prebuilt tags compile from source instead of mislabeling old cached binaries.
-  - Hardened Dockerfile compilation pipelines with exact SHA verification, `--locked` cargo builds, and operator precedence fixes in binary stripping.
-  - Added unit test suite `tests/test_engine_image.sh`.
-- **Telemt Engine 3.5.9 & 3.5.8 Features:**
-  - **Multi-call Firewall Binary Support (PR #933 on telemt):** Preserved `argv[0]` when executing system helpers (`iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`), resolving firewall command dispatch failures on systems where firewall binaries are symlinked to `xtables-nft-multi` or `xtables-legacy-multi`.
-  - **Transactional Conntrack Reconciler:** Process-owned firewall state manager with automatic rollback on transition errors.
-  - **Fenced Middle-End Lifecycle:** Generation fences preventing credential leaks across cutovers, transactional writer refresh, and hardswap publication tracking.
-  - **Process-Wide User Admission Authority:** Incarnation isolation for user delete/re-create cycles and bounded compare-and-swap retry budgets for traffic buckets.
-  - **Engine Tunables & Observability:** Added `direct_relay_buffer_budget_max_bytes` and `conntrack_control` to `mtproxymax tune`, and integrated Prometheus metrics for pending hardswaps (`telemt_me_hardswap_pending`) and conntrack rollbacks (`telemt_conntrack_rule_rollback_total`).
-- **Safe Liveness & Non-Destructive Auto-Healing ([#152](https://github.com/SamNet-dev/MTProxyMax/issues/152)):** Eliminated aggressive `docker rm -f` during background health checks (`run_heal`), introduced retryable liveness probing, and delegated clean container restarts to `start_proxy_container`.
-- **BusyBox Flock Portability & Alpine Linux 100% Green ([#146](https://github.com/SamNet-dev/MTProxyMax/pull/146)):** Converted file-path `flock -w` locks to file descriptor locks (`exec {_lock_fd}>...`), resolving BusyBox flock limitations and achieving 100% green test passes across Alpine Linux and OpenRC.
-- **Atomic Voucher State Transitions & Telegram Aliases ([#155](https://github.com/SamNet-dev/MTProxyMax/pull/155), [#156](https://github.com/SamNet-dev/MTProxyMax/pull/156)):** Enforced atomic voucher redemption to prevent race conditions or double-spend, unified command aliases (`/mp_voucher`, `/voucher`, `/vouchers`), and displayed owner chat IDs for reseller tracking.
-- **SIGPIPE Hazard Elimination ([#151](https://github.com/SamNet-dev/MTProxyMax/pull/151)):** Replaced premature `grep -q` in subshell pipelines with safe reads to avoid false-positive script terminations under `set -eo pipefail`.
-- **Pure-Bash Date Arithmetic & Timestamp Precision ([#148](https://github.com/SamNet-dev/MTProxyMax/pull/148), [#150](https://github.com/SamNet-dev/MTProxyMax/pull/150)):** Pure-bash civil calendar calculations eliminating dependency on external GNU/BSD `date` binaries, plus sub-second ISO timestamp parsing.
-- **Stale Prometheus Counter Scraper Correction ([#149](https://github.com/SamNet-dev/MTProxyMax/pull/149)):** Scraped `telemt_user_octets_*_total` and derived active connections from `telemt_user_connections_current`, restoring accurate traffic accounting.
-- **Accurate Init Detection ([#147](https://github.com/SamNet-dev/MTProxyMax/pull/147)):** Prevented false systemd detection in non-systemd container and OpenRC environments.
-- **Multi-Distro Matrix CI Pipeline ([#153](https://github.com/SamNet-dev/MTProxyMax/pull/153)):** Continuous integration across Ubuntu 22.04, Ubuntu 24.04, Debian 12, Alpine 3.19, Fedora 40, systemd, and OpenRC.
-- **Next-Gen Telegram Bot Interface ([#140](https://github.com/SamNet-dev/MTProxyMax/pull/140), [#141](https://github.com/SamNet-dev/MTProxyMax/pull/141), [#142](https://github.com/SamNet-dev/MTProxyMax/pull/142), [#143](https://github.com/SamNet-dev/MTProxyMax/pull/143)):** Native Telegram command menu integration (`setMyCommands`), responsive inline keyboards, zero-dependency update parser, and graphical traffic sparkline analytics.
+- **Admin Web UI (`mtproxymax webui`) & Reporting Overhaul:**
+  - Added self-contained Python 3 **Admin Web UI** (`127.0.0.1:8440` default, constant-time `X-MTProxyMax-Token` auth) with unified MTProto + Telemt WEB user tables, search/filter, user lifecycle controls, WEB status viewer, `audit.log` tail, and one-click HTML/CSV exports.
+  - Fixed `export-report html` literal `$(date)` heredoc bug, added HTML escaping and KPI/quota progress cards, fixed `qr-sheet` raw secret formatting via `build_faketls_secret()`, and expanded TUI `[w] WEB Proxy` menu (`show_web_menu`).
+- **Decoupled Self-Service Portal v2 (`mtproxymax portal`):**
+  - Replaced cleartext `data.json` roster with zero-enumeration `u/<sha256>.json` lookups + directory index guard, pure-JS HTTP-compatible SHA-256, `tg://webproxy` Telemt WEB support, `#<token>` URL prefill, Copy Link/QR UI, PID-tracked `portal stop`, and bash completion.
+- **Telemt WEB Proxy Lifecycle, Backups & Rollback ([#166](https://github.com/SamNet-dev/MTProxyMax/issues/166), [#167](https://github.com/SamNet-dev/MTProxyMax/pull/167), [#168](https://github.com/SamNet-dev/MTProxyMax/pull/168), [#169](https://github.com/SamNet-dev/MTProxyMax/pull/169), [#170](https://github.com/SamNet-dev/MTProxyMax/pull/170)):**
+  - **Discovery & Import (#167):** Added `web status`, `web import [--dry-run]`, and 3-way TOML merge (`.web-import.json`) preserving existing WEB listeners, routes, credentials, and permissions across config regenerations under `.config.lock`.
+  - **User & Bot Controls (#168):** Added full `web` CLI (`users`, `add`, `link`, `info`, `enable|disable`, `setlimit`, `rotate`, `remove`), daemon traffic accounting, and Telegram bot **Users → 🌐 WEB** controls.
+  - **Endpoint Provisioning (#169):** Added `web prepare` (`https` default carrier, `--port`, `--base-path`) plus validated NGINX, Caddy 2.8+, and HAProxy reverse-proxy snippets.
+  - **Verified WEB Backups & Rollback (#170):** Preserved WEB state in `backup`/`restore` and `migrate`, computed SHA-256 verification checksums (`tar.gz.sha256`) & pre-restore snapshots with automatic rollback on extraction/checksum/post-check failure, and fixed same-second backup collision bugs.
+- **Telemt Engine Upgrades (`3.5.14` → `3.5.16` → `3.5.17`) & Build Hardening ([#157](https://github.com/SamNet-dev/MTProxyMax/pull/157), [#162](https://github.com/SamNet-dev/MTProxyMax/issues/162), [#165](https://github.com/SamNet-dev/MTProxyMax/pull/165)):**
+  - Upgraded core Rust engine through `3.5.14` (ME pool/writer starvation fix #949, conntrack recovery, replay-safe downlink), `3.5.16` (retry jitter, RPC ping-pong validation, stalled ME relay fix #879, dual-stack metrics allowlist #849), to **3.5.17** (`66708d2`, clean short tag layout `3.5.17-66708d2`, JSON API capabilities/schema, dry-run validation, scoped DNS overrides, access policy deny rules).
+  - Removed unsafe `:latest` registry relabeling (#157), fixed POSIX `dash` Dockerfile `printf '%.7s'` substitution (#162/#165), preserved running proxy containers on failed builds, and added concurrency cancellation to `build-engine.yml`.
+- **Network, Diagnostics, Traffic & Telegram Bot Fixes ([#158](https://github.com/SamNet-dev/MTProxyMax/pull/158), [#159](https://github.com/SamNet-dev/MTProxyMax/issues/159), [#160](https://github.com/SamNet-dev/MTProxyMax/issues/160), [#161](https://github.com/SamNet-dev/MTProxyMax/issues/161), [#163](https://github.com/SamNet-dev/MTProxyMax/issues/163)):**
+  - Persisted `middle_proxy_nat_ip` and `middle_proxy_nat_probe` through config regenerations (#158).
+  - Added `traffic reset-all` and `traffic reset-users` aliases for daily monitoring (#159).
+  - Restored Telegram bot confirmation callback routing (#160), user link generation + accompanying URL with QR (#161), and `_fetch_metrics` resolution in `upload-test` (#163).
+- **Full-Codebase Audit Hardening & 4-Suite CI:** Resolved edge cases across core/locking, secrets, portal, webui, telegram, replication, `clamp-mss`/`dpi-inspect` `grep -c` handling, `evacuate` archive guards & SSH TOFU (`accept-new`), `_save_traffic_locked` mktemp checks, and expanded automated regression coverage (`4` dedicated bash suites across an 8-job Debian/Alpine/Ubuntu/Fedora matrix).
 
-### v1.4.1-LTS — Enterprise Hardening, Multi-Instance Isolation & Telemt 3.5.7
+### v1.4.2-LTS — Telemt 3.5.9, Safe Self-Healing & Alpine Matrix CI
 
-- **Telemt Engine 3.5.7 (`4ca7418`):** Updated core Rust proxy engine with TCP-only probe validation (#919) and automatic stale websocket lane recovery after restart (#923).
-- **Multi-Instance Port Pair Isolation (`instance`):** Resolved `AddrInUse` crash loops (#135) by treating telemt metrics and stats listeners as atomic pairs `[p, p+1]`, ensuring secondary instances never collide with primary or sibling stats listeners.
-- **Masking Backend Priority & Loop Defense (`mask-backend`):** Guaranteed `MASKING_HOST/PORT` precedence over Cover Shield (#128), synchronized fallback targets bidirectionally, added routing loop detection for TLS probes, and protected user secrets during FakeTLS domain updates.
-- **In-Place Hot-Reload & Inode Preservation:** Rewrote live config generation to write in-place and mount the config directory (#134), eliminating silent container config desync and adding `/proc/<pid>/root` sync verification.
-- **Telegram Bot Reseller RBAC Hardening:** Enforced strict RBAC for reseller accounts (#132), isolating them to voucher operations and logging security violations to `audit.log`.
-- **Alpine Linux & OpenRC Service Support:** Added native init scripts and supervision under OpenRC (#130) for non-systemd and lightweight container hosts.
-- **LXC Container RAM Auto-Detection & Limits (`resources`):** Multi-tier memory discovery honoring container ceilings over host physical RAM (#127), paired with dynamic CPU/memory quota management.
-- **Upload Diagnostics Utility (`upload-test`):** Integrated diagnostic pipeline (#126) for troubleshooting Telegram file upload speeds, auditing socket write buffers, TCP window sizes, and QoS queues.
-- **Atomic Restart Confirmation:** Grouped restart-requiring network settings into atomic transactional confirmations (#125).
+- **Telemt Engine 3.5.9 / 3.5.8:** Multi-call firewall binary `argv[0]` support (`xtables-nft-multi`), transactional conntrack reconciler with rollback, fenced ME lifecycle, per-incarnation user admission authority, and `direct_relay_buffer_budget_max_bytes` / `conntrack_control` tunables.
+- **Self-Healing & Portability ([#146](https://github.com/SamNet-dev/MTProxyMax/pull/146)–[#156](https://github.com/SamNet-dev/MTProxyMax/pull/156)):** Non-destructive retryable `run_heal` liveness probes (#152), BusyBox FD `flock` locking & 100% green Alpine Linux support (#146), atomic voucher state transitions & aliases (#155/#156), `SIGPIPE` pipeline hardening (#151), pure-bash civil calendar arithmetic (#148/#150), Prometheus `telemt_user_octets_*_total` scraper fix (#149), accurate init detection (#147), multi-distro CI matrix (#153), and native Telegram `setMyCommands` inline menus (#140–#143).
 
-### v1.4.0-LTS — Enterprise Federation & Self-Service Suite (Absolute Maximum Features)
+<details>
+<summary><b>Older Releases (v1.0.0 – v1.4.1-LTS)</b></summary>
 
-- **QoS Bandwidth Shaping (`speed-limit`):** Hierarchical Token Bucket (`htb`) and Linux `tc` shaping dynamically assigned per account.
-- **Multi-Server Fleet Federation (`fleet`):** Centralized Master-Slave telemetry aggregation and multi-node health monitoring.
-- **Automated SSL Shield (`ssl-shield`):** Zero-touch Let's Encrypt / `openssl` certificate issuance and ACME domain management.
-- **Automated Cloud Backups (`backup-cloud`):** Automatic tarball offloading to Telegram admin chat (`sendDocument`) or multi-cloud storage (`rclone`/S3/R2).
-- **Dual-Tier Telegram Bot (`telegram`):** Public self-service tier (`/start`, `/my_status <label>`, `/voucher`) combined with an authenticated Admin Control Plane (`/mp_fleet`, `/mp_secrets`, `/mp_lockdown`).
-- **Telegram Command Menu:** The bot registers its commands via `setMyCommands`, so the in-app `/` menu button lists every command you can run. Scopes mirror the role model — public commands for everyone, the Admin Control Plane for admins, and the superadmin-only commands (`/mp_remove`, `/mp_restart`, `/mp_update`, `/mp_lockdown`) only for superadmins. Re-synced on every bot service start and on `mtproxymax telegram sync-commands`.
-- **Comprehensive Hardening & Audit:** Fixed race conditions (`flock`), prevented configuration code injection (`grep | cut`), added comma/pipe CSV import normalization (`secret_import`), and ensured strict-mode container fallbacks across 18,369 lines (`100% clean`).
+- **v1.4.1-LTS:** Telemt `3.5.7` (`4ca7418`), atomic `[p, p+1]` multi-instance port pair isolation (#135), masking backend priority & loop defense (#128), in-place hot-reload inode preservation (#134), Telegram reseller RBAC (#132), Alpine OpenRC service support (#130), LXC container RAM detection (#127), `upload-test` diagnostics (#126), and atomic restart confirmations (#125).
+- **v1.4.0-LTS:** QoS per-user `tc`/`htb` bandwidth shaping (`speed-limit`), multi-server fleet federation (`fleet`), automated Let's Encrypt `ssl-shield`, cloud/Telegram backups (`backup-cloud`), dual-tier Telegram bot with scoped `setMyCommands`, and full strict-mode audit across 18.3k lines.
+- **v1.3.1:** TCP BBRv3 & ECN tuning (`bbr`), Anti-DPI packet padding shield (`shield`), and reverse-proxy cover shield (`cover-shield`).
+- **v1.3.0:** Eco-mode (`eco-mode`), active probe decoy routing (`decoy`), shared quota pools (`pool`), calendar scheduling (`calendar`), 1-click evacuation (`evacuate`), multi-channel webhooks (`webhook`), and autonomous SNI hunter (`auto-sni`).
+- **v1.2.0:** Batch commercial vouchers (`voucher`), RBAC (`admin`), static Status Portal (`portal`), Shodan/Censys scanner shield (`scanner-shield`), and HAProxy/NGINX exporter (`export-lb`).
+- **v1.1.0:** Kernel SYN shield (`shield`), stealth presets (`stealth`), TCP MSS clamping (`clamp-mss`), and multi-domain SNI pool (`domain-pool`).
+- **v1.0.10:** Executive digest (`digest`), DC latency benchmark (`ping-dc`), Base64 subscriptions (`secret sub`), and JSON database export.
+- **v1.0.0 – v1.0.9:** Initial launch with `telemt` Rust engine, interactive TUI & CLI, FakeTLS masking, master-slave `rsync+SSH` replication, tags, templates, soft-delete archives, and persistent traffic accounting.
 
-### v1.3.1 — Performance & Anti-DPI Upgrade Suite
-- Added **TCP BBRv3 & ECN Auto-Tuning (`bbr` / `tune-net`)**, **Anti-DPI Packet Padding Shield (`shield`)**, and **Reverse-Proxy Cover Shield (`cover-shield`)**.
-
-### v1.3.0 — The Mega-Release (20 Enterprise Features Across 4 Suites)
-- Added **Eco-Mode (`eco-mode`)**, **Decoy Routing (`decoy`)**, **Shared Quota Pools (`pool`)**, **Calendar Scheduling (`calendar`)**, **1-Click Evacuation (`evacuate`)**, **Multi-Channel Webhooks (`webhook`)**, and **Autonomous SNI Hunter (`auto-sni`)**.
-
-### v1.2.0 — Commercial & Shield Suite, Next-Gen Anti-DPI & DevOps Clustering
-- Added **Vouchers (`voucher`)**, **Role-Based Access Control (`admin`)**, **Status Portal (`portal`)**, **Scanner Shield (`scanner-shield`)**, and **HAProxy/Nginx Exporter (`export-lb`)**.
-
-### v1.1.0 — Anti-DPI & Stealth Defenses Expansion
-- Added **Kernel SYN Shield (`shield`)**, **Stealth Presets (`stealth`)**, **TCP MSS Clamping (`clamp-mss`)**, and **Multi-Domain SNI Pool (`domain-pool`)**.
-
-### v1.0.10 — Executive Digest & DC Benchmarking
-- Added **Executive Digest (`digest`)**, **Datacenter Benchmark (`ping-dc`)**, **Base64 Subscriptions (`secret sub`)**, and **JSON Database Export (`secret export-json`)**.
-
-### v1.0.0 to v1.0.9 — Core Platform Foundation & Telemt Engine Evolutions
-- Initial launch of MTProxyMax with `telemt` Rust engine, interactive TUI, CLI, FakeTLS, master-slave replication (`rsync+SSH`), user tagging, templates, soft-delete archiving, and persistent traffic accounting.
+</details>
 
 ---
 

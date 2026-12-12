@@ -11,7 +11,7 @@ set -eo pipefail
 export LC_NUMERIC=C
 
 # ── Section 1: Initialization ────────────────────────────────
-VERSION="1.4.2-LTS"
+VERSION="1.5-LTS"
 SCRIPT_NAME="mtproxymax"
 INSTALL_DIR="${INSTALL_DIR:-/opt/mtproxymax}"
 CONFIG_DIR="${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}"
@@ -12093,7 +12093,7 @@ def cfg_env():
         "audit_log": Path(os.environ.get("MTPROXYMAX_AUDIT_LOG", str(install_dir / "audit.log"))),
         "token_file": Path(os.environ.get("MTPROXYMAX_WEBUI_TOKEN_FILE", str(install_dir / ".webui_token"))),
         "container": os.environ.get("MTPROXYMAX_CONTAINER_NAME", "mtproxymax"),
-        "version": os.environ.get("MTPROXYMAX_VERSION", "1.4.2-LTS"),
+        "version": os.environ.get("MTPROXYMAX_VERSION", "1.5-LTS"),
     }
 
 
