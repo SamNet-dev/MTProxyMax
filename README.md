@@ -16,6 +16,7 @@
     <a href="#-quick-start">Quick Start</a> &bull;
     <a href="#-features">Features</a> &bull;
     <a href="#-web-ui--self-service-portal">Web UI &amp; Portal</a> &bull;
+    <a href="#-telemt-web-proxy">Telemt WEB</a> &bull;
     <a href="#-comparison">Comparison</a> &bull;
     <a href="#-telegram-bot-27-commands">Telegram Bot</a> &bull;
     <a href="#-cli-reference">CLI Reference</a> &bull;
@@ -299,6 +300,67 @@ mtproxymax portal serve             # Start background HTTP server (stop with: p
 - **Client-side SHA-256 (HTTP & HTTPS safe):** Built with pure-JS SHA-256 so lookups work identically behind HTTPS domains or plain HTTP reverse proxies (`crypto.subtle` is not required).
 - **Direct link or secret pasting:** Users can paste either their `ee...` / `dd...` / `tg://webproxy` token or full `tg://proxy?server=...&secret=...` link, or open a prefilled URL via `#<token>`.
 - **Zero-downtime static hosting:** Point NGINX, Caddy, or Cloudflare Tunnel at `${PORTAL_WWW}` for zero-CPU static delivery.
+
+</details>
+
+---
+
+## 🌐 Telemt WEB Proxy
+
+### What Is Telemt WEB?
+
+**Telemt WEB** is an HTTP/HTTPS + WebSocket transport mode built into the upstream `telemt` Rust engine. Instead of connecting directly to raw MTProto TCP ports (`tg://proxy?...`), Telegram clients connect over standard HTTPS/WebSocket (`tg://webproxy?...`) through your existing web server or CDN reverse proxy (**NGINX**, **Caddy**, or **HAProxy**).
+
+In MTProxyMax, Telemt WEB is **100% opt-in**: classic MTProto setups stay completely untouched unless you enable or import a WEB endpoint.
+
+### Why Choose Telemt WEB Over Classic MTProto?
+
+| Feature | Classic MTProto (`tg://proxy`) | Telemt WEB (`tg://webproxy`) |
+|---|---|---|
+| **Port 443 Sharing** | Requires dedicated proxy port or FakeTLS trapdoor | Shares `443` natively alongside your real website on a path (e.g. `/telegram/web`) |
+| **TLS Fingerprint** | Emulated FakeTLS handshake to mimic an SNI domain | **Real TLS certificate** terminated cleanly by NGINX, Caddy, or HAProxy |
+| **Strict DPI / CDN Paths** | Can be blocked on networks that reject non-HTTP TCP streams | Travels as genuine HTTPS/WebSocket traffic behind your TLS frontend |
+| **User Lifecycle & Safety** | Native CLI, Telegram Bot, WebUI, Portal v2 | Full CLI, Telegram Bot (`Users → WEB`), WebUI, Portal v2 + SHA-256 verified rollback backups |
+
+### How to Enable & Use It
+
+#### Option A: Stage a Brand-New Telemt WEB Endpoint
+
+1. Open the interactive menu via **`mtproxymax menu` → `[w] WEB Proxy` → `Prepare a new WEB endpoint`**, or stage one from the CLI:
+   ```bash
+   sudo mtproxymax web prepare proxy.example.com PUBLIC_IP 127.0.0.1 127.0.0.1 http://127.0.0.1:18081 web-user --base-path /telegram/web
+   ```
+2. This creates a private candidate `config.toml`, `link.txt` (`tg://webproxy?...`), and validated reverse-proxy snippets without disturbing your live container.
+3. Add the generated snippet to your HTTPS frontend (below), validate your web server config, apply the candidate config, and restart Telemt cleanly.
+
+#### Option B: Adopt an Existing Telemt WEB Config
+
+If your `config.toml` already defines `[web]` or `[[web.vhosts]]`:
+```bash
+mtproxymax web status               # Inspect detected WEB endpoints, listeners, and users
+sudo mtproxymax web import          # Adopt safely via 3-way TOML merge (.web-import.json)
+```
+Once imported, MTProxyMax preserves your WEB listeners, routes, credentials, and permissions automatically across every future `config.toml` regeneration, backup, and server migration.
+
+#### Managing WEB Users
+
+```bash
+sudo mtproxymax web users                           # List imported Telemt WEB users
+sudo mtproxymax web add alice [domain]              # Provision a new WEB user
+sudo mtproxymax web setlimit alice quota 50G        # Enforce quota, max IPs, or expiry
+sudo mtproxymax web link alice                      # Print tg://webproxy connection link
+sudo mtproxymax web rotate alice                    # Rotate key (re-issues tg://webproxy link)
+sudo mtproxymax web disable alice                   # Suspend (or enable / remove)
+```
+WEB users are also visible in **Telegram Bot (`Users → 🌐 WEB`)**, **Admin Web UI (`mtproxymax webui`)**, **Portal v2**, `mtproxymax traffic`, and SHA-256 verified backups (`mtproxymax backup` / `restore`).
+
+<details>
+<summary><b>Reverse-Proxy Flags & TLS Frontend Setup (NGINX / Caddy / HAProxy)</b></summary>
+
+- **Carrier & Port Options:** `web prepare` defaults to `--carrier https` and root `/` path. Pass `--carrier websocket` for WebSocket transport or `--port <PORT>` to change the private Telemt HTTP listener port (keep it bound to `127.0.0.1` only).
+- **NGINX:** Include `nginx-http.conf` once inside `http {}` and `nginx-server.conf` inside the HTTPS `server {}` for your public domain (before broader regex locations). Validate with `nginx -t`.
+- **Caddy 2.8+:** Import `caddy-site.conf` inside your domain's HTTPS block and validate with `caddy validate --config /path/to/Caddyfile --adapter caddyfile`.
+- **HAProxy:** Insert `haproxy-frontend.cfg` in your HTTPS HTTP-mode frontend before catch-all rules and append `haproxy-backend.cfg` (keep `option forwardfor` disabled on this path so only the explicit header is forwarded). Validate with `haproxy -c -f /path/to/haproxy.cfg`.
 
 </details>
 
