@@ -5861,7 +5861,8 @@ run_clamp_mss() {
             if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
                 echo -e "     Status: ${GREEN}ENABLED${NC} (Active alignment on port ${PROXY_PORT})"
                 if command -v iptables >/dev/null 2>&1; then
-                    local _rule_cnt; _rule_cnt=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || echo 0)
+                    local _rule_cnt; _rule_cnt=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || true)
+                    [[ "${_rule_cnt:-0}" =~ ^[0-9]+$ ]] || _rule_cnt=0
                     echo -e "     Kernel Hooks: ${CYAN}${_rule_cnt} Netfilter rules active across FORWARD, OUTPUT & POSTROUTING${NC}"
                 fi
             else
@@ -6069,7 +6070,8 @@ run_dpi_inspect() {
     if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
         local mss_rules=0
         if command -v iptables >/dev/null 2>&1; then
-            mss_rules=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || echo 0)
+            mss_rules=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || true)
+            [[ "${mss_rules:-0}" =~ ^[0-9]+$ ]] || mss_rules=0
         fi
         if [ "$mss_rules" -gt 0 ] 2>/dev/null; then
             echo -e "${GREEN}ENABLED (${mss_rules} kernel hooks active)${NC}"
@@ -8024,11 +8026,12 @@ run_evacuate() {
         if command -v scp >/dev/null 2>&1; then
             mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null && chmod 700 "${INSTALL_DIR}/evacuation" 2>/dev/null || true
             local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
-            if [ ${#conf_files[@]} -gt 0 ]; then
-                (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) || true
-                chmod 600 "$evac_file" 2>/dev/null || true
+            if [ ${#conf_files[@]} -eq 0 ]; then
+                log_error "No configuration files found to evacuate."
+                return 1
             fi
-            scp -o StrictHostKeyChecking=no "$evac_file" "${target_user}@${target_ip}:/tmp/" || { log_error "SCP transfer failed."; return 1; }
+            (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) && chmod 600 "$evac_file" 2>/dev/null || { log_error "Failed to create evacuation archive."; return 1; }
+            scp -o StrictHostKeyChecking=accept-new "$evac_file" "${target_user}@${target_ip}:/tmp/" || { log_error "SCP transfer failed."; return 1; }
             log_success "Evacuation archive successfully transferred to ${target_ip}:/tmp/!"
         else
             log_error "SCP command not found. Please transfer ${INSTALL_DIR}/evacuation/ archive manually."
@@ -14114,7 +14117,8 @@ _lock_fd() {
 
 _save_traffic_locked() {
     local _tdir="${INSTALL_DIR}/relay_stats"
-    local _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
+    local _tmp
+    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
     chmod 600 "$_tmp"
     echo "${_cum_in}|${_cum_out}" > "$_tmp"
     mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; return 1; }
