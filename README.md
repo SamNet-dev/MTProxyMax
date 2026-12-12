@@ -14,11 +14,11 @@
   </p>
   <p align="center">
     <a href="#-quick-start">Quick Start</a> &bull;
-    <a href="#-features">Features</a> &bull;
     <a href="#-web-ui--self-service-portal">Web UI &amp; Portal</a> &bull;
     <a href="#-telemt-web-proxy">Telemt WEB</a> &bull;
-    <a href="#-comparison">Comparison</a> &bull;
+    <a href="#-features">Features</a> &bull;
     <a href="#-telegram-bot-27-commands">Telegram Bot</a> &bull;
+    <a href="#-comparison">Comparison</a> &bull;
     <a href="#-cli-reference">CLI Reference</a> &bull;
     <a href="#-changelog">Changelog</a> &bull;
     <a href="https://www.samnet.dev/learn/networking/mtproto-proxy-telegram/">Full Guide ↗</a>
@@ -87,6 +87,16 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SamNet-dev/MTProxyM
 
 The interactive wizard walks you through everything: port, domain, first user secret, and optional Telegram bot setup.
 
+### After Install
+
+```bash
+mtproxymax           # Open interactive TUI
+mtproxymax status    # Check proxy health
+```
+
+<details>
+<summary><b>📦 Manual Install</b></summary>
+
 ### Manual Install
 
 ```bash
@@ -95,12 +105,10 @@ chmod +x mtproxymax
 sudo ./mtproxymax install
 ```
 
-### After Install
+</details>
 
-```bash
-mtproxymax           # Open interactive TUI
-mtproxymax status    # Check proxy health
-```
+<details>
+<summary><b>🐳 Official Docker Image &amp; Registry</b></summary>
 
 ### 🐳 Official Docker Image & Registry
 
@@ -115,6 +123,11 @@ docker pull ghcr.io/samnet-dev/mtproxymax-telemt:latest
 - **Multi-Arch Support**: Runs natively on `x86_64` (AMD64) servers and `aarch64` (ARM64 / Raspberry Pi / Ampere Cloud) instances.
 - **Automated Container Orchestration**: During `mtproxymax install` or `mtproxymax start`, MTProxyMax automatically pulls `ghcr.io/samnet-dev/mtproxymax-telemt:latest` and manages it inside an isolated Docker container with host network permissions.
 - **Offline / Source Fallback**: If internet access to GHCR is restricted, MTProxyMax automatically compiles `telemt` from Rust source locally.
+
+</details>
+
+<details>
+<summary><b>⚡ Post-Install Performance &amp; Anti-DPI Setup Guide (Tradeoff Matrix)</b></summary>
 
 ### ⚡ Post-Install Performance & Anti-DPI Setup Guide
 
@@ -138,107 +151,7 @@ It is **ultra-easy (1-Click or 1-Line)**! All 13 advanced network, kernel, and a
 | **`mtproxymax tcp-fastpath on`**<br>*(TCP Fast-Path & SACK)* | Enables RFC-compliant TCP Window Scaling, Selective Acknowledgments (SACK), and automatic Path MTU Discovery (`tcp_mtu_probing=1`). | **Recommended for mobile users (4G/LTE/5G)** whose networks frequently change cell towers or suffer from variable MTU fragmentation. | **Zero overhead**, improves connection recovery after packet drops. |
 | **`mtproxymax cpu-tune on`**<br>*(Multi-Core IRQ Spreading)* | Distributes incoming encrypted network packets evenly across all available CPU cores using Linux Receive Packet Steering (RPS/RFS). | **Recommended for multi-core servers (2+ cores)** serving >500 concurrent users. Eliminates single-core bottlenecks under heavy traffic loads. | **Optimizes CPU utilization** across cores. Automatically skipped safely on single-core or LXC containers. |
 
----
-
-## ✨ Features
-
-### 🛡️ FakeTLS V2 & Advanced Anti-DPI Defenses
-
-Your proxy traffic looks identical to normal HTTPS traffic. The **Fake TLS V2** engine mirrors real TLS 1.3 sessions — per-domain profiles, real cipher suites, dynamic certificate lengths, and realistic record fragmentation.
-
-- **Multi-Domain SNI Pool (`tls_domains`):** Rotate between multiple high-reputation cover domains (e.g., `cloudflare.com,www.microsoft.com,www.google.com`) within the same proxy engine instance to evade single-domain DPI throttling and SNI blacklisting (`mtproxymax domain-pool <domains>`).
-- **Kernel SYN Shield:** Built-in iptables/nftables rate limiter (`conntrack` + `recent` module) that tarpits aggressive DPI active scanners (>15 SYN packets in 5 seconds per IP) before they reach the application layer (`mtproxymax syn-shield on`).
-- **Anti-DPI Packet Padding Shield (`mtproxymax shield on`):** Randomizes TCP MSS clamping (`1360`) and scrubs FakeTLS packet size distributions to defeat GFW, TSPU, and TIC heuristic analysis.
-- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Active scanner trapdoor that seamlessly forwards non-MTProto HTTP GETs and invalid TLS handshakes directly to a fallback website (e.g., `https://cloudflare.com`) instead of closing or resetting the TCP socket.
-- **Stealth Presets (`normal` vs `ultra`):** Hot-swappable anti-replay hardening (`mtproxymax stealth ultra`). `ultra` tightens the replay window to 180 seconds, expands the nonce cache to 131,072 entries, and drops unknown SNI probes immediately.
-- **TCP MSS Clamping:** Prevents MTU black hole drops and packet fragmentation by aligning kernel TCP Maximum Segment Size `--clamp-mss-to-pmtu` (`mtproxymax clamp-mss on`).
-- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
-- **Multi-Port Listener Pool:** Listen on multiple fallback TCP ports simultaneously (e.g., 443, 8443, 2053) using automated kernel NAT redirection without spawning extra container instances (`mtproxymax port-pool add <port>`).
-
----
-
-### 🔬 Active DPI Forensics & Self-Healing Cover Watchdog
-
-- **DPI Readiness Inspector (`mtproxymax dpi-inspect`):** Runs an automated 5-point heuristic network forensic scan (cover domain reachability, certificate length parity, kernel SYN shield state, engine replay hardening preset, and TCP MSS clamping state) to assign your server a live **Anti-DPI Hardening Score out of 100**.
-- **Automated Cover Watchdog (`mtproxymax cover-watchdog auto`):** A self-healing background daemon. If state firewalls or ISP censors block or throttle your primary cover domain (returning HTTP 5xx or connection timeouts), the watchdog automatically rotates to the next available backup domain in your pool and reloads the proxy engine.
-
----
-
-### 🚨 Emergency Panic Lockdown Switch
-
-Instantly harden server posture under active censorship or DDoS attacks:
-```bash
-mtproxymax lockdown on
-```
-Activating lockdown instantly engages the **Kernel SYN Shield**, activates **Ultra-Stealth** conntrack hardening, enforces **TCP MSS Clamping**, and sends a priority broadcast alert to your Telegram administrator bot chat. You can also toggle lockdown remotely from Telegram via `/mp_lockdown on`.
-
----
-
-### 🏎️ Per-IP Bandwidth Shaping (QoS) & Quota Intelligence
-
-- **Kernel Traffic Shaping (`mtproxymax qos set <mbps>`):** Uses Linux `tc` (Traffic Control) hierarchical token buckets and kernel firewall hashlimits to enforce strict per-IP speed limits (e.g., 5 Mbps per IP), preventing single users from saturating server uplink bandwidth.
-- **Off-Peak Happy Hours (`mtproxymax happy-hours set 02:00-08:00`):** Define unmetered schedule windows. Any traffic consumed during Happy Hours completely bypasses user monthly bandwidth quota depletion.
-- **Proactive Expiry Notifications (`mtproxymax notify-expiry`):** Scans active user accounts and dispatches automated direct Telegram reminder alerts 7 days, 3 days, and 24 hours prior to subscription expiration.
-- **Abnormal Bandwidth Watchdog (`mtproxymax abuse-watch`):** Monitors rolling 24-hour traffic consumption and flags suspicious accounts exceeding 50GB/day.
-
----
-
-### 🌐 DevOps Clustering & Load Balancing Export
-
-- **Layer-4 Load Balancer Exporter (`mtproxymax export-lb [haproxy|nginx]`):** Generates production-ready HAProxy (`haproxy.cfg`) and Nginx Stream (`nginx.conf`) configuration snippets configured with TCP pass-through and PROXY Protocol v2 headers.
-- **Cloudflare Dynamic DNS (`mtproxymax ddns set <token> <zone_id> <record>`):** Automatically detects server public IP changes and updates Cloudflare DNS A records via API v4 (`mtproxymax ddns run`).
-- **Forensic Diagnostics Dump (`mtproxymax diag-dump`):** Bundles kernel networking state, routing tables, active iptables rules, container inspect logs, and a redacted settings archive into a clean `.tar.gz` diagnostic package.
-- **Configuration Snapshots (`mtproxymax snapshot create <name>`):** Creates self-contained point-in-time tarball snapshots of all proxy settings, secrets, upstreams, domain pools, and geoblocks with one-click restoration (`mtproxymax snapshot restore <name>`).
-
----
-
-### ⚡ Operations, Briefings & Onboarding Suite
-
-- **Direct Telegram Cloud Backups (`mtproxymax backup send-tg`):** Pushes your latest server backup archive (`.tar.gz`) directly to your Telegram bot admin chat as a file attachment, ensuring offsite disaster recovery even if your VPS disk fails.
-- **Morning Executive Briefing (`mtproxymax daily-report on 08:00`):** Schedules an automated morning summary message detailing 24h traffic volume, active user counts, SYN shield interceptions, and expiring subscriptions.
-- **SSH Intrusion Shield (`mtproxymax ssh-shield on`):** Configures fail2ban kernel jails tuned specifically for MTProto proxy servers, automatically banning IP addresses attempting SSH password brute-force attacks.
-- **Network Quality Grade (`mtproxymax net-grade`):** Benchmarks DNS ping timers and TCP reachability against Telegram Datacenters (DC1–DC5) to calculate an instant server quality grade (`A+`, `A`, `B`, `C/D`).
-- **Smart User Onboarding Wizard (`mtproxymax onboard <label>`):** Step-by-step interactive command automating user creation, device tier assignment, monthly data quotas, expiry windows, and Telegram QR link generation.
-
----
-
-### 🚀 Performance, Diagnostics & Self-Healing Suite
-
-- **Linux Kernel TCP BBR & Fast Open Booster (`mtproxymax tcp-boost on`):** Activates Google's TCP BBR congestion control algorithm and TCP Fast Open (`tfo=3`), doubling transfer speeds and eliminating packet-loss bottlenecks on international routes.
-- **Dead Mobile Socket Keep-Alive Reaper (`mtproxymax tcp-clean on`):** Configures aggressive low-latency kernel keep-alive timers (`keepalive_time=300`, `intvl=15`), automatically detecting and purging orphaned mobile 4G/LTE sockets within 45 seconds.
-- **Ultra-Low Latency Kernel Socket Booster (`mtproxymax socket-boost on`):** Expands listen backlog queues (`somaxconn=65535`) and optimizes buffer limits (`notsent_lowat=16384`) to eliminate packet bloat and reduce TCP handshake delays under burst concurrency.
-- **Dynamic FakeTLS Record Padding & Jitter (`mtproxymax tls-pad auto`):** Randomizes certificate payload lengths between 1500 and 3800 bytes dynamically during periodic maintenance cycles, evading AI/ML statistical packet size analysis.
-- **Active Probe Honeypot & Decoy Protection (`mtproxymax honeypot on`):** Engages kernel redirection posture so active censorship crawler bots without a valid MTProto secret are cleanly routed to your decoy cover domain.
-- **Subscription Leak & Account Sharing Scanner (`mtproxymax leak-scan 3`):** Scans active connection tables to identify and flag subscription keys connecting from more than 3 distinct IP subnets simultaneously.
-- **TLS Cover Domain Health & Verifier (`mtproxymax cert-check <domain>`):** Performs a deep SSL/TLS inspection of your FakeTLS cover domain (`PROXY_DOMAIN`), verifying HTTP status codes, expiration dates, and issuer chains to prevent ISP blocking.
-- **One-Line VPS Cloner & Replication Bundle (`mtproxymax clone-link` / `bootstrap`):** Compresses your upstreams, tuning profiles, ad-tag, and templates into a secure Base64 string and outputs a single one-line command (`mtproxymax bootstrap <base64>`) that mirrors your server onto any new node in 5 seconds.
-- **Emergency RAM & Socket Auto-Healer (`mtproxymax heal` / `auto-heal on`):** Reclaims dead OS pagecache, prunes orphaned `TIME_WAIT` sockets, and expands Netfilter conntrack headroom (`nf_conntrack_max=262144`) with **zero disruption to active proxy users**.
-- **TCP Fast-Path Window Scaling & MTU Probing (`mtproxymax tcp-fastpath on`):** Enables RFC-compliant TCP window scaling, Selective Acknowledgments (SACK), and automatic Path MTU discovery to maximize throughput on variable-MTU international links.
-- **Dynamic RAM Auto-Tuning (`mtproxymax ram-tune auto`):** Inspects total server physical memory and auto-calculates safe TCP read/write buffer ceilings and kernel `min_free_kbytes` thresholds, preventing OOM crashes on small VPS while unlocking full throughput on large servers.
-- **Multi-Core IRQ Packet Spreading (`mtproxymax cpu-tune on`):** Distributes incoming encrypted packet processing across all available CPU cores via Linux Receive Packet Steering (RPS/RFS), with automatic containerization fallback detection for LXC/OpenVZ environments.
-- **TCP BBRv3 Congestion Control & ECN Auto-Tuning (`mtproxymax bbr on`):** Activates Google's TCP BBRv3 congestion control (`bbr`), Fair Queueing (`fq`), Explicit Congestion Notification (`tcp_ecn=1`), and 16MB buffer expansion with container-resilient sysctl persistence.
-- **Anti-DPI Packet Padding & Fingerprint Scrubbing (`mtproxymax shield on`):** Randomizes TCP MSS clamping (`1360`) across FORWARD, OUTPUT, and POSTROUTING chains while scrubbing FakeTLS packet size distributions to defeat GFW, TSPU, and TIC DPI heuristics.
-- **Reverse-Proxy Cover Shield & Active Probe Defense (`mtproxymax cover-shield on`):** Engages an active scanner trapdoor that seamlessly forwards non-MTProto HTTP GET requests and invalid TLS handshakes directly to a fallback website (e.g., `https://cloudflare.com`) without resetting the TCP socket.
-
----
-
-### 🏢 Enterprise Commercial Suite (Vouchers, RBAC & Status Portal)
-
-- **Commercial Voucher & Gift Code System (`mtproxymax voucher [create|list|revoke|redeem]`):** Monetize or distribute proxy access cleanly without requiring manual administrator intervention for each user.
-  - Generates secure batch voucher codes formatted as `MTP-XXXX-XXXX` with customizable data quotas (e.g., `10G`, `50G`, `0` for unlimited) and validity durations (e.g., `30` days).
-  - Vouchers are tracked in `${INSTALL_DIR}/vouchers.conf` with full audit metadata (`ACTIVE`, `REDEEMED`, `REVOKED`, creation timestamp, and redemption account label).
-  - Users or resellers can redeem vouchers locally via `mtproxymax voucher redeem <code> [label]` or remotely via Telegram bot command `/redeem <code>`, instantly provisioning a dedicated proxy secret with exact quota and device ceilings enforced.
-- **Role-Based Access Control (`mtproxymax admin [add|remove|list]`):** Multi-tier administrative access governance for your Telegram management bot.
-  - Configures role hierarchies stored in `${INSTALL_DIR}/admins.conf`:
-    - **`superadmin`**: Full access to all 21 administrative commands, including destructive engine restarts (`/mp_restart`), emergency lockdowns (`/mp_lockdown`), bot removals (`/mp_remove`), and self-updates (`/mp_update`).
-    - **`reseller`**: Delegated commercial management rights restricted to voucher redemption (`/redeem`), voucher batch generation (`/mp_voucher create <cnt> <qta> <dys>`), and voucher inventory auditing (`/mp_voucher list`). Destructive engine commands are automatically blocked with security violation logging.
-    - **Any other value** is treated as a misconfiguration and refused rather than granted access, so a typo in `admins.conf` fails closed.
-- **Decoupled Self-Service Status Portal v2 (`mtproxymax portal [enable|disable|port|generate|serve|stop|status]`):** Lightweight, token-hashed static web dashboard designed for client self-service without leaking the subscriber list.
-  - Generates `${PORTAL_WWW}/index.html` with pure-JS client-side SHA-256 token hashing (works over both HTTP and HTTPS), `meta.json`, and individual `u/<sha256>.json` records (no cleartext `data.json` roster dump or directory index).
-  - Supports both MTProto secrets (`ee`/`dd`) and Telemt WEB users (`tg://webproxy`), full-link pasting (`tg://proxy?...` / `tg://webproxy?...`), `#<token>` prefill, Enter-to-submit, live quota progress bars, and local QR codes (when `qrencode` is installed).
-  - Can be managed via built-in PID-tracked server (`mtproxymax portal serve` / `stop`) or hosted statically behind NGINX/Caddy/HAProxy.
-- **Token-Protected Admin Web UI (`mtproxymax webui [start|stop|status|token [--rotate]]`):** Self-contained Python 3 HTTP admin console bound to `127.0.0.1:8440` by default (opt-in `--bind`) and authenticated with a `0600` 64-hex token (`X-MTProxyMax-Token`).
-  - Displays live telemetry, unified MTProto + Telemt WEB user tables with search and quota bars, user provisioning/enable/disable/rotate/remove actions, WEB listener status, audit logs, and HTML/CSV report exports.
+</details>
 
 ---
 
@@ -366,6 +279,45 @@ WEB users are also visible in **Telegram Bot (`Users → 🌐 WEB`)**, **Admin W
 
 ---
 
+## ✨ Features
+
+MTProxyMax ships with full anti-DPI defenses, multi-user governance, enterprise clustering, diagnostics, and encrypted backups. Expand any category below:
+
+<details>
+<summary><b>🛡️ Anti-DPI, FakeTLS V2, Scanner Shield &amp; Censorship Emergency Playbook</b></summary>
+
+### 🛡️ FakeTLS V2 & Advanced Anti-DPI Defenses
+
+Your proxy traffic looks identical to normal HTTPS traffic. The **Fake TLS V2** engine mirrors real TLS 1.3 sessions — per-domain profiles, real cipher suites, dynamic certificate lengths, and realistic record fragmentation.
+
+- **Multi-Domain SNI Pool (`tls_domains`):** Rotate between multiple high-reputation cover domains (e.g., `cloudflare.com,www.microsoft.com,www.google.com`) within the same proxy engine instance to evade single-domain DPI throttling and SNI blacklisting (`mtproxymax domain-pool <domains>`).
+- **Kernel SYN Shield:** Built-in iptables/nftables rate limiter (`conntrack` + `recent` module) that tarpits aggressive DPI active scanners (>15 SYN packets in 5 seconds per IP) before they reach the application layer (`mtproxymax syn-shield on`).
+- **Anti-DPI Packet Padding Shield (`mtproxymax shield on`):** Randomizes TCP MSS clamping (`1360`) and scrubs FakeTLS packet size distributions to defeat GFW, TSPU, and TIC heuristic analysis.
+- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Active scanner trapdoor that seamlessly forwards non-MTProto HTTP GETs and invalid TLS handshakes directly to a fallback website (e.g., `https://cloudflare.com`) instead of closing or resetting the TCP socket.
+- **Stealth Presets (`normal` vs `ultra`):** Hot-swappable anti-replay hardening (`mtproxymax stealth ultra`). `ultra` tightens the replay window to 180 seconds, expands the nonce cache to 131,072 entries, and drops unknown SNI probes immediately.
+- **TCP MSS Clamping:** Prevents MTU black hole drops and packet fragmentation by aligning kernel TCP Maximum Segment Size `--clamp-mss-to-pmtu` (`mtproxymax clamp-mss on`).
+- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
+- **Multi-Port Listener Pool:** Listen on multiple fallback TCP ports simultaneously (e.g., 443, 8443, 2053) using automated kernel NAT redirection without spawning extra container instances (`mtproxymax port-pool add <port>`).
+
+---
+
+### 🔬 Active DPI Forensics & Self-Healing Cover Watchdog
+
+- **DPI Readiness Inspector (`mtproxymax dpi-inspect`):** Runs an automated 5-point heuristic network forensic scan (cover domain reachability, certificate length parity, kernel SYN shield state, engine replay hardening preset, and TCP MSS clamping state) to assign your server a live **Anti-DPI Hardening Score out of 100**.
+- **Automated Cover Watchdog (`mtproxymax cover-watchdog auto`):** A self-healing background daemon. If state firewalls or ISP censors block or throttle your primary cover domain (returning HTTP 5xx or connection timeouts), the watchdog automatically rotates to the next available backup domain in your pool and reloads the proxy engine.
+
+---
+
+### 🚨 Emergency Panic Lockdown Switch
+
+Instantly harden server posture under active censorship or DDoS attacks:
+```bash
+mtproxymax lockdown on
+```
+Activating lockdown instantly engages the **Kernel SYN Shield**, activates **Ultra-Stealth** conntrack hardening, enforces **TCP MSS Clamping**, and sends a priority broadcast alert to your Telegram administrator bot chat. You can also toggle lockdown remotely from Telegram via `/mp_lockdown on`.
+
+---
+
 ### 🛡️ Automated Hostile Threat Scanner Shield
 
 - **Proactive Shodan & Censys Threat Blocking (`mtproxymax scanner-shield [enable|disable|update|status]`):** Protects your proxy server from automated Internet-wide discovery engines and hostile security scanners.
@@ -382,36 +334,6 @@ WEB users are also visible in **Telegram Bot (`Users → 🌐 WEB`)**, **Admin W
 - **Country Geo-Fencing (`mtproxymax geofence [add|remove|list]`):** High-speed CIDR country-level firewall blocking or allowing specific nation-state subnets via automated Cloudflare/GeoIP feeds.
 - **Network Resilience Chaos Engineering (`mtproxymax chaos-test [latency|packet-loss|disconnect]`):** Simulates high latency, packet loss, or abrupt socket drops using Linux `tc netem` to verify client reconnect resilience and failover behavior.
 - **IP Reputation & Clean-Score Inspector (`mtproxymax ip-score [ip|self]`):** Checks server public IP against global blacklists (Spamhaus, AbuseIPDB, Russian/Iranian censorship blocks) to calculate an instant clean score.
-
----
-
-### 👥 Advanced User & Quota Governance Suite
-
-- **Shared Quota Pools (`mtproxymax pool [create|add|remove|list]`):** Group multiple member accounts under a single shared bandwidth ceiling (e.g. 100GB shared among a 5-person team). When the pool limit is reached, all member links are automatically paused without spamming alerts.
-- **Dynamic Calendar Quota Scheduling (`mtproxymax calendar [weekend|holiday|status]`):** Provide unmetered free data passes on weekends or major holidays (with automatic +5GB Holiday Airdrop integration into traffic calculations).
-- **Custom Expiry Action Policies (`mtproxymax expire-action [disable|delete|archive]`):** Define automated lifecycle policies for expired accounts — choose between temporary disablement, soft-deletion to archive, or permanent purging.
-- **Real-Time Interactive Leaderboard (`mtproxymax top-users [traffic|conns|speed]`):** Live ASCII ranking display identifying top bandwidth consumers, most active concurrent connections, and highest real-time transfer rates.
-- **Automated High-Velocity Traffic Alerts (`mtproxymax traffic-alert [set|clear|status]`):** Monitors rolling transfer speeds and dispatches instant warnings when a single account exceeds configurable burst thresholds (e.g. >10GB/hour).
-
----
-
-### 🚀 Enterprise DevOps & Multi-Server Automation Suite
-
-- **1-Click Emergency Server Evacuation (`mtproxymax evacuate [ip|bundle]`):** Instantly packs all secrets, pools, and configuration files into an encrypted portable archive and transfers it via SSH/rsync to a standby backup server in under 5 seconds.
-- **Multi-Channel Enterprise Webhook Dispatcher (`mtproxymax webhook [add|remove|list|test]`):** Sends RFC-compliant, markdown-stripped, escaped JSON event notifications to Discord, Slack, Mattermost, or DingTalk when lockdowns, failovers, or quota breaches occur.
-- **Printable QR Code Onboarding Sheets (`mtproxymax qr-sheet [export|pdf]`):** Generates a styled, printable HTML/PDF catalog of user QR codes and connection instructions for physical distribution or corporate onboarding.
-- **Executive Monthly Audit Reports (`mtproxymax export-report [csv|html|json]`):** Produces comprehensive compliance and billing reports summarizing monthly bandwidth usage, active users, and system uptime.
-- **Telegram Datacenter Route Optimizer (`mtproxymax dc-optimize [dc1-dc5|auto]`):** Actively probes TCP handshake timers to Telegram DCs (DC1–DC5) and tunes kernel routing tables and MSS clamping for optimal regional routing.
-
----
-
-### 🩺 Diagnostic, Resiliency & TUI Dashboard Suite
-
-- **Interactive Live Telemetry Dashboard (`mtproxymax live-diag`):** Real-time ASCII dashboard displaying rolling traffic graphs, CPU/RAM usage, active connection counts, and SYN shield tarpit interceptions.
-- **Autonomous SNI Cover Domain Hunter (`mtproxymax auto-sni [on|off|status]`):** Automatically scans and benchmarks high-reputation TLS cover domains in your region to replace blocked SNIs without human intervention.
-- **Autonomous Upstream Failover Watchdog (`mtproxymax failover [on|off|status]`):** Monitors upstream proxy health every minute and automatically switches upstreams or rotates backend IPs after 3 consecutive ping failures.
-- **TLS Certificate Fingerprint Randomizer (`mtproxymax cert-shield [on|off|status]`):** Dynamically mutates TLS extension ordering, ALPN banners, and record padding intervals every 12 hours to evade statistical AI/ML packet inspection.
-- **Customizable TUI Color Themes (`mtproxymax tui-theme [dark|matrix|cyan|classic]`):** Choose your preferred ASCII interface aesthetic — Cyberpunk Matrix Green, Electric Cyan, Dark Mode, or Classic Retro.
 
 ---
 
@@ -435,7 +357,62 @@ If users report sudden connection drops or severe DPI throttling during internet
    mtproxymax qos set 5
    ```
 
+</details>
+
+<details>
+<summary><b>🏢 Enterprise Commercial Suite (Vouchers, RBAC), QoS Shaping &amp; Quota Pools</b></summary>
+
+### 🏎️ Per-IP Bandwidth Shaping (QoS) & Quota Intelligence
+
+- **Kernel Traffic Shaping (`mtproxymax qos set <mbps>`):** Uses Linux `tc` (Traffic Control) hierarchical token buckets and kernel firewall hashlimits to enforce strict per-IP speed limits (e.g., 5 Mbps per IP), preventing single users from saturating server uplink bandwidth.
+- **Off-Peak Happy Hours (`mtproxymax happy-hours set 02:00-08:00`):** Define unmetered schedule windows. Any traffic consumed during Happy Hours completely bypasses user monthly bandwidth quota depletion.
+- **Proactive Expiry Notifications (`mtproxymax notify-expiry`):** Scans active user accounts and dispatches automated direct Telegram reminder alerts 7 days, 3 days, and 24 hours prior to subscription expiration.
+- **Abnormal Bandwidth Watchdog (`mtproxymax abuse-watch`):** Monitors rolling 24-hour traffic consumption and flags suspicious accounts exceeding 50GB/day.
+
 ---
+
+### 🏢 Enterprise Commercial Suite (Vouchers, RBAC & Status Portal)
+
+- **Commercial Voucher & Gift Code System (`mtproxymax voucher [create|list|revoke|redeem]`):** Monetize or distribute proxy access cleanly without requiring manual administrator intervention for each user.
+  - Generates secure batch voucher codes formatted as `MTP-XXXX-XXXX` with customizable data quotas (e.g., `10G`, `50G`, `0` for unlimited) and validity durations (e.g., `30` days).
+  - Vouchers are tracked in `${INSTALL_DIR}/vouchers.conf` with full audit metadata (`ACTIVE`, `REDEEMED`, `REVOKED`, creation timestamp, and redemption account label).
+  - Users or resellers can redeem vouchers locally via `mtproxymax voucher redeem <code> [label]` or remotely via Telegram bot command `/redeem <code>`, instantly provisioning a dedicated proxy secret with exact quota and device ceilings enforced.
+- **Role-Based Access Control (`mtproxymax admin [add|remove|list]`):** Multi-tier administrative access governance for your Telegram management bot.
+  - Configures role hierarchies stored in `${INSTALL_DIR}/admins.conf`:
+    - **`superadmin`**: Full access to all 21 administrative commands, including destructive engine restarts (`/mp_restart`), emergency lockdowns (`/mp_lockdown`), bot removals (`/mp_remove`), and self-updates (`/mp_update`).
+    - **`reseller`**: Delegated commercial management rights restricted to voucher redemption (`/redeem`), voucher batch generation (`/mp_voucher create <cnt> <qta> <dys>`), and voucher inventory auditing (`/mp_voucher list`). Destructive engine commands are automatically blocked with security violation logging.
+    - **Any other value** is treated as a misconfiguration and refused rather than granted access, so a typo in `admins.conf` fails closed.
+- **Decoupled Self-Service Status Portal v2 (`mtproxymax portal [enable|disable|port|generate|serve|stop|status]`):** Lightweight, token-hashed static web dashboard designed for client self-service without leaking the subscriber list.
+  - Generates `${PORTAL_WWW}/index.html` with pure-JS client-side SHA-256 token hashing (works over both HTTP and HTTPS), `meta.json`, and individual `u/<sha256>.json` records (no cleartext `data.json` roster dump or directory index).
+  - Supports both MTProto secrets (`ee`/`dd`) and Telemt WEB users (`tg://webproxy`), full-link pasting (`tg://proxy?...` / `tg://webproxy?...`), `#<token>` prefill, Enter-to-submit, live quota progress bars, and local QR codes (when `qrencode` is installed).
+  - Can be managed via built-in PID-tracked server (`mtproxymax portal serve` / `stop`) or hosted statically behind NGINX/Caddy/HAProxy.
+- **Token-Protected Admin Web UI (`mtproxymax webui [start|stop|status|token [--rotate]]`):** Self-contained Python 3 HTTP admin console bound to `127.0.0.1:8440` by default (opt-in `--bind`) and authenticated with a `0600` 64-hex token (`X-MTProxyMax-Token`).
+  - Displays live telemetry, unified MTProto + Telemt WEB user tables with search and quota bars, user provisioning/enable/disable/rotate/remove actions, WEB listener status, audit logs, and HTML/CSV report exports.
+
+---
+
+### 👥 Advanced User & Quota Governance Suite
+
+- **Shared Quota Pools (`mtproxymax pool [create|add|remove|list]`):** Group multiple member accounts under a single shared bandwidth ceiling (e.g. 100GB shared among a 5-person team). When the pool limit is reached, all member links are automatically paused without spamming alerts.
+- **Dynamic Calendar Quota Scheduling (`mtproxymax calendar [weekend|holiday|status]`):** Provide unmetered free data passes on weekends or major holidays (with automatic +5GB Holiday Airdrop integration into traffic calculations).
+- **Custom Expiry Action Policies (`mtproxymax expire-action [disable|delete|archive]`):** Define automated lifecycle policies for expired accounts — choose between temporary disablement, soft-deletion to archive, or permanent purging.
+- **Real-Time Interactive Leaderboard (`mtproxymax top-users [traffic|conns|speed]`):** Live ASCII ranking display identifying top bandwidth consumers, most active concurrent connections, and highest real-time transfer rates.
+- **Automated High-Velocity Traffic Alerts (`mtproxymax traffic-alert [set|clear|status]`):** Monitors rolling transfer speeds and dispatches instant warnings when a single account exceeds configurable burst thresholds (e.g. >10GB/hour).
+
+---
+
+### ⚡ Operations, Briefings & Onboarding Suite
+
+- **Direct Telegram Cloud Backups (`mtproxymax backup send-tg`):** Pushes your latest server backup archive (`.tar.gz`) directly to your Telegram bot admin chat as a file attachment, ensuring offsite disaster recovery even if your VPS disk fails.
+- **Morning Executive Briefing (`mtproxymax daily-report on 08:00`):** Schedules an automated morning summary message detailing 24h traffic volume, active user counts, SYN shield interceptions, and expiring subscriptions.
+- **SSH Intrusion Shield (`mtproxymax ssh-shield on`):** Configures fail2ban kernel jails tuned specifically for MTProto proxy servers, automatically banning IP addresses attempting SSH password brute-force attacks.
+- **Network Quality Grade (`mtproxymax net-grade`):** Benchmarks DNS ping timers and TCP reachability against Telegram Datacenters (DC1–DC5) to calculate an instant server quality grade (`A+`, `A`, `B`, `C/D`).
+- **Smart User Onboarding Wizard (`mtproxymax onboard <label>`):** Step-by-step interactive command automating user creation, device tier assignment, monthly data quotas, expiry windows, and Telegram QR link generation.
+
+</details>
+
+<details>
+<summary><b>👥 Multi-User Secrets, Access Control, Recipes, Bulk Ops, Ad-Tags &amp; Auto-Rotate</b></summary>
 
 ### 👥 Multi-User Secret Management
 
@@ -471,8 +448,7 @@ mtproxymax secret setlimits alice 100 5 10G 2026-12-31
 
 ### 📋 User Management Recipes
 
-<details>
-<summary><b>Limit Devices Per User (Recommended)</b></summary>
+#### Limit Devices Per User (Recommended)
 
 ```bash
 mtproxymax secret setlimit alice conns 5    # Single device (~3 conns per device, with headroom)
@@ -481,10 +457,7 @@ mtproxymax secret setlimit family conns 15  # Family — up to 5 devices
 
 Each Telegram app opens ~3 TCP connections. Setting `conns 5` allows one device with headroom. If someone shares their link, the second device will hit the limit.
 
-</details>
-
-<details>
-<summary><b>Device Limit Tiers</b></summary>
+#### Device Limit Tiers
 
 | Scenario | `conns` | `ips` (optional) |
 |----------|---------|-------------------|
@@ -496,10 +469,7 @@ Each Telegram app opens ~3 TCP connections. Setting `conns 5` allows one device 
 
 > Set `ips` slightly higher than `conns` to allow for mobile roaming (cell tower switches temporarily show 2 IPs for 1 device).
 
-</details>
-
-<details>
-<summary><b>Time-Limited Sharing Link</b></summary>
+#### Time-Limited Sharing Link
 
 ```bash
 mtproxymax secret add shared-link
@@ -508,10 +478,7 @@ mtproxymax secret setlimits shared-link 50 30 10G 2026-06-01
 
 When the expiry date hits, the link stops working automatically.
 
-</details>
-
-<details>
-<summary><b>Per-Person Keys (Recommended)</b></summary>
+#### Per-Person Keys (Recommended)
 
 ```bash
 mtproxymax secret add alice
@@ -524,10 +491,7 @@ mtproxymax secret setlimit bob conns 5     # 1 device
 mtproxymax secret setlimit charlie conns 15 # ~5 devices
 ```
 
-</details>
-
-<details>
-<summary><b>Disable, Rotate, Remove</b></summary>
+#### Disable, Rotate, Remove
 
 ```bash
 mtproxymax secret disable bob    # Temporarily cut off
@@ -538,149 +502,132 @@ mtproxymax secret rotate alice   # New key, old link dies instantly
 mtproxymax secret remove bob     # Permanent removal
 ```
 
-</details>
+---
+
+### 📦 Bulk Operations & Search
+
+Managing many users? These commands scale to hundreds of secrets:
+
+```bash
+mtproxymax secret info <label>              # Full view of one user
+mtproxymax secret search <query>            # Find by label or notes
+mtproxymax secret top [traffic|conns]       # Top 5 users right now
+mtproxymax secret sort [traffic|conns|date|name]  # Reorder list
+mtproxymax secret stats                     # Compact overview: traffic/quota/expiry %
+mtproxymax secret generate-links [txt|html] # Bulk export all links (HTML includes QR codes)
+mtproxymax secret export > backup.csv       # Export to CSV
+mtproxymax secret import backup.csv         # Import from CSV
+mtproxymax secret archive <label>           # Soft-delete (restorable)
+mtproxymax secret unarchive <label>         # Restore from archive
+mtproxymax secret clone <src> <new>         # Duplicate with all limits
+mtproxymax secret bulk-extend <days>        # Extend all expiry dates
+mtproxymax secret disable-expired           # Auto-disable all expired secrets
+mtproxymax secret purge-disabled            # Permanently purge disabled/expired secrets
+mtproxymax secret sub                       # Generate Base64 subscription link feed
+mtproxymax secret export-json               # Export user database formatted as JSON
+mtproxymax secret rename-prefix <old> <new> # Bulk rename labels matching prefix
+mtproxymax secret adtag <label> <tag|clear> # Set per-secret Telegram promotion ad-tag
+```
 
 ---
 
-### 🤖 Telegram Bot (27 Commands)
-
-Full proxy management from your phone. Setup takes 60 seconds:
+### 💰 Ad-Tag Monetization
 
 ```bash
-mtproxymax telegram setup
+mtproxymax adtag set <hex_from_MTProxyBot>
 ```
 
-The bot registers its commands with Telegram, so tapping the **`/` menu button** in
-the chat lists everything you are allowed to run — no need to memorise them. The
-menu is scoped to your role: everyone sees the public self-service commands, admins
-see the Admin Control Plane, and superadmins additionally see `/mp_remove`,
-`/mp_restart`, `/mp_update` and `/mp_lockdown`. The list is re-synced whenever the
-bot service starts; to refresh it by hand use:
+Get your ad-tag from [@MTProxyBot](https://t.me/MTProxyBot). Users see a pinned channel — you earn from the proxy.
+
+---
+
+### 📣 Per-Secret Telegram AdTags (`@MTProxybot`)
+
+Host multiple communities or customers on a single server without running separate instances or ports. Assign unique 32-hex character promotion channel tags (`ad_tag` from `@MTProxybot`) to individual proxy secrets while keeping a global fallback tag for others:
 
 ```bash
-mtproxymax telegram sync-commands
+mtproxymax secret adtag alice 0123456789abcdef0123456789abcdef  # Assign custom promotion tag
+mtproxymax secret adtag bob clear                               # Revert to global default tag
 ```
 
-**Public self-service** — every user, including ones with no admin role:
+Also available in **TUI: Secrets > [b] Set/clear per-secret AdTag**.
 
-| Command | Description |
-|---------|-------------|
-| `/start` | Self-service onboarding |
-| `/my_status <label>` | Your data quota and expiry |
-| `/redeem <code> [label]` | Redeem a voucher |
-| `/voucher <code> [label]` | Alias for `/redeem` |
-| `/support <message>` | Send a ticket to the admins |
+---
 
-**Admin Control Plane** (`admin` and above):
-| Command | Description |
-|---------|-------------|
-| `/mp_status` | Proxy status, uptime, connections |
-| `/mp_secrets` | List all users with active connections |
-| `/mp_link` | Get proxy details + QR code image |
-| `/mp_add <label>` | Add new user |
-| `/mp_rotate <label>` | Generate new key for user |
-| `/mp_enable <label>` | Re-enable disabled user |
-| `/mp_disable <label>` | Temporarily disable user |
-| `/mp_limits` | Show all user limits |
-| `/mp_setlimit` | Set user limits |
-| `/mp_traffic` | Per-user traffic breakdown |
-| `/mp_upstreams` | List proxy chains |
-| `/mp_health` | Run diagnostics |
-| `/mp_digest` | View live executive health, posture, and traffic digest box |
-| `/mp_broadcast <msg>` | Message every known bot user |
-| `/mp_fleet` | Global federation fleet dashboard |
-| `/mp_voucher create\|list` | Generate or list vouchers |
-| `/reply <chat_id> <msg>` | Answer a support ticket |
-| `/mp_help` | Show all commands |
+### 🏷️ Tags & Templates
 
-**Superadmin only:**
-
-| Command | Description |
-|---------|-------------|
-| `/mp_remove <label>` | Delete user (`/mp_revoke` is an alias, handled but not listed in the `/` menu) |
-| `/mp_restart` | Restart proxy |
-| `/mp_update` | Check for updates |
-| `/mp_lockdown [on\|off]` | Toggle emergency panic lockdown defensive posture |
-
-#### Inline menu buttons
-
-Replies carry buttons, so most of the above is reachable by tapping rather than
-typing. Tapping **👥 Users** opens a paginated list; tapping a user opens a card
-showing its live connections, unique IPs, quota bar and expiry, with actions
-attached. Tapping **📈 Traffic** opens the analytics view with 24h / 7d / 30d
-windows.
-
-Anything that destroys state is behind a confirmation step — the ⏸ Disable,
-♻️ Rotate and 🗑 Remove buttons only *ask*; a second tap on **✅ Yes** performs
-it. Nothing destructive is ever one mis-tap away.
-
-The buttons you see are filtered by your role: a `reseller` gets the public
-views only, and a button never grants more than typing the equivalent command
-would.
-
-#### Traffic history
-
-The bot records rolling traffic samples under
-`/opt/mtproxymax/relay_stats/history/` (5-minute samples, 7-day retention) and
-uses them for the analytics view and the periodic report. Samples are stored as
-**deltas**, so an engine restart or a traffic reset cannot corrupt a window.
-
-History is separate from cumulative traffic totals: recording starts when the
-history sampler is enabled and cannot reconstruct earlier daily usage from a
-total. If all available samples are less than 24 hours old, the 24-hour, 7-day,
-and 30-day windows can show the same traffic. A full 30-day window requires
-`TELEGRAM_HISTORY_RETENTION_DAYS=30` (or higher) and 30 days of collected samples.
+Tag users to group them logically (family, work, beta, premium), then run bulk operations by tag:
 
 ```bash
-mtproxymax telegram history status   # sample counts, date range, retention
-mtproxymax telegram history prune    # apply retention now
-mtproxymax telegram history reset    # delete all recorded history
+mtproxymax secret tag alice family,premium    # Assign tags
+mtproxymax secret list --tag family            # Filter by tag
+mtproxymax secret tags                         # Show all tags
+mtproxymax secret untag alice                  # Clear tags
 ```
 
-#### Report settings
+Save reusable limit templates to quickly onboard users:
 
-| Setting | Default | Meaning |
-|---------|---------|---------|
-| `TELEGRAM_INTERVAL` | `6` | Hours between periodic reports |
-| `TELEGRAM_REPORT_DETAIL` | `auto` | `auto` sends a full report only when there was traffic, otherwise a one-line heartbeat. `full` and `summary` force the two behaviours. |
-| `TELEGRAM_HISTORY_ENABLED` | `true` | Record traffic samples |
-| `TELEGRAM_HISTORY_INTERVAL_MIN` | `5` | Minutes between samples |
-| `TELEGRAM_HISTORY_RETENTION_DAYS` | `7` | Days of history to keep |
+```bash
+mtproxymax template save premium 15 5 50G 2026-12-31 "Premium tier"
+mtproxymax template list
+mtproxymax secret add alice --template premium    # Apply at creation
+mtproxymax template apply premium bob             # Apply to existing secret
+```
 
-#### 🎛 Running the proxy from buttons
+Also available in **TUI: Secrets > [y] Tags / [k] Templates**.
 
-Every command above also exists as a button, so day-to-day management needs no
-typing. Send any command — or tap **🏠 Menu** on any reply — to open the hub:
+---
 
-| Section | What it covers |
-|---------|----------------|
-| 👥 **Users** | Paginated list → per-user card with live connections, traffic, quota bar, expiry, note and quota-reset day, plus link/QR, enable, disable, rotate and remove |
-| 📊 **Per-user traffic** | What that user moved over the last 24h / 7d / 30d, with a 24-hour sparkline, beside their quota and expiry |
-| ⚙️ **Manage** (per user) | Quota, connection cap, IP cap, expiry, monthly quota-reset day, note, ad-tag, and applying a saved limit template to that user |
-| 🧩 **Templates** | Create, edit every field of, apply and delete limit templates |
-| 📈 **Traffic** | Windowed totals (24h / 7d / 30d) with a sparkline, peak and average rate, and top talkers |
-| 🖥 **Server** | Engine health, posture digest, upstreams, fleet, vouchers, updates |
-| 🛠 **Tools** | Add user, broadcast, rotate-all, lockdown, restart, apply update |
-| ⚙️ **Settings** | Port, domain, metrics port, report interval |
+### 📅 Monthly Quota Reset & Auto-Rotate
 
-Limits are edited with preset buttons for the common values, plus a **✏️ Custom…**
-prompt for anything else. Anything that affects live users — removing, rotating,
-disabling, restarting, locking down — asks for confirmation first, and the
-confirmation is the only path that performs the write.
+Automatic scheduled operations — no cron setup required (runs from the Telegram bot's 5-min maintenance loop):
 
-**Typed input.** Adding a user, setting a custom limit, saving a template name,
-broadcasting and writing a note all need text, which buttons cannot supply. Tapping
-one of those sends a prompt; your next message is taken as the answer. The prompt is
-always escapable: sending any `/command` cancels it, and so does the **❌ Cancel**
-button. An unanswered prompt expires after five minutes.
+```bash
+# Per-secret monthly reset — resets traffic counter on day N of each month (handles short months)
+mtproxymax secret quota-reset alice 1          # Reset on the 1st
+mtproxymax secret quota-reset bob 15           # Reset on the 15th
+mtproxymax secret quota-reset alice off        # Disable
 
-**Automatic alerts & announcements:**
-- 🚨 Emergency Lockdown activated → immediate posture alert
-- 📢 System Broadcasts (`mtproxymax broadcast <msg>`) sent directly to admin chat
-- ⏰ Proactive Expiry Alerts sent 7d, 3d, and 24h prior to account expiration
-- 🔴 Proxy down → instant notification + auto-restart attempt
-- 🟢 Proxy started → sends connection details + QR codes
-- 📊 Periodic traffic reports at your chosen interval
+# Reset traffic counters
+mtproxymax traffic reset-all -y                 # Reset BOTH server-wide total and all user counters
+mtproxymax traffic reset-users                  # Reset all per-user traffic counters (alias for secret reset-traffic all)
+mtproxymax traffic reset-global                 # Reset independent server-wide total counter only
+
+# Daily resource consumption monitoring via cron:
+# 0 0 * * * /opt/mtproxymax/mtproxymax traffic reset-all -y >/dev/null 2>&1
+
+# Global auto-rotate — rotates secrets older than N days
+mtproxymax auto-rotate 90                      # Rotate every 90 days
+mtproxymax auto-rotate off                     # Disable
+
+# Bulk rotate with dry-run
+mtproxymax secret rotate --all --dry-run       # Preview
+mtproxymax secret rotate --all                 # Do it
+```
+
+TUI: **Secrets > [q] Monthly reset** and **[r] Rotate all**, **Settings > [a] Auto-rotate policy**.
+
+</details>
+
+<details>
+<summary><b>🚀 DevOps Clustering, Master-Slave Replication &amp; Proxy Chaining</b></summary>
+
+### 🌐 DevOps Clustering & Load Balancing Export
+
+- **Layer-4 Load Balancer Exporter (`mtproxymax export-lb [haproxy|nginx]`):** Generates production-ready HAProxy (`haproxy.cfg`) and Nginx Stream (`nginx.conf`) configuration snippets configured with TCP pass-through and PROXY Protocol v2 headers.
+- **Cloudflare Dynamic DNS (`mtproxymax ddns set <token> <zone_id> <record>`):** Automatically detects server public IP changes and updates Cloudflare DNS A records via API v4 (`mtproxymax ddns run`).
+- **Forensic Diagnostics Dump (`mtproxymax diag-dump`):** Bundles kernel networking state, routing tables, active iptables rules, container inspect logs, and a redacted settings archive into a clean `.tar.gz` diagnostic package.
+- **Configuration Snapshots (`mtproxymax snapshot create <name>`):** Creates self-contained point-in-time tarball snapshots of all proxy settings, secrets, upstreams, domain pools, and geoblocks with one-click restoration (`mtproxymax snapshot restore <name>`).
+
+---
+
+### 🚀 Enterprise DevOps & Multi-Server Automation Suite
+
+- **1-Click Emergency Server Evacuation (`mtproxymax evacuate [ip|bundle]`):** Instantly packs all secrets, pools, and configuration files into an encrypted portable archive and transfers it via SSH/rsync to a standby backup server in under 5 seconds.
+- **Multi-Channel Enterprise Webhook Dispatcher (`mtproxymax webhook [add|remove|list|test]`):** Sends RFC-compliant, markdown-stripped, escaped JSON event notifications to Discord, Slack, Mattermost, or DingTalk when lockdowns, failovers, or quota breaches occur.
+- **Printable QR Code Onboarding Sheets (`mtproxymax qr-sheet [export|pdf]`):** Generates a styled, printable HTML/PDF catalog of user QR codes and connection instructions for physical distribution or corporate onboarding.
+- **Executive Monthly Audit Reports (`mtproxymax export-report [csv|html|json]`):** Produces comprehensive compliance and billing reports summarizing monthly bandwidth usage, active users, and system uptime.
+- **Telegram Datacenter Route Optimizer (`mtproxymax dc-optimize [dc1-dc5|auto]`):** Actively probes TCP handshake timers to Telegram DCs (DC1–DC5) and tunes kernel routing tables and MSS clamping for optimal regional routing.
 
 ---
 
@@ -722,9 +669,6 @@ mtproxymax replication promote    # Promote slave to master (failover)
 
 ---
 
-
----
-
 ### 🔗 Proxy Chaining (Upstream Routing)
 
 Route traffic through intermediate servers:
@@ -744,8 +688,7 @@ Supports **SOCKS5** (with auth), **SOCKS4**, and **direct** routing with weight-
 
 <br>
 
-<details>
-<summary><b>📖 Comprehensive Guide: How to Route MTProto Traffic through V2Ray, Xray, Sing-box, WARP, or Master DNS</b></summary>
+#### 📖 Comprehensive Guide: How to Route MTProto Traffic through V2Ray, Xray, Sing-box, WARP, or Master DNS
 
 <br>
 
@@ -844,6 +787,37 @@ mtproxymax upstream test v2ray-tunnel
 
 </details>
 
+<details>
+<summary><b>📊 Traffic Monitoring, Geo-Blocking, Diagnostics, Engine Tuning, Backups &amp; Security</b></summary>
+
+### 🚀 Performance, Diagnostics & Self-Healing Suite
+
+- **Linux Kernel TCP BBR & Fast Open Booster (`mtproxymax tcp-boost on`):** Activates Google's TCP BBR congestion control algorithm and TCP Fast Open (`tfo=3`), doubling transfer speeds and eliminating packet-loss bottlenecks on international routes.
+- **Dead Mobile Socket Keep-Alive Reaper (`mtproxymax tcp-clean on`):** Configures aggressive low-latency kernel keep-alive timers (`keepalive_time=300`, `intvl=15`), automatically detecting and purging orphaned mobile 4G/LTE sockets within 45 seconds.
+- **Ultra-Low Latency Kernel Socket Booster (`mtproxymax socket-boost on`):** Expands listen backlog queues (`somaxconn=65535`) and optimizes buffer limits (`notsent_lowat=16384`) to eliminate packet bloat and reduce TCP handshake delays under burst concurrency.
+- **Dynamic FakeTLS Record Padding & Jitter (`mtproxymax tls-pad auto`):** Randomizes certificate payload lengths between 1500 and 3800 bytes dynamically during periodic maintenance cycles, evading AI/ML statistical packet size analysis.
+- **Active Probe Honeypot & Decoy Protection (`mtproxymax honeypot on`):** Engages kernel redirection posture so active censorship crawler bots without a valid MTProto secret are cleanly routed to your decoy cover domain.
+- **Subscription Leak & Account Sharing Scanner (`mtproxymax leak-scan 3`):** Scans active connection tables to identify and flag subscription keys connecting from more than 3 distinct IP subnets simultaneously.
+- **TLS Cover Domain Health & Verifier (`mtproxymax cert-check <domain>`):** Performs a deep SSL/TLS inspection of your FakeTLS cover domain (`PROXY_DOMAIN`), verifying HTTP status codes, expiration dates, and issuer chains to prevent ISP blocking.
+- **One-Line VPS Cloner & Replication Bundle (`mtproxymax clone-link` / `bootstrap`):** Compresses your upstreams, tuning profiles, ad-tag, and templates into a secure Base64 string and outputs a single one-line command (`mtproxymax bootstrap <base64>`) that mirrors your server onto any new node in 5 seconds.
+- **Emergency RAM & Socket Auto-Healer (`mtproxymax heal` / `auto-heal on`):** Reclaims dead OS pagecache, prunes orphaned `TIME_WAIT` sockets, and expands Netfilter conntrack headroom (`nf_conntrack_max=262144`) with **zero disruption to active proxy users**.
+- **TCP Fast-Path Window Scaling & MTU Probing (`mtproxymax tcp-fastpath on`):** Enables RFC-compliant TCP window scaling, Selective Acknowledgments (SACK), and automatic Path MTU discovery to maximize throughput on variable-MTU international links.
+- **Dynamic RAM Auto-Tuning (`mtproxymax ram-tune auto`):** Inspects total server physical memory and auto-calculates safe TCP read/write buffer ceilings and kernel `min_free_kbytes` thresholds, preventing OOM crashes on small VPS while unlocking full throughput on large servers.
+- **Multi-Core IRQ Packet Spreading (`mtproxymax cpu-tune on`):** Distributes incoming encrypted packet processing across all available CPU cores via Linux Receive Packet Steering (RPS/RFS), with automatic containerization fallback detection for LXC/OpenVZ environments.
+- **TCP BBRv3 Congestion Control & ECN Auto-Tuning (`mtproxymax bbr on`):** Activates Google's TCP BBRv3 congestion control (`bbr`), Fair Queueing (`fq`), Explicit Congestion Notification (`tcp_ecn=1`), and 16MB buffer expansion with container-resilient sysctl persistence.
+- **Anti-DPI Packet Padding & Fingerprint Scrubbing (`mtproxymax shield on`):** Randomizes TCP MSS clamping (`1360`) across FORWARD, OUTPUT, and POSTROUTING chains while scrubbing FakeTLS packet size distributions to defeat GFW, TSPU, and TIC DPI heuristics.
+- **Reverse-Proxy Cover Shield & Active Probe Defense (`mtproxymax cover-shield on`):** Engages an active scanner trapdoor that seamlessly forwards non-MTProto HTTP GET requests and invalid TLS handshakes directly to a fallback website (e.g., `https://cloudflare.com`) without resetting the TCP socket.
+
+---
+
+### 🩺 Diagnostic, Resiliency & TUI Dashboard Suite
+
+- **Interactive Live Telemetry Dashboard (`mtproxymax live-diag`):** Real-time ASCII dashboard displaying rolling traffic graphs, CPU/RAM usage, active connection counts, and SYN shield tarpit interceptions.
+- **Autonomous SNI Cover Domain Hunter (`mtproxymax auto-sni [on|off|status]`):** Automatically scans and benchmarks high-reputation TLS cover domains in your region to replace blocked SNIs without human intervention.
+- **Autonomous Upstream Failover Watchdog (`mtproxymax failover [on|off|status]`):** Monitors upstream proxy health every minute and automatically switches upstreams or rotates backend IPs after 3 consecutive ping failures.
+- **TLS Certificate Fingerprint Randomizer (`mtproxymax cert-shield [on|off|status]`):** Dynamically mutates TLS extension ordering, ALPN banners, and record padding intervals every 12 hours to evade statistical AI/ML packet inspection.
+- **Customizable TUI Color Themes (`mtproxymax tui-theme [dark|matrix|cyan|classic]`):** Choose your preferred ASCII interface aesthetic — Cyberpunk Matrix Green, Electric Cyan, Dark Mode, or Classic Retro.
+
 ---
 
 ### 📊 Real-Time Traffic Monitoring
@@ -880,16 +854,6 @@ mtproxymax geoblock list      # See blocked countries
 ```
 
 IP-level CIDR blocklists enforced via iptables — traffic is dropped before reaching the proxy.
-
----
-
-### 💰 Ad-Tag Monetization
-
-```bash
-mtproxymax adtag set <hex_from_MTProxyBot>
-```
-
-Get your ad-tag from [@MTProxyBot](https://t.me/MTProxyBot). Users see a pinned channel — you earn from the proxy.
 
 ---
 
@@ -950,101 +914,6 @@ mtproxymax profile list               # List saved profiles
 mtproxymax profile load stealth       # Restore + auto-restart
 mtproxymax profile delete stealth
 ```
-
----
-
-### 📦 Bulk Operations & Search
-
-Managing many users? These commands scale to hundreds of secrets:
-
-```bash
-mtproxymax secret info <label>              # Full view of one user
-mtproxymax secret search <query>            # Find by label or notes
-mtproxymax secret top [traffic|conns]       # Top 5 users right now
-mtproxymax secret sort [traffic|conns|date|name]  # Reorder list
-mtproxymax secret stats                     # Compact overview: traffic/quota/expiry %
-mtproxymax secret generate-links [txt|html] # Bulk export all links (HTML includes QR codes)
-mtproxymax secret export > backup.csv       # Export to CSV
-mtproxymax secret import backup.csv         # Import from CSV
-mtproxymax secret archive <label>           # Soft-delete (restorable)
-mtproxymax secret unarchive <label>         # Restore from archive
-mtproxymax secret clone <src> <new>         # Duplicate with all limits
-mtproxymax secret bulk-extend <days>        # Extend all expiry dates
-mtproxymax secret disable-expired           # Auto-disable all expired secrets
-mtproxymax secret purge-disabled            # Permanently purge disabled/expired secrets
-mtproxymax secret sub                       # Generate Base64 subscription link feed
-mtproxymax secret export-json               # Export user database formatted as JSON
-mtproxymax secret rename-prefix <old> <new> # Bulk rename labels matching prefix
-mtproxymax secret adtag <label> <tag|clear> # Set per-secret Telegram promotion ad-tag
-```
-
----
-
-### 📣 Per-Secret Telegram AdTags (`@MTProxybot`)
-
-Host multiple communities or customers on a single server without running separate instances or ports. Assign unique 32-hex character promotion channel tags (`ad_tag` from `@MTProxybot`) to individual proxy secrets while keeping a global fallback tag for others:
-
-```bash
-mtproxymax secret adtag alice 0123456789abcdef0123456789abcdef  # Assign custom promotion tag
-mtproxymax secret adtag bob clear                               # Revert to global default tag
-```
-
-Also available in **TUI: Secrets > [b] Set/clear per-secret AdTag**.
-
----
-
-### 🏷️ Tags & Templates
-
-Tag users to group them logically (family, work, beta, premium), then run bulk operations by tag:
-
-```bash
-mtproxymax secret tag alice family,premium    # Assign tags
-mtproxymax secret list --tag family            # Filter by tag
-mtproxymax secret tags                         # Show all tags
-mtproxymax secret untag alice                  # Clear tags
-```
-
-Save reusable limit templates to quickly onboard users:
-
-```bash
-mtproxymax template save premium 15 5 50G 2026-12-31 "Premium tier"
-mtproxymax template list
-mtproxymax secret add alice --template premium    # Apply at creation
-mtproxymax template apply premium bob             # Apply to existing secret
-```
-
-Also available in **TUI: Secrets > [y] Tags / [k] Templates**.
-
----
-
-### 📅 Monthly Quota Reset & Auto-Rotate
-
-Automatic scheduled operations — no cron setup required (runs from the Telegram bot's 5-min maintenance loop):
-
-```bash
-# Per-secret monthly reset — resets traffic counter on day N of each month (handles short months)
-mtproxymax secret quota-reset alice 1          # Reset on the 1st
-mtproxymax secret quota-reset bob 15           # Reset on the 15th
-mtproxymax secret quota-reset alice off        # Disable
-
-# Reset traffic counters
-mtproxymax traffic reset-all -y                 # Reset BOTH server-wide total and all user counters
-mtproxymax traffic reset-users                  # Reset all per-user traffic counters (alias for secret reset-traffic all)
-mtproxymax traffic reset-global                 # Reset independent server-wide total counter only
-
-# Daily resource consumption monitoring via cron:
-# 0 0 * * * /opt/mtproxymax/mtproxymax traffic reset-all -y >/dev/null 2>&1
-
-# Global auto-rotate — rotates secrets older than N days
-mtproxymax auto-rotate 90                      # Rotate every 90 days
-mtproxymax auto-rotate off                     # Disable
-
-# Bulk rotate with dry-run
-mtproxymax secret rotate --all --dry-run       # Preview
-mtproxymax secret rotate --all                 # Do it
-```
-
-TUI: **Secrets > [q] Monthly reset** and **[r] Rotate all**, **Settings > [a] Auto-rotate policy**.
 
 ---
 
@@ -1185,6 +1054,155 @@ source /etc/bash_completion.d/mtproxymax
 # Now: mtproxymax <TAB> or mtproxymax secret <TAB> works
 ```
 
+</details>
+
+---
+
+## 🤖 Telegram Bot (27 Commands)
+
+Full proxy management from your phone. Setup takes 60 seconds:
+
+```bash
+mtproxymax telegram setup
+```
+
+The bot registers its commands with Telegram, so tapping the **`/` menu button** in
+the chat lists everything you are allowed to run — no need to memorise them. The
+menu is scoped to your role: everyone sees the public self-service commands, admins
+see the Admin Control Plane, and superadmins additionally see `/mp_remove`,
+`/mp_restart`, `/mp_update` and `/mp_lockdown`. The list is re-synced whenever the
+bot service starts; to refresh it by hand use:
+
+```bash
+mtproxymax telegram sync-commands
+```
+
+<details>
+<summary><b>📱 View All 27 Telegram Bot Commands &amp; Automatic Alerts</b></summary>
+
+**Public self-service** — every user, including ones with no admin role:
+
+| Command | Description |
+|---------|-------------|
+| `/start` | Self-service onboarding |
+| `/my_status <label>` | Your data quota and expiry |
+| `/redeem <code> [label]` | Redeem a voucher |
+| `/voucher <code> [label]` | Alias for `/redeem` |
+| `/support <message>` | Send a ticket to the admins |
+
+**Admin Control Plane** (`admin` and above):
+| Command | Description |
+|---------|-------------|
+| `/mp_status` | Proxy status, uptime, connections |
+| `/mp_secrets` | List all users with active connections |
+| `/mp_link` | Get proxy details + QR code image |
+| `/mp_add <label>` | Add new user |
+| `/mp_rotate <label>` | Generate new key for user |
+| `/mp_enable <label>` | Re-enable disabled user |
+| `/mp_disable <label>` | Temporarily disable user |
+| `/mp_limits` | Show all user limits |
+| `/mp_setlimit` | Set user limits |
+| `/mp_traffic` | Per-user traffic breakdown |
+| `/mp_upstreams` | List proxy chains |
+| `/mp_health` | Run diagnostics |
+| `/mp_digest` | View live executive health, posture, and traffic digest box |
+| `/mp_broadcast <msg>` | Message every known bot user |
+| `/mp_fleet` | Global federation fleet dashboard |
+| `/mp_voucher create\|list` | Generate or list vouchers |
+| `/reply <chat_id> <msg>` | Answer a support ticket |
+| `/mp_help` | Show all commands |
+
+**Superadmin only:**
+
+| Command | Description |
+|---------|-------------|
+| `/mp_remove <label>` | Delete user (`/mp_revoke` is an alias, handled but not listed in the `/` menu) |
+| `/mp_restart` | Restart proxy |
+| `/mp_update` | Check for updates |
+| `/mp_lockdown [on\|off]` | Toggle emergency panic lockdown defensive posture |
+
+#### Inline menu buttons
+
+Replies carry buttons, so most of the above is reachable by tapping rather than
+typing. Tapping **👥 Users** opens a paginated list; tapping a user opens a card
+showing its live connections, unique IPs, quota bar and expiry, with actions
+attached. Tapping **📈 Traffic** opens the analytics view with 24h / 7d / 30d
+windows.
+
+Anything that destroys state is behind a confirmation step — the ⏸ Disable,
+♻️ Rotate and 🗑 Remove buttons only *ask*; a second tap on **✅ Yes** performs
+it. Nothing destructive is ever one mis-tap away.
+
+The buttons you see are filtered by your role: a `reseller` gets the public
+views only, and a button never grants more than typing the equivalent command
+would.
+
+#### Traffic history
+
+The bot records rolling traffic samples under
+`/opt/mtproxymax/relay_stats/history/` (5-minute samples, 7-day retention) and
+uses them for the analytics view and the periodic report. Samples are stored as
+**deltas**, so an engine restart or a traffic reset cannot corrupt a window.
+
+History is separate from cumulative traffic totals: recording starts when the
+history sampler is enabled and cannot reconstruct earlier daily usage from a
+total. If all available samples are less than 24 hours old, the 24-hour, 7-day,
+and 30-day windows can show the same traffic. A full 30-day window requires
+`TELEGRAM_HISTORY_RETENTION_DAYS=30` (or higher) and 30 days of collected samples.
+
+```bash
+mtproxymax telegram history status   # sample counts, date range, retention
+mtproxymax telegram history prune    # apply retention now
+mtproxymax telegram history reset    # delete all recorded history
+```
+
+#### Report settings
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `TELEGRAM_INTERVAL` | `6` | Hours between periodic reports |
+| `TELEGRAM_REPORT_DETAIL` | `auto` | `auto` sends a full report only when there was traffic, otherwise a one-line heartbeat. `full` and `summary` force the two behaviours. |
+| `TELEGRAM_HISTORY_ENABLED` | `true` | Record traffic samples |
+| `TELEGRAM_HISTORY_INTERVAL_MIN` | `5` | Minutes between samples |
+| `TELEGRAM_HISTORY_RETENTION_DAYS` | `7` | Days of history to keep |
+
+#### 🎛 Running the proxy from buttons
+
+Every command above also exists as a button, so day-to-day management needs no
+typing. Send any command — or tap **🏠 Menu** on any reply — to open the hub:
+
+| Section | What it covers |
+|---------|----------------|
+| 👥 **Users** | Paginated list → per-user card with live connections, traffic, quota bar, expiry, note and quota-reset day, plus link/QR, enable, disable, rotate and remove |
+| 📊 **Per-user traffic** | What that user moved over the last 24h / 7d / 30d, with a 24-hour sparkline, beside their quota and expiry |
+| ⚙️ **Manage** (per user) | Quota, connection cap, IP cap, expiry, monthly quota-reset day, note, ad-tag, and applying a saved limit template to that user |
+| 🧩 **Templates** | Create, edit every field of, apply and delete limit templates |
+| 📈 **Traffic** | Windowed totals (24h / 7d / 30d) with a sparkline, peak and average rate, and top talkers |
+| 🖥 **Server** | Engine health, posture digest, upstreams, fleet, vouchers, updates |
+| 🛠 **Tools** | Add user, broadcast, rotate-all, lockdown, restart, apply update |
+| ⚙️ **Settings** | Port, domain, metrics port, report interval |
+
+Limits are edited with preset buttons for the common values, plus a **✏️ Custom…**
+prompt for anything else. Anything that affects live users — removing, rotating,
+disabling, restarting, locking down — asks for confirmation first, and the
+confirmation is the only path that performs the write.
+
+**Typed input.** Adding a user, setting a custom limit, saving a template name,
+broadcasting and writing a note all need text, which buttons cannot supply. Tapping
+one of those sends a prompt; your next message is taken as the answer. The prompt is
+always escapable: sending any `/command` cancels it, and so does the **❌ Cancel**
+button. An unanswered prompt expires after five minutes.
+
+**Automatic alerts & announcements:**
+- 🚨 Emergency Lockdown activated → immediate posture alert
+- 📢 System Broadcasts (`mtproxymax broadcast <msg>`) sent directly to admin chat
+- ⏰ Proactive Expiry Alerts sent 7d, 3d, and 24h prior to account expiration
+- 🔴 Proxy down → instant notification + auto-restart attempt
+- 🟢 Proxy started → sends connection details + QR codes
+- 📊 Periodic traffic reports at your chosen interval
+
+</details>
+
 ---
 
 ## 📊 Comparison
@@ -1270,6 +1288,9 @@ MTProxyMax is not just an installer — it's a **management platform** that happ
 
 ## 🏗️ Architecture
 
+<details>
+<summary><b>🧱 View Architecture Diagram &amp; Component Roles</b></summary>
+
 ```
 Telegram Client
       │
@@ -1293,7 +1314,6 @@ Telegram Client
           ▼
    Telegram Servers
 
-
 Master-Slave Replication (optional):
 
   Master Server              Slave Server(s)
@@ -1311,6 +1331,8 @@ Master-Slave Replication (optional):
 | **Telegram bot service** | Independent service polling Bot API (systemd or OpenRC) |
 | **Replication sync service** | systemd timer pushing config to slave servers |
 | **Prometheus endpoint** | `/metrics` on port 9090 (localhost only) |
+
+</details>
 
 ---
 
@@ -1552,7 +1574,6 @@ eval "$(mtproxymax completion)"
 
 </details>
 
-
 <details>
 <summary><b>Replication</b></summary>
 
@@ -1771,6 +1792,9 @@ mtproxymax update                       # Check for script + engine updates
 
 ## 📁 Configuration Files
 
+<details>
+<summary><b>📂 View All Configuration &amp; Data File Paths</b></summary>
+
 | File | Purpose |
 |------|---------|
 | `/opt/mtproxymax/settings.conf` | Proxy settings (port, domain, limits, tunings prefs) |
@@ -1795,6 +1819,8 @@ mtproxymax update                       # Check for script + engine updates
 | `/opt/mtproxymax/failover.conf` | Autonomous upstream failover status and check policies |
 | `/opt/mtproxymax/eco_mode.conf` | Lightweight memory conservation mode status |
 | `/opt/mtproxymax/backups/` | Automatic backups (auto-cleaned via `BACKUP_RETENTION_DAYS`) |
+
+</details>
 
 ---
 
