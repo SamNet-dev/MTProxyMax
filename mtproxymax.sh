@@ -795,7 +795,7 @@ validate_domain() {
     [ -z "$d" ] && return 1
     local part parts label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
     IFS=',' read -ra parts <<< "$d"
-    [ "${#parts[@]}" -gt 0 ] || return 1
+    [ "${#parts[@]}" -gt 0 ] && [[ "$d" != *, ]] || return 1
     for part in "${parts[@]}"; do
         # Spaces are fine around a comma, not inside a name
         part="${part#"${part%%[! ]*}"}"
@@ -20955,6 +20955,9 @@ restore_backup() {
     fi
     rm -rf "$rtmp"
     [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
+    # A restart adds the restored bans, but does not know which ones are gone
+    _ipt_delete_by_comment 'mtproxymax-ban' || true
+    bans_reapply || true
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
