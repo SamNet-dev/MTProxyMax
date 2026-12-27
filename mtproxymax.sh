@@ -11,7 +11,7 @@ set -eo pipefail
 export LC_NUMERIC=C
 
 # ── Section 1: Initialization ────────────────────────────────
-VERSION="1.5-LTS"
+VERSION="1.5.1-LTS"
 SCRIPT_NAME="mtproxymax"
 INSTALL_DIR="${INSTALL_DIR:-/opt/mtproxymax}"
 BIN_FILE="${BIN_FILE:-/usr/local/bin/mtproxymax}"
@@ -385,10 +385,10 @@ show_banner() {
     ╚═╝     ╚═╝   ╚═╝   ╚═╝     ╚═╝  ╚═╝ ╚═════╝
 BANNER_ART
     cat << BANNER
-    ╔═════════════════ M A X ══════════════════════╗
-    ║  The Ultimate Telegram Proxy Manager v${VERSION}$(printf '%*s' $((7 - ${#VERSION})) '')║
-    ║             SamNet Technologies              ║
-    ╚══════════════════════════════════════════════╝
+    ╔═════════════════════ M A X ══════════════════════╗
+    ║  $(printf '%-48s' "The Ultimate Telegram Proxy Manager v${VERSION}")║
+    ║               SamNet Technologies                ║
+    ╚══════════════════════════════════════════════════╝
 
 BANNER
     echo -e "${NC}"
@@ -12065,7 +12065,7 @@ try:
         print()
         body=r.get('body','').strip()
         if body:
-            for line in body.split('\n')[:30]:
+            for line in body.split('\n')[:60]:
                 print('  '+line)
         print()
     if not found_current:
@@ -15107,7 +15107,7 @@ def cfg_env():
         "audit_log": Path(os.environ.get("MTPROXYMAX_AUDIT_LOG", str(install_dir / "audit.log"))),
         "token_file": Path(os.environ.get("MTPROXYMAX_WEBUI_TOKEN_FILE", str(install_dir / ".webui_token"))),
         "container": os.environ.get("MTPROXYMAX_CONTAINER_NAME", "mtproxymax"),
-        "version": os.environ.get("MTPROXYMAX_VERSION", "1.5-LTS"),
+        "version": os.environ.get("MTPROXYMAX_VERSION", "1.5.1-LTS"),
     }
 
 
