@@ -166,6 +166,8 @@ STEALTH_MSS_CLAMP="false"
 LOCKDOWN_MODE="false"
 PORT_POOL_PORTS=""
 QOS_LIMIT_MBPS="0"
+QOS_UNIT="mbit" # see load_settings
+LOCKDOWN_PREV="" # shield,preset,clamp,sni from before the lockdown
 HAPPY_HOURS_WINDOW=""
 
 # Performance, Diagnostics & Self-Healing Suite
@@ -184,6 +186,7 @@ BBR_ECN_ENABLED="false"
 ANTI_DPI_SHIELD_ENABLED="false"
 COVER_SHIELD_ENABLED="false"
 COVER_FALLBACK_TARGET="https://cloudflare.com"
+COVER_PREV_MASK="" # host|port|sni from before the cover shield
 PORTAL_ENABLED="false"
 PORTAL_PORT="8080"
 WEBUI_ENABLED="false"
@@ -871,7 +874,8 @@ _SETTINGS_KEYS=(
     TELEGRAM_HISTORY_ENABLED TELEGRAM_HISTORY_INTERVAL_MIN TELEGRAM_HISTORY_RETENTION_DAYS
     TELEGRAM_REPORT_DETAIL AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
     QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP LOCKDOWN_MODE
-    PORT_POOL_PORTS QOS_LIMIT_MBPS HAPPY_HOURS_WINDOW REPLICATION_ENABLED REPLICATION_ROLE
+    PORT_POOL_PORTS QOS_LIMIT_MBPS QOS_UNIT LOCKDOWN_PREV COVER_PREV_MASK
+    HAPPY_HOURS_WINDOW REPLICATION_ENABLED REPLICATION_ROLE
     REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER
     REPLICATION_DELETE_EXTRA REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE
     REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG DDNS_ENABLED DDNS_CF_TOKEN DDNS_CF_ZONE_ID
@@ -1040,6 +1044,8 @@ STEALTH_MSS_CLAMP='${STEALTH_MSS_CLAMP}'
 LOCKDOWN_MODE='${LOCKDOWN_MODE}'
 PORT_POOL_PORTS='${PORT_POOL_PORTS}'
 QOS_LIMIT_MBPS='${QOS_LIMIT_MBPS}'
+QOS_UNIT='${QOS_UNIT}'
+LOCKDOWN_PREV='${LOCKDOWN_PREV}'
 HAPPY_HOURS_WINDOW='${HAPPY_HOURS_WINDOW}'
 
 # Replication / HA
@@ -1076,6 +1082,7 @@ BBR_ECN_ENABLED='${BBR_ECN_ENABLED}'
 ANTI_DPI_SHIELD_ENABLED='${ANTI_DPI_SHIELD_ENABLED}'
 COVER_SHIELD_ENABLED='${COVER_SHIELD_ENABLED}'
 COVER_FALLBACK_TARGET='${COVER_FALLBACK_TARGET}'
+COVER_PREV_MASK='${COVER_PREV_MASK}'
 PORTAL_ENABLED='${PORTAL_ENABLED}'
 PORTAL_PORT='${PORTAL_PORT}'
 WEBUI_ENABLED='${WEBUI_ENABLED}'
@@ -1138,6 +1145,14 @@ load_settings() {
         printf -v "$_sv" '%s' "${_SETTINGS_FILE_NOW[$_sv]}"
         _SETTINGS_DISK["$_sv"]="${_SETTINGS_FILE_NOW[$_sv]}"
     done
+    # Up to v1.5-LTS, "qos set 8" let 64 Mbit/s through. The number in such a file is
+    # corrected instead of the speed, so an update does not make a server 8 times slower.
+    if [ -z "${_SETTINGS_FILE_NOW[QOS_UNIT]:-}" ]; then
+        QOS_UNIT="mbit"
+        if [[ "$QOS_LIMIT_MBPS" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            QOS_LIMIT_MBPS=$((QOS_LIMIT_MBPS * 8)) QOS_UNIT="mbit-x8"
+        fi
+    fi
     _normalise_settings
     _remember_settings
 }
@@ -4112,7 +4127,7 @@ run_doctor() {
     fi
     load_speed_limits 2>/dev/null || true
     if [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ]; then
-        echo -e "  ${GREEN}${SYM_CHECK}${NC} QoS Bandwidth shaping active (${#SPEED_LIMIT_TARGETS[@]} target(s))"
+        echo -e "  ${GREEN}${SYM_CHECK}${NC} QoS Bandwidth shaping configured (${#SPEED_LIMIT_TARGETS[@]} target(s))"
     fi
     load_cloud_backup_config 2>/dev/null || true
     if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
@@ -4810,59 +4825,87 @@ secret_list_by_tag() {
 # ── Maintenance mode (iptables-based) ──
 MAINTENANCE_FILE="${INSTALL_DIR}/.maintenance"
 
+# TCP port and address of the SSH connection behind this command, also after sudo.
+# Prints "address port"; nothing without SSH.
+_ssh_connection() {
+    local _pid=$$ _conn="${SSH_CONNECTION:-}" _stat
+    while [ -z "$_conn" ] && [ "${_pid:-0}" -gt 1 ] 2>/dev/null; do
+        _conn=$(tr '\0' '\n' 2>/dev/null < "/proc/${_pid}/environ" | sed -n 's/^SSH_CONNECTION=//p') || _conn=""
+        _stat=$(cat "/proc/${_pid}/stat" 2>/dev/null) || break
+        read -r _ _pid _ <<< "${_stat##*) }"
+    done
+    [ -z "$_conn" ] || printf '%s\n' "$_conn" | awk 'NR == 1 { print $1, $4 }'
+}
+
+# Is a rule with comment $1 loaded right now? Without iptables the rules are in the
+# nftables table $2.
+_firewall_rule_live() {
+    if command -v iptables-save >/dev/null 2>&1 &&
+       { iptables-save 2>/dev/null || true; ip6tables-save 2>/dev/null || true; } |
+       grep -cE -- "--comment \"?${1}\"?( |\$)" >/dev/null; then
+        return 0
+    fi
+    [ -n "${2:-}" ] && command -v nft >/dev/null 2>&1 || return 1
+    { nft list table inet "$2" 2>/dev/null || true; } | grep -cE 'drop|redirect|maxseg' >/dev/null
+}
+
+# The ports that the firewall rules cover: the primary and every extra instance, one per
+# line. Call it in $( ), because it loads the instances.
+_firewall_ports() {
+    local _fp
+    load_instances 2>/dev/null || true
+    for _fp in "${PROXY_PORT:-443}" "${INSTANCE_PORTS[@]}"; do
+        [ -z "$_fp" ] || printf '%s\n' "$_fp"
+    done | awk '!seen[$0]++'
+}
+
 maintenance_on() {
     check_root
-    local port="${PROXY_PORT:-443}"
-    local cmd
-    for cmd in iptables ip6tables; do
-        command -v "$cmd" >/dev/null 2>&1 || continue
-        if ! $cmd -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; then
-            $cmd -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || true
-        fi
-    done
-    printf '%s\n' "$port" > "$MAINTENANCE_FILE"
-    chmod 600 "$MAINTENANCE_FILE" 2>/dev/null || true
-    log_success "Maintenance mode ON — new connections rejected on port ${port}"
+    if ! command -v iptables >/dev/null 2>&1; then
+        log_error "Maintenance mode needs iptables, which is not installed. Nothing was changed."
+        return 1
+    fi
+    _replace_file_checked "$MAINTENANCE_FILE" "${PROXY_PORT:-443}"$'\n' || { log_error "Could not write ${MAINTENANCE_FILE}"; return 1; }
+    if ! apply_firewall_rules maintenance_reapply; then
+        rm -f "$MAINTENANCE_FILE"
+        apply_firewall_rules maintenance_reapply || true
+        log_error "The firewall refused the rule. Maintenance mode is off."
+        return 1
+    fi
+    # shellcheck disable=SC2046
+    log_success "Maintenance mode ON — new connections rejected on port $(echo $(_firewall_ports))"
     log_info "Existing connections remain active. Use 'mtproxymax maintenance off' to restore."
 }
 
 # Reapply maintenance rule if the marker file exists (called on startup)
 maintenance_reapply() {
-    [ -f "$MAINTENANCE_FILE" ] || return 0
-    local port="${PROXY_PORT:-443}"
-    local saved_port; saved_port=$(cat "$MAINTENANCE_FILE" 2>/dev/null || true)
-    [[ "${saved_port:-}" =~ ^[1-9][0-9]*$ ]] && port="$saved_port"
-    local cmd
-    for cmd in iptables ip6tables; do
-        command -v "$cmd" >/dev/null 2>&1 || continue
-        $cmd -C INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || \
-        $cmd -I INPUT -p tcp --dport "$port" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || true
+    local _p cmd _rc=0
+    _ipt_delete_by_comment 'mtproxymax-maintenance' || _rc=1
+    [ -f "$MAINTENANCE_FILE" ] || return "$_rc"
+    for _p in $(_firewall_ports); do
+        for cmd in iptables ip6tables; do
+            command -v "$cmd" >/dev/null 2>&1 || continue
+            $cmd -I INPUT -p tcp --dport "$_p" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null ||
+                [ "$cmd" = ip6tables ] || _rc=1
+        done
     done
+    return "$_rc"
 }
 
 maintenance_off() {
     check_root
-    local port="${PROXY_PORT:-443}"
-    local saved_port; saved_port=$(cat "$MAINTENANCE_FILE" 2>/dev/null || true)
-    local p cmd
-    for p in "$port" "$saved_port"; do
-        [[ "${p:-}" =~ ^[1-9][0-9]*$ ]] || continue
-        for cmd in iptables ip6tables; do
-            command -v "$cmd" >/dev/null 2>&1 || continue
-            while $cmd -C INPUT -p tcp --dport "$p" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null; do
-                $cmd -D INPUT -p tcp --dport "$p" --syn -j REJECT --reject-with tcp-reset -m comment --comment "mtproxymax-maintenance" 2>/dev/null || break
-            done
-        done
-    done
     rm -f "$MAINTENANCE_FILE"
+    apply_firewall_rules maintenance_reapply || { log_error "A maintenance rule could not be removed from the firewall"; return 1; }
     log_success "Maintenance mode OFF — accepting new connections"
 }
 
 maintenance_status() {
-    if [ -f "$MAINTENANCE_FILE" ]; then
+    if [ ! -f "$MAINTENANCE_FILE" ]; then
+        echo -e "  Maintenance: ${GREEN}OFF${NC}"
+    elif _firewall_rule_live mtproxymax-maintenance || [ "$(id -u)" -ne 0 ]; then
         echo -e "  Maintenance: ${YELLOW}ON${NC}"
     else
-        echo -e "  Maintenance: ${GREEN}OFF${NC}"
+        echo -e "  Maintenance: ${YELLOW}ON${NC}, but ${RED}its firewall rule is missing${NC} — run 'mtproxymax maintenance on' again"
     fi
 }
 
@@ -4881,14 +4924,74 @@ _valid_ip_or_cidr() {
         { [ -z "${BASH_REMATCH[1]}" ] || [ "${BASH_REMATCH[1]#/}" -le 128 ]; }
 }
 
+# One spelling for each address or network: no leading zeros, host bits cleared, /32 and
+# /128 left out, IPv6 in eight groups. Returns 1 for something that is no address.
+_canonical_cidr() {
+    local _addr="${1%%/*}" _len="" _n _i _out="" _head _tail _fill
+    local -a _g=() _t=()
+    case "$1" in */*) _len=$((10#${1#*/})) ;; esac
+    if [[ "$_addr" != *:* ]]; then
+        IFS=. read -r -a _g <<< "$_addr"
+        _len="${_len:-32}"
+        _n=$(( (10#${_g[0]} << 24) | (10#${_g[1]} << 16) | (10#${_g[2]} << 8) | 10#${_g[3]} ))
+        _n=$(( _n & (0xFFFFFFFF << (32 - _len)) & 0xFFFFFFFF ))
+        _out="$((_n >> 24)).$((_n >> 16 & 255)).$((_n >> 8 & 255)).$((_n & 255))"
+        [ "$_len" -eq 32 ] || _out+="/${_len}"
+        printf '%s\n' "$_out"
+        return 0
+    fi
+    _len="${_len:-128}"
+    _head="${_addr%%::*}" _tail=""
+    [[ "$_addr" != *::* ]] || _tail="${_addr#*::}"
+    [[ "$_tail" != *::* ]] || return 1
+    IFS=: read -r -a _g <<< "$_head"
+    IFS=: read -r -a _t <<< "$_tail"
+    _fill=$((8 - ${#_g[@]} - ${#_t[@]}))
+    if [[ "$_addr" == *::* ]]; then [ "$_fill" -ge 1 ] || return 1; else [ "$_fill" -eq 0 ] || return 1; fi
+    for ((_i = 0; _i < _fill; _i++)); do _g+=(0); done
+    _g+=("${_t[@]}")
+    for ((_i = 0; _i < 8; _i++)); do
+        [[ "${_g[$_i]}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        _n=$((_len - _i * 16))
+        if [ "$_n" -le 0 ]; then _n=0; elif [ "$_n" -ge 16 ]; then _n=65535; else _n=$((0xFFFF << (16 - _n) & 0xFFFF)); fi
+        printf -v _n '%x' $((16#${_g[$_i]} & _n))
+        _out+="${_out:+:}${_n}"
+    done
+    [ "$_len" -eq 128 ] || _out+="/${_len}"
+    printf '%s\n' "$_out"
+}
+
+# Print the lines of the banlist that mean the same address as canonical $1
+_banlist_matches() {
+    local _line
+    [ -f "$BANLIST_FILE" ] || return 0
+    while read -r _line || [ -n "$_line" ]; do
+        _valid_ip_or_cidr "$_line" && [ "$(_canonical_cidr "$_line")" = "$1" ] && printf '%s\n' "$_line"
+    done < "$BANLIST_FILE"
+    return 0
+}
+
 ban_ip() {
     check_root
-    local ip="$1"
+    local ip="$1" _mine
     [ -z "$ip" ] && { log_error "Usage: mtproxymax ban <ip|cidr>"; return 1; }
-    _valid_ip_or_cidr "$ip" || { log_error "Invalid IP or CIDR"; return 1; }
+    _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
+    if [[ "$ip" == */0 ]]; then
+        log_error "${ip} means every address. This would close the whole server, SSH included."
+        return 1
+    fi
+    _mine=$(_ssh_connection); _mine="${_mine%% *}"
+    if _valid_ip_or_cidr "$_mine"; then
+        case "$ip" in */*) _mine="${_mine}/${ip#*/}" ;; esac
+        if [ "$(_canonical_cidr "$_mine")" = "$ip" ]; then
+            log_error "${ip} includes the address of your own SSH connection. Nothing was banned."
+            return 1
+        fi
+    fi
 
     # Idempotent: skip if already banned
-    if [ -f "$BANLIST_FILE" ] && grep -qFx "$ip" "$BANLIST_FILE" 2>/dev/null; then
+    if [ -n "$(_banlist_matches "$ip")" ]; then
+        bans_reapply
         log_warn "'${ip}' is already banned"
         return 0
     fi
@@ -4897,26 +5000,37 @@ ban_ip() {
     [[ "$ip" =~ : ]] && cmd=ip6tables
     $cmd -I INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || { log_error "Failed to add iptables rule"; return 1; }
 
-    echo "$ip" >> "$BANLIST_FILE"
-    chmod 600 "$BANLIST_FILE"
+    if ! echo "$ip" >> "$BANLIST_FILE" || ! chmod 600 "$BANLIST_FILE"; then
+        log_error "${ip} is banned now, but could not be saved in ${BANLIST_FILE}: the ban ends at the next restart"
+        return 1
+    fi
     log_success "Banned ${ip}"
 }
 
 unban_ip() {
     check_root
-    local ip="$1"
+    local ip="$1" _found=false _saved _line _text=""
     [ -z "$ip" ] && { log_error "Usage: mtproxymax unban <ip|cidr>"; return 1; }
+    _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
+
+    _saved=$(_banlist_matches "$ip")
+    if [ -n "$_saved" ]; then
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            printf '%s\n' "$_saved" | grep -cFx -- "$_line" >/dev/null || _text+="${_line}"$'\n'
+        done < "$BANLIST_FILE"
+        _replace_file_checked "$BANLIST_FILE" "$_text" || { log_error "Could not write ${BANLIST_FILE}. ${ip} stays banned."; return 1; }
+        _found=true
+    fi
 
     local cmd=iptables
     [[ "$ip" =~ : ]] && cmd=ip6tables
     while $cmd -C INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null; do
-        $cmd -D INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null
+        $cmd -D INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || break
+        _found=true
     done
-
-    if [ -f "$BANLIST_FILE" ]; then
-        local tmp; tmp=$(_mktemp) || return 1
-        grep -vFx "$ip" "$BANLIST_FILE" > "$tmp" 2>/dev/null || true
-        mv "$tmp" "$BANLIST_FILE"
+    if [ "$_found" = false ]; then
+        log_error "${ip} is not banned. See: mtproxymax bans"
+        return 1
     fi
     log_success "Unbanned ${ip}"
 }
@@ -6575,34 +6689,22 @@ apply_firewall_rules() {
         # Without the lock the rules still have to be applied
         _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || true
         load_settings || true
-        _apply_firewall_rules_locked
+        "${1:-_apply_firewall_rules_locked}"
     )
 }
 
 _apply_firewall_rules_locked() {
-    local -a _all_ports=("${PROXY_PORT}")
-    load_instances 2>/dev/null || true
-    local _ip _p
-    for _ip in "${INSTANCE_PORTS[@]}"; do
-        [ -n "$_ip" ] && _all_ports+=("$_ip")
-    done
+    local _p _chain _rc=0
+    # shellcheck disable=SC2207
+    local -a _all_ports=($(_firewall_ports))
 
-    # By tag, so that the rules of an earlier port or a removed instance go as well. The
-    # loops below find the rules of old versions, which had no tag.
-    _ipt_delete_by_comment 'mtproxymax_(shield|mss|antidpi)' || true
+    _ipt_delete_by_comment 'mtproxymax_(shield|mss)' '--name mtproxy_syn |--hashlimit-name mtproxy_syn_in ' || _rc=1
     if command -v iptables >/dev/null 2>&1; then
+        # The first versions added these without a comment, so only our own ports are safe to clean
         for _p in "${_all_ports[@]}"; do
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name mtproxy_syn_in --hashlimit-mode srcip --hashlimit-above 25/sec --hashlimit-burst 60 -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m recent --set --name mtproxy_syn 2>/dev/null; do :; done
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m recent --set --name mtproxy_syn -m comment --comment "mtproxymax_shield" 2>/dev/null; do :; done
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m recent --update --seconds 5 --hitcount 15 --name mtproxy_syn -j DROP 2>/dev/null; do :; done
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m recent --update --seconds 5 --hitcount 15 --name mtproxy_syn -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
-            while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m recent --rcheck --seconds 2 --hitcount 20 --name mtproxy_syn -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
             for _chain in FORWARD OUTPUT POSTROUTING; do
                 while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --dport "${_p}" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-                while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --dport "${_p}" -m comment --comment "mtproxymax_mss" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
                 while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --sport "${_p}" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-                while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --sport "${_p}" -m comment --comment "mtproxymax_mss" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
             done
         done
     fi
@@ -6633,6 +6735,7 @@ _apply_firewall_rules_locked() {
                 nft add rule inet mtproxymax_shield input tcp dport "${_p}" ct state new add @syn_meter '{ ip saddr limit rate over 25/second burst 60 packets }' counter drop 2>/dev/null && _shield_ok=true || true
             done
         fi
+        [ "$_shield_ok" = "true" ] || _rc=1
     fi
 
     if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
@@ -6654,69 +6757,134 @@ _apply_firewall_rules_locked() {
                 nft add rule inet mtproxymax_mss postrouting tcp flags '& (syn|rst) == syn' tcp sport "${_p}" tcp option maxseg size set rt mtu 2>/dev/null || true
             done
         fi
+        [ "$_mss_ok" = "true" ] || _rc=1
     fi
-    apply_qos_rules
-    apply_port_pool_rules
-    apply_port_hop_rules
-    [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] && run_anti_dpi_shield on >/dev/null 2>&1 || true
-    [ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && scanner_shield_on >/dev/null 2>&1 || true
+    apply_qos_rules || _rc=1
+    apply_port_pool_rules || _rc=1
+    apply_port_hop_rules || _rc=1
+    apply_anti_dpi_rules || _rc=1
+    apply_scanner_shield_rules || _rc=1
+    return "$_rc"
+}
+
+# The TCP ports of the SSH server, one per line. They are never redirected to the proxy.
+_ssh_ports() {
+    local _found _conn
+    _found=$(PATH="${PATH}:/usr/sbin:/sbin" sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }') || _found=""
+    [ -n "$_found" ] || _found=$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null |
+        awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }') || true
+    _conn=$(_ssh_connection)
+    printf '%s\n' ${_found:-22} ${_conn##* } | sort -un
+}
+
+# Ports from $1 to $2 on which a program of this server accepts connections from outside
+_listening_ports_between() {
+    awk -v from="$1" -v to="$2" '
+        function hex(h,   i, n) {
+            for (i = 1; i <= length(h); i++) n = n * 16 + index("0123456789ABCDEF", substr(h, i, 1)) - 1
+            return n
+        }
+        $4 == "0A" {
+            split($2, a, ":"); port = hex(a[2])
+            if (port < from || port > to) next
+            # 127.x.x.x and ::1 are not reachable from outside
+            if (a[1] ~ /^(0000000000000000FFFF0000)?......7F$/ || a[1] == "00000000000000000000000001000000") next
+            print port
+        }' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -un || true
+}
+
+# Why the ports from $1 to $2 cannot be redirected to the proxy, e.g. "22 (SSH)".
+# Prints nothing when they are free.
+_redirect_conflicts() {
+    local _p
+    {
+        for _p in $(_ssh_ports); do echo "$_p (SSH)"; done
+        for _p in $(_firewall_ports); do echo "$_p (this proxy)"; done
+        for _p in $(_listening_ports_between "$1" "$2"); do echo "$_p (used by a program on this server)"; done
+    } | awk -v from="$1" -v to="$2" '$1 >= from + 0 && $1 <= to + 0 && !seen[$1]++ { printf "%s%s", (n++ ? ", " : ""), $0 } END { if (n) print "" }'
 }
 
 apply_port_pool_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -t nat -S PREROUTING 2>/dev/null | grep -c "mtproxymax_portpool" >/dev/null; do
-            local num; num=$(iptables -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk '/mtproxymax_portpool/{print $1; exit}')
-            [ -n "$num" ] && iptables -t nat -D PREROUTING "$num" 2>/dev/null || break
-        done
-        if [ -n "${PORT_POOL_PORTS:-}" ]; then
-            IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS}"
-            for _p in "${_plist[@]}"; do
-                _p="${_p// /}"
-                [ -z "$_p" ] && continue
-                iptables -t nat -I PREROUTING -p tcp --dport "$_p" -m comment --comment "mtproxymax_portpool" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || true
-            done
+    local _p _ssh _rc=0
+    local -a _plist=()
+    _ipt_delete_by_comment 'mtproxymax_portpool' || _rc=1
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_pool 2>/dev/null || true; fi
+    [ -n "${PORT_POOL_PORTS:-}" ] || return "$_rc"
+
+    # shellcheck disable=SC2046
+    _ssh=" $(echo $(_ssh_ports)) "
+    IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS}"
+    for _p in "${_plist[@]}"; do
+        _p="${_p// /}"
+        [ -z "$_p" ] && continue
+        if [[ "$_ssh" == *" $_p "* ]]; then
+            log_warn "Port ${_p} of the port pool is the SSH port. It stays with SSH."
+            continue
         fi
-    elif command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_pool 2>/dev/null || true
-        if [ -n "${PORT_POOL_PORTS:-}" ]; then
+        # Only for this server's own addresses, not for what containers send through it
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -t nat -I PREROUTING -p tcp --dport "$_p" -m addrtype --dst-type LOCAL -m comment --comment "mtproxymax_portpool" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || _rc=1
+        else
             nft add table inet mtproxymax_pool 2>/dev/null || true
             nft add chain inet mtproxymax_pool prerouting '{ type nat hook prerouting priority -100; }' 2>/dev/null || true
-            IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS}"
-            for _p in "${_plist[@]}"; do
-                _p="${_p// /}"
-                [ -z "$_p" ] && continue
-                nft add rule inet mtproxymax_pool prerouting tcp dport "$_p" redirect to :"$PROXY_PORT" 2>/dev/null || true
-            done
+            nft add rule inet mtproxymax_pool prerouting fib daddr type local tcp dport "$_p" redirect to :"$PROXY_PORT" 2>/dev/null || _rc=1
         fi
-    fi
+    done
+    return "$_rc"
 }
 
 apply_port_hop_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -t nat -S PREROUTING 2>/dev/null | grep -c "mtproxymax_porthop" >/dev/null; do
-            local num; num=$(iptables -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk '/mtproxymax_porthop/{print $1; exit}')
-            [ -n "$num" ] && iptables -t nat -D PREROUTING "$num" 2>/dev/null || break
-        done
-    elif command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_hop 2>/dev/null || true
+    local _r _p s e _skip _rc=0
+    local -a _rlist=()
+    _ipt_delete_by_comment 'mtproxymax_porthop' || _rc=1
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_hop 2>/dev/null || true; fi
+    [ -n "${PORT_HOP_RANGES:-}" ] || return "$_rc"
+
+    IFS=',' read -ra _rlist <<< "${PORT_HOP_RANGES}"
+    for _r in "${_rlist[@]}"; do
+        _r="${_r// /}"
+        [ -z "$_r" ] && continue
+        s="${_r%%:*}" e="${_r##*:}" _skip=""
+        for _p in $(_ssh_ports); do
+            [ "$_p" -ge "$s" ] && [ "$_p" -le "$e" ] && _skip+="${_skip:+,}${_p}" || true
+        done 2>/dev/null
+        [ -z "$_skip" ] || log_warn "Port range ${s}:${e} includes the SSH port. Port ${_skip} stays with SSH."
+        if command -v iptables >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            iptables -t nat -I PREROUTING -p tcp --dport "${s}:${e}" ${_skip:+-m multiport ! --dports "$_skip"} -m addrtype --dst-type LOCAL -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || _rc=1
+        else
+            nft add table inet mtproxymax_hop 2>/dev/null || true
+            nft add chain inet mtproxymax_hop prerouting '{ type nat hook prerouting priority -100; }' 2>/dev/null || true
+            # shellcheck disable=SC2086
+            nft add rule inet mtproxymax_hop prerouting fib daddr type local tcp dport "${s}-${e}" ${_skip:+tcp dport != "{ ${_skip} }"} redirect to :"$PROXY_PORT" 2>/dev/null || _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
+# Switch setting $1 to $2, load the firewall rules and put the setting back when the
+# firewall refuses them. $3 is the comment of its rules, $4 the nftables table that is used
+# without iptables, $5 the message for success.
+_switch_firewall_feature() {
+    local _old="${!1-}" _ok=true
+    printf -v "$1" '%s' "$2"
+    save_settings || return 1
+    apply_firewall_rules || true
+    if [ "$2" = true ]; then
+        _firewall_rule_live "$3" "$4" || _ok=false
+        if [ "$_ok" = false ] && [ "$_old" != true ]; then
+            printf -v "$1" '%s' "$_old"
+            save_settings || true
+            apply_firewall_rules || true
+        fi
+        [ "$_ok" = true ] || { log_error "This server's firewall refused the rules (container without the rights, or missing kernel modules). It is not active."; return 1; }
+    elif _firewall_rule_live "$3" "$4"; then
+        log_error "It is off in the settings, but a firewall rule could not be removed"
+        return 1
     fi
-    if [ -n "${PORT_HOP_RANGES:-}" ]; then
-        IFS=',' read -ra _rlist <<< "${PORT_HOP_RANGES}"
-        for _r in "${_rlist[@]}"; do
-            _r="${_r// /}"
-            [ -z "$_r" ] && continue
-            local s="${_r%%:*}" e="${_r##*:}"
-            if command -v iptables >/dev/null 2>&1; then
-                iptables -t nat -I PREROUTING -p tcp --dport "${s}:${e}" -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "${PROXY_PORT}" 2>/dev/null || true
-            elif command -v nft >/dev/null 2>&1; then
-                nft add table inet mtproxymax_hop 2>/dev/null || true
-                nft add chain inet mtproxymax_hop prerouting '{ type nat hook prerouting priority -100; }' 2>/dev/null || true
-                nft add rule inet mtproxymax_hop prerouting tcp dport "${s}-${e}" redirect to :"$PROXY_PORT" 2>/dev/null || true
-            fi
-        done
-    fi
+    log_success "$5"
 }
 
 run_shield() {
@@ -6725,29 +6893,26 @@ run_shield() {
     case "$action" in
         on|enable|true|1)
             check_root
-            STEALTH_SHIELD="true"
-            save_settings
-            apply_firewall_rules
-            log_success "Kernel SYN Shield enabled (>15 SYN/5s tarpit on port ${PROXY_PORT})"
+            _switch_firewall_feature STEALTH_SHIELD true mtproxymax_shield mtproxymax_shield \
+                "Kernel SYN Shield enabled: more than 25 new connections per second from one IP (burst 60) are dropped on port ${PROXY_PORT}" || return 1
             ;;
         off|disable|false|0)
             check_root
-            STEALTH_SHIELD="false"
-            save_settings
-            apply_firewall_rules
-            log_success "Kernel SYN Shield disabled"
+            _switch_firewall_feature STEALTH_SHIELD false mtproxymax_shield mtproxymax_shield "Kernel SYN Shield disabled" || return 1
             ;;
         status)
             echo -e "\n  🛡️  ${BOLD}Kernel SYN Shield Status:${NC}"
-            if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
+            if [ "${STEALTH_SHIELD:-false}" != "true" ]; then
+                echo -e "     Status: ${YELLOW}DISABLED${NC}"
+            elif [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_shield mtproxymax_shield; then
                 echo -e "     Status: ${GREEN}ENABLED${NC} (Active protection on port ${PROXY_PORT})"
             else
-                echo -e "     Status: ${YELLOW}DISABLED${NC}"
+                echo -e "     Status: ${RED}NOT LOADED${NC} (enabled, but its firewall rules are missing; 'mtproxymax start' loads them)"
             fi
             echo ""
             ;;
         *)
-            log_error "Usage: mtproxymax shield [on|off|status]"
+            log_error "Usage: mtproxymax syn-shield [on|off|status]"
             return 1
             ;;
     esac
@@ -6759,21 +6924,17 @@ run_clamp_mss() {
     case "$action" in
         on|enable|true|1)
             check_root
-            STEALTH_MSS_CLAMP="true"
-            save_settings
-            apply_firewall_rules
-            log_success "TCP MSS Clamping enabled on port ${PROXY_PORT}"
+            _switch_firewall_feature STEALTH_MSS_CLAMP true mtproxymax_mss mtproxymax_mss "TCP MSS Clamping enabled on port ${PROXY_PORT}" || return 1
             ;;
         off|disable|false|0)
             check_root
-            STEALTH_MSS_CLAMP="false"
-            save_settings
-            apply_firewall_rules
-            log_success "TCP MSS Clamping disabled"
+            _switch_firewall_feature STEALTH_MSS_CLAMP false mtproxymax_mss mtproxymax_mss "TCP MSS Clamping disabled" || return 1
             ;;
         status)
             echo -e "\n  📉 ${BOLD}TCP MSS Clamping Status:${NC}"
-            if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
+            if [ "${STEALTH_MSS_CLAMP:-false}" != "true" ]; then
+                echo -e "     Status: ${YELLOW}DISABLED${NC}"
+            elif [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_mss mtproxymax_mss; then
                 echo -e "     Status: ${GREEN}ENABLED${NC} (Active alignment on port ${PROXY_PORT})"
                 if command -v iptables >/dev/null 2>&1; then
                     local _rule_cnt; _rule_cnt=$(iptables -t mangle -S 2>/dev/null | grep -c "mtproxymax_mss" || true)
@@ -6781,7 +6942,7 @@ run_clamp_mss() {
                     echo -e "     Kernel Hooks: ${CYAN}${_rule_cnt} Netfilter rules active across FORWARD, OUTPUT & POSTROUTING${NC}"
                 fi
             else
-                echo -e "     Status: ${YELLOW}DISABLED${NC}"
+                echo -e "     Status: ${RED}NOT LOADED${NC} (enabled, but its firewall rules are missing; 'mtproxymax start' loads them)"
             fi
             echo ""
             ;;
@@ -6871,11 +7032,14 @@ run_stealth_preset() {
                 echo -e "     Current Preset: ${RED}${BOLD}ULTRA STEALTH${NC}"
                 echo -e "     Replay Window:  180 seconds"
                 echo -e "     Replay Cache:   131,072 entries"
-                echo -e "     Unknown SNI:    Drop connection"
             else
                 echo -e "     Current Preset: ${GREEN}NORMAL${NC}"
                 echo -e "     Replay Window:  1800 seconds"
                 echo -e "     Replay Cache:   65,536 entries"
+            fi
+            if [ "${UNKNOWN_SNI_ACTION:-mask}" = "drop" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+                echo -e "     Unknown SNI:    Drop connection"
+            else
                 echo -e "     Unknown SNI:    Mask traffic to cover domain"
             fi
             echo ""
@@ -6915,6 +7079,7 @@ run_domain_pool() {
 
 # ── DPI Forensics & Readiness Score ──
 run_dpi_inspect() {
+    load_settings
     echo ""
     draw_header "DPI FORENSICS & READINESS ANALYZER"
     echo ""
@@ -6955,7 +7120,9 @@ run_dpi_inspect() {
 
     # Check 3: Kernel SYN Shield State
     printf "  [3/5] Anti-DPI SYN Shield: "
-    if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
+    if [ "${STEALTH_SHIELD:-false}" = "true" ] && ! _firewall_rule_live mtproxymax_shield mtproxymax_shield; then
+        echo -e "${RED}NOT LOADED${NC} (enabled, but its firewall rules are missing; 'mtproxymax start' loads them)"
+    elif [ "${STEALTH_SHIELD:-false}" = "true" ]; then
         echo -e "${GREEN}ACTIVE${NC}"
         score=$((score + 20))
     else
@@ -6983,9 +7150,11 @@ run_dpi_inspect() {
         if [ "$mss_rules" -gt 0 ] 2>/dev/null; then
             echo -e "${GREEN}ENABLED (${mss_rules} kernel hooks active)${NC}"
             score=$((score + 20))
-        else
+        elif _firewall_rule_live mtproxymax_mss mtproxymax_mss; then
             echo -e "${GREEN}ENABLED${NC}"
             score=$((score + 20))
+        else
+            echo -e "${RED}NOT LOADED${NC} (enabled, but its firewall rules are missing; 'mtproxymax start' loads them)"
         fi
     else
         echo -e "${YELLOW}DISABLED${NC}"
@@ -7088,13 +7257,18 @@ run_lockdown() {
             load_settings
             load_secrets
             engine_settings_begin
+            # Kept until lockdown off. A second "on" must not remember the lockdown itself.
+            if [ "${LOCKDOWN_MODE:-false}" != "true" ]; then
+                LOCKDOWN_PREV="${STEALTH_SHIELD:-false},${STEALTH_PRESET:-normal},${STEALTH_MSS_CLAMP:-false},${UNKNOWN_SNI_ACTION:-mask}"
+            fi
             LOCKDOWN_MODE="true"
             STEALTH_SHIELD="true"
             STEALTH_PRESET="ultra"
             STEALTH_MSS_CLAMP="true"
+            UNKNOWN_SNI_ACTION="drop"
             save_settings || return 1
-            apply_firewall_rules
-            apply_engine_settings "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON" || return 1
+            apply_firewall_rules || log_warn "This server's firewall refused some rules. See: mtproxymax dpi-inspect"
+            apply_engine_settings "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON" || { apply_firewall_rules || true; return 1; }
             if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
                 telegram_send_message "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\n\nServer has entered maximum defensive posture.\n• Kernel SYN Shield: ACTIVE\n• Stealth Preset: ULTRA\n• MSS Clamping: ACTIVE" || true
             fi
@@ -7103,15 +7277,26 @@ run_lockdown() {
             check_root
             load_settings
             load_secrets
+            if [ "${LOCKDOWN_MODE:-false}" != "true" ]; then
+                log_info "Lockdown is not active. Nothing was changed."
+                return 0
+            fi
+            local _shield _preset _clamp _sni
+            IFS=, read -r _shield _preset _clamp _sni <<< "${LOCKDOWN_PREV:-}"
             engine_settings_begin
             LOCKDOWN_MODE="false"
-            STEALTH_PRESET="normal"
-            STEALTH_MSS_CLAMP="false"
+            LOCKDOWN_PREV=""
+            # A lockdown from an older version did not remember anything; it never changed the shield back
+            STEALTH_SHIELD="${_shield:-$STEALTH_SHIELD}"
+            STEALTH_PRESET="${_preset:-normal}"
+            STEALTH_MSS_CLAMP="${_clamp:-false}"
+            UNKNOWN_SNI_ACTION="${_sni:-$UNKNOWN_SNI_ACTION}"
             save_settings || return 1
-            apply_firewall_rules
-            apply_engine_settings "Lockdown deactivated. Server restored to normal operating posture." || return 1
+            apply_firewall_rules || true
+            apply_engine_settings "Lockdown deactivated. The settings from before are back (SYN shield: ${STEALTH_SHIELD}, stealth: ${STEALTH_PRESET}, MSS clamp: ${STEALTH_MSS_CLAMP})." || { apply_firewall_rules || true; return 1; }
             ;;
         status|"")
+            load_settings
             echo -e "  ${BOLD}Emergency Lockdown Mode:${NC} $([ "${LOCKDOWN_MODE:-false}" = "true" ] && echo "${RED}${BOLD}ACTIVE${NC}" || echo "${GREEN}INACTIVE${NC}")"
             ;;
         *)
@@ -7123,21 +7308,34 @@ run_lockdown() {
 
 # ── Multi-Port Pool Listener ──
 run_port_pool() {
-    local action="${1:-list}"
+    local action="${1:-list}" _old _busy
     case "$action" in
         add)
             check_root
             local port="$2"
             [ -z "$port" ] && { log_error "Usage: mtproxymax port-pool add <port>"; return 1; }
-            [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid port number"; return 1; }
+            _valid_uint_limit "$port" 65535 && [ "$_VALID_VALUE" -ge 1 ] || { log_error "Invalid port number"; return 1; }
+            port="$_VALID_VALUE"
             load_settings
             if [[ ",${PORT_POOL_PORTS}," == *",${port},"* ]] || [ "$port" = "$PROXY_PORT" ]; then
                 log_info "Port ${port} is already in use or configured."
                 return 0
             fi
+            _busy=$(_redirect_conflicts "$port" "$port")
+            if [ -n "$_busy" ]; then
+                log_error "Port ${_busy} would no longer be reachable. Nothing was changed."
+                return 1
+            fi
+            _old="$PORT_POOL_PORTS"
             PORT_POOL_PORTS="${PORT_POOL_PORTS:+${PORT_POOL_PORTS},}${port}"
-            save_settings
-            apply_port_pool_rules
+            save_settings || return 1
+            if ! apply_firewall_rules apply_port_pool_rules; then
+                PORT_POOL_PORTS="$_old"
+                save_settings || true
+                apply_firewall_rules apply_port_pool_rules || true
+                log_error "The firewall refused to redirect port ${port}. It was not added."
+                return 1
+            fi
             log_success "Added port ${port} to multi-port listener pool pointing to engine port ${PROXY_PORT}."
             ;;
         remove)
@@ -7145,17 +7343,21 @@ run_port_pool() {
             local port="$2"
             [ -z "$port" ] && { log_error "Usage: mtproxymax port-pool remove <port>"; return 1; }
             load_settings
+            if [[ ",${PORT_POOL_PORTS// /}," != *",${port},"* ]]; then
+                log_error "Port ${port} is not in the port pool"
+                return 1
+            fi
             # Remove port from comma-delimited string
             local -a new_ports=()
-            IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS:-}"
+            IFS=',' read -ra _plist <<< "${PORT_POOL_PORTS// /}"
             for _p in "${_plist[@]}"; do
                 [ "$_p" != "$port" ] && [ -n "$_p" ] && new_ports+=("$_p")
             done
             local joined
             joined=$(IFS=','; echo "${new_ports[*]}")
             PORT_POOL_PORTS="$joined"
-            save_settings
-            apply_port_pool_rules
+            save_settings || return 1
+            apply_firewall_rules apply_port_pool_rules || { log_error "Port ${port} is out of the pool, but the firewall could not be updated"; return 1; }
             log_success "Removed port ${port} from multi-port listener pool."
             ;;
         list|"")
@@ -7210,57 +7412,67 @@ check_in_happy_hours() {
 
 apply_qos_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
-    if command -v iptables >/dev/null 2>&1; then
-        # Robustly delete any existing mtproxy_qos rules cleanly via line numbers
-        while iptables -S INPUT 2>/dev/null | grep -c "mtproxy_qos_in" >/dev/null; do
-            local num
-            num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_in/{print $1; exit}')
-            [ -n "$num" ] && iptables -D INPUT "$num" 2>/dev/null || break
-        done
-        local _out_ch
-        for _out_ch in OUTPUT FORWARD; do
-            while iptables -S "$_out_ch" 2>/dev/null | grep -c "mtproxy_qos_out" >/dev/null; do
-                local num
-                num=$(iptables -L "$_out_ch" --line-numbers -n 2>/dev/null | awk '/mtproxy_qos_out/{print $1; exit}')
-                [ -n "$num" ] && iptables -D "$_out_ch" "$num" 2>/dev/null || break
-            done
-        done
-    fi
-
-    if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null && command -v iptables >/dev/null 2>&1; then
-        local kbps=$(( QOS_LIMIT_MBPS * 1000 ))
-        iptables -I INPUT -p tcp --dport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
-        iptables -I OUTPUT -p tcp --sport "${PROXY_PORT}" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "${kbps}kb/s" -j DROP 2>/dev/null || true
-    fi
+    local _p _rate _rc=0
+    # Up to v1.5-LTS the rules had no comment
+    _ipt_delete_by_comment 'mtproxymax_qos' '--hashlimit-name mtproxy_qos_(in|out) ' || _rc=1
+    [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null || return "$_rc"
+    command -v iptables >/dev/null 2>&1 || return 1
+    # iptables reads "kb/s" as kilobytes per second
+    _rate="$((QOS_LIMIT_MBPS * 125))kb/s"
+    for _p in $(_firewall_ports); do
+        iptables -I INPUT -p tcp --dport "$_p" -m hashlimit --hashlimit-name mtproxy_qos_in --hashlimit-mode srcip --hashlimit-above "$_rate" -m comment --comment "mtproxymax_qos" -j DROP 2>/dev/null || _rc=1
+        iptables -I OUTPUT -p tcp --sport "$_p" -m hashlimit --hashlimit-name mtproxy_qos_out --hashlimit-mode dstip --hashlimit-above "$_rate" -m comment --comment "mtproxymax_qos" -j DROP 2>/dev/null || _rc=1
+    done
+    return "$_rc"
 }
 
 run_qos() {
-    local action="${1:-status}"
+    local action="${1:-status}" _old _old_unit
     case "$action" in
         set)
             check_root
             local mbps="$2"
             [ -z "$mbps" ] && { log_error "Usage: mtproxymax qos set <mbps>"; return 1; }
-            [[ "$mbps" =~ ^[0-9]+$ ]] && [ "$mbps" -ge 1 ] && [ "$mbps" -le 10000 ] || { log_error "Invalid speed limit (1-10000 Mbps)"; return 1; }
+            _valid_uint_limit "$mbps" 10000 && [ "$_VALID_VALUE" -ge 1 ] || { log_error "Invalid speed limit (1-10000 Mbps)"; return 1; }
+            mbps="$_VALID_VALUE"
+            if ! command -v iptables >/dev/null 2>&1; then
+                log_error "The per-IP limit needs iptables, which is not installed. Nothing was changed."
+                return 1
+            fi
             load_settings
-            QOS_LIMIT_MBPS="$mbps"
-            save_settings
-            apply_qos_rules
-            log_success "Per-IP QoS speed limit set to ${mbps} Mbps."
+            _old="$QOS_LIMIT_MBPS" _old_unit="$QOS_UNIT"
+            QOS_LIMIT_MBPS="$mbps" QOS_UNIT="mbit"
+            save_settings || return 1
+            if ! apply_firewall_rules apply_qos_rules; then
+                QOS_LIMIT_MBPS="$_old" QOS_UNIT="$_old_unit"
+                save_settings || true
+                apply_firewall_rules apply_qos_rules || true
+                log_error "The firewall refused the rule (is the hashlimit module missing?). The limit was not changed."
+                return 1
+            fi
+            log_success "Per-IP QoS speed limit set to ${mbps} Mbps in each direction."
             ;;
         off|clear|disable)
             check_root
             load_settings
-            QOS_LIMIT_MBPS="0"
-            save_settings
-            apply_qos_rules
+            QOS_LIMIT_MBPS="0" QOS_UNIT="mbit"
+            save_settings || return 1
+            apply_firewall_rules apply_qos_rules || { log_error "The limit is off in the settings, but a firewall rule could not be removed"; return 1; }
             log_success "Per-IP QoS speed limit disabled."
             ;;
         status|"")
             load_settings
             echo -e "\n  🏎️  ${BOLD}Per-IP Bandwidth Shaping (QoS):${NC}"
             if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ]; then
-                echo -e "     Status:      ${GREEN}ACTIVE (${QOS_LIMIT_MBPS} Mbps / IP)${NC}"
+                if [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos || ! is_proxy_running; then
+                    echo -e "     Status:      ${GREEN}ACTIVE (${QOS_LIMIT_MBPS} Mbps / IP)${NC}"
+                else
+                    echo -e "     Status:      ${RED}NOT LOADED${NC} (${QOS_LIMIT_MBPS} Mbps / IP is set; 'mtproxymax start' loads it)"
+                fi
+                if [ "${QOS_UNIT:-mbit}" = "mbit-x8" ]; then
+                    echo -e "     ${DIM}You set $((QOS_LIMIT_MBPS / 8)). Older versions let 8 times that through, so the update kept the real"
+                    echo -e "     speed and corrected the number. For a real $((QOS_LIMIT_MBPS / 8)) Mbps: mtproxymax qos set $((QOS_LIMIT_MBPS / 8))${NC}"
+                fi
             else
                 echo -e "     Status:      ${YELLOW}DISABLED${NC}"
             fi
@@ -8427,107 +8639,92 @@ run_calendar() {
 run_geo_fence() {
     local action="${1:-status}"
     local geo_file="${INSTALL_DIR}/geofence.conf"
-    touch "$geo_file" 2>/dev/null && chmod 600 "$geo_file" 2>/dev/null || true
-    
+    load_settings
+
+    # The same as geoblock, with one command for the mode and the whole list
     case "${action,,}" in
-        status|"")
+        status|list|"")
             echo -e "\n  ── 🌍 ${BOLD}Geo-Fence IP Country Blocking & Allow-Only Whitelist${NC} ──\n"
-            local mode="off" countries=""
-            if [ -f "$geo_file" ]; then
-                mode=$(grep -E '^mode=' "$geo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "off")
-                countries=$(grep -E '^countries=' "$geo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "")
+            geoblock_show
+            # Up to v1.5-LTS geofence only wrote this file and blocked nobody
+            local mode="" countries=""
+            if [ -z "$BLOCKLIST_COUNTRIES" ] && [ -f "$geo_file" ]; then
+                mode=$(sed -n 's/^mode="\([a-z]*\)"$/\1/p' "$geo_file" 2>/dev/null) || mode=""
+                countries=$(sed -n 's/^countries="\([a-z,]*\)"$/\1/p' "$geo_file" 2>/dev/null) || countries=""
             fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            if [ "$mode" = "allow" ]; then
-                st="${GREEN}ALLOW-ONLY WHITELIST (${countries})${NC}"
-            elif [ "$mode" = "block" ]; then
-                st="${RED}BLOCKLIST ACTIVE (${countries})${NC}"
+            if [ -n "$countries" ]; then
+                echo -e "  ${YELLOW}An older version saved '${mode} ${countries}' but never applied it.${NC}"
+                echo -e "  To use it now: mtproxymax geofence ${mode} ${countries}"
             fi
-            
-            echo -e "  ${BOLD}Status:${NC}          ${st}"
-            echo -e "  ${BOLD}Active Rules:${NC}    $([ "$mode" != "off" ] && echo "Country CIDRs enforced via kernel iptables / ipset" || echo "None")"
-            echo -e "\n  ${DIM}Usage: mtproxymax geofence [allow|block|status|off] <country_codes, e.g. IR,RU,CN>${NC}\n"
+            echo -e "\n  ${DIM}Usage: mtproxymax geofence [allow|block] <country_codes, e.g. IR,RU,CN>, [add|remove] <code>, off, status${NC}\n"
             ;;
-        allow|whitelist)
+        allow|whitelist|block|blacklist)
             check_root
-            local cc="${2:-}"
-            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence allow <US,GB,DE>"; return 1; }
-            cc=$(echo "$cc" | tr -dc 'a-zA-Z0-9,')
-            echo "mode=\"allow\"" > "$geo_file"
-            echo "countries=\"${cc,,}\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence whitelist activated for countries: ${CYAN}${cc^^}${NC} (kernel filtering applied)."
+            local cc mode="blacklist"
+            cc=$(printf '%s' "${2:-}" | tr -dc 'a-zA-Z0-9,')
+            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence ${action,,} <US,GB,DE>"; return 1; }
+            case "${action,,}" in allow|whitelist) mode="whitelist" ;; esac
+            _geoblock_set "$mode" "$cc" || return 1
+            rm -f "${INSTALL_DIR:?}/geofence.conf"
+            geoblock_show
+            log_success "Country filter is active in the firewall. It is the same list as in 'mtproxymax geoblock'."
             ;;
-        block|blacklist)
+        add) check_root; geoblock_add "${2:-}" ;;
+        remove|rm) check_root; geoblock_remove "${2:-}" ;;
+        off|disable|clear)
             check_root
-            local cc="${2:-}"
-            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence block <CN,RU,IR>"; return 1; }
-            cc=$(echo "$cc" | tr -dc 'a-zA-Z0-9,')
-            echo "mode=\"block\"" > "$geo_file"
-            echo "countries=\"${cc,,}\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence blocklist activated for countries: ${CYAN}${cc^^}${NC} (kernel filtering applied)."
-            ;;
-        off|disable)
-            check_root
-            echo "mode=\"off\"" > "$geo_file"
-            echo "countries=\"\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence country filtering disabled."
+            rm -f "${INSTALL_DIR:?}/geofence.conf"
+            geoblock_clear
             ;;
         *)
-            log_error "Usage: mtproxymax geofence [allow|block|status|off] <country_codes>"
+            log_error "Usage: mtproxymax geofence [allow|block|add|remove|status|off] <country_codes>"
             return 1
             ;;
     esac
 }
 
+# What the engine really does with connections that are no proxy clients
+_show_probe_answer() {
+    local _host="${MASKING_HOST:-${PROXY_DOMAIN:-cloudflare.com}}"
+    if [ "${MASKING_ENABLED:-true}" != "true" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+        echo -e "     Probes on port ${PROXY_PORT:-443}: ${YELLOW}connection closed (masking is off)${NC}"
+        return 0
+    fi
+    echo -e "     Probes on port ${PROXY_PORT:-443}: ${GREEN}forwarded to ${_host%%,*}:${MASKING_PORT:-443}${NC} (masking)"
+    if [ "${UNKNOWN_SNI_ACTION:-mask}" = "drop" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+        echo -e "     Probes with another domain name: ${CYAN}dropped${NC}"
+    fi
+}
+
 run_decoy_web() {
     local action="${1:-status}"
-    local decoy_file="${INSTALL_DIR}/decoy.conf"
-    touch "$decoy_file" 2>/dev/null && chmod 600 "$decoy_file" 2>/dev/null || true
-    
+    load_settings
     case "${action,,}" in
         status|"")
-            echo -e "\n  ── 🛡️ ${BOLD}Decoy Camouflage Web Server (Anti-Active Probing)${NC} ──\n"
-            local d_status="disabled" d_port="8080" d_tmpl="cloud"
-            if [ -f "$decoy_file" ]; then
-                d_status=$(grep -E '^d_status=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                d_port=$(grep -E '^d_port=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "8080")
-                d_tmpl=$(grep -E '^d_tmpl=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "cloud")
-            fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            [ "$d_status" = "enabled" ] && st="${GREEN}ACTIVE (Serving '${d_tmpl}' camouflage theme on port ${d_port})${NC}"
-            
-            echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Theme:${NC}         ${d_tmpl^} Computing & Infrastructure"
-            echo -e "  ${BOLD}HTTP Port:${NC}     ${d_port}"
-            echo -e "\n  ${DIM}Usage: mtproxymax decoy [setup|status|off] [cloud|blog|consulting]${NC}\n"
+            echo -e "\n  ── 🛡️ ${BOLD}What scanners see (Anti-Active Probing)${NC} ──\n"
+            _show_probe_answer
+            echo -e "\n  MTProxyMax has no decoy website of its own; older versions only claimed to serve one."
+            echo -e "  To show probes another site: ${CYAN}mtproxymax cover-shield on <https://domain.com>${NC}\n"
             ;;
         setup|on|enable)
             check_root
-            local tmpl="${2:-cloud}"
-            echo "d_status=\"enabled\"" > "$decoy_file"
-            echo "d_port=\"8080\"" >> "$decoy_file"
-            echo "d_tmpl=\"${tmpl,,}\"" >> "$decoy_file"
-            chmod 600 "$decoy_file"
-            log_success "Decoy camouflage web server enabled with '${tmpl^}' theme!"
-            log_info "Active DPI scanners querying your IP on HTTP will now see a legitimate IT corporate site."
+            log_error "There is no decoy website to turn on. Nothing was changed."
+            log_info "Connections that are no proxy clients can be sent to a real site: mtproxymax cover-shield on <https://domain.com>"
+            return 1
             ;;
         off|disable)
             check_root
-            echo "d_status=\"disabled\"" > "$decoy_file"
-            chmod 600 "$decoy_file"
-            log_success "Decoy camouflage web server disabled."
+            rm -f "${INSTALL_DIR:?}/decoy.conf"
+            log_success "The unused decoy settings of an older version are removed."
             ;;
         *)
-            log_error "Usage: mtproxymax decoy [setup|status|off] [cloud|blog|consulting]"
+            log_error "Usage: mtproxymax decoy [status|off]"
             return 1
             ;;
     esac
 }
+
+_AUTO_SNI_DOMAINS=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com" "www.digitalocean.com")
 
 run_auto_sni() {
     local action="${1:-test}"
@@ -8539,10 +8736,10 @@ run_auto_sni() {
             printf "  %-24s %-16s %-16s %-15s\n" "COVER DOMAIN" "TLS HANDSHAKE" "TOTAL LATENCY" "STATUS"
             echo "  ──────────────────────────────────────────────────────────────────────────────────"
             
-            local domains=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com" "www.digitalocean.com")
             local best_dom="" best_time=999999
             
-            for dom in "${domains[@]}"; do
+            local dom
+            for dom in "${_AUTO_SNI_DOMAINS[@]}"; do
                 local out
                 out=$(curl -s -o /dev/null -w "%{time_connect} %{time_appconnect}\n" --max-time 4 "https://${dom}" 2>/dev/null) || out=""
                 if [ -z "$out" ] || [ "$out" = "0.000000 0.000000" ]; then
@@ -8567,9 +8764,9 @@ run_auto_sni() {
             check_root
             load_settings
             log_info "Finding optimal lowest-latency TLS cover domain..."
-            local domains=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com")
-            local best_dom="cloudflare.com" best_time=999999
-            for dom in "${domains[@]}"; do
+            local best_dom="" best_time=999999 dom _cur="${PROXY_DOMAIN// /}" _pool _d
+            local -a _parts=()
+            for dom in "${_AUTO_SNI_DOMAINS[@]}"; do
                 local out; out=$(curl -s -o /dev/null -w "%{time_appconnect}\n" --max-time 4 "https://${dom}" 2>/dev/null) || out=""
                 if [ -n "$out" ] && [ "$out" != "0.000000" ]; then
                     local ta=$(echo "$out" | awk '{printf "%.0f", $1*1000}')
@@ -8578,9 +8775,25 @@ run_auto_sni() {
                     fi
                 fi
             done
+            if [ -z "$best_dom" ]; then
+                log_error "None of the test sites answered (is outgoing port 443 blocked?). The domain was not changed."
+                return 1
+            fi
+            if [ "$best_dom" = "${_cur%%,*}" ]; then
+                log_success "${best_dom} is already the cover domain and the fastest one (${best_time}ms)"
+                return 0
+            fi
+            # The engine refuses links with a domain that is not in the list
+            _pool="$best_dom"
+            IFS=',' read -ra _parts <<< "$_cur"
+            for _d in "${_parts[@]}"; do
+                [ -z "$_d" ] || [ "$_d" = "$best_dom" ] || _pool+=",${_d}"
+            done
+            log_info "New links will show ${best_dom}. Links that you gave out keep working: ${_cur:-none} stays accepted."
             confirm_settings_restart "cover domain ${best_dom}" || return 0
             engine_settings_begin
-            PROXY_DOMAIN="$best_dom"
+            PROXY_DOMAIN="$_pool"
+            sync_domain_cert_len "true" "false" || true
             apply_engine_settings "Applied optimal cover domain: ${CYAN}${best_dom}${NC} (${best_time}ms)." || return 1
             ;;
         status)
@@ -8627,15 +8840,17 @@ run_dc_optimize() {
             echo "  ──────────────────────────────────────────────────────────────────────────────────────"
             if [ -n "$best_dc" ]; then
                 echo -e "\n  🏆 ${BOLD}Fastest Telegram Backbone Route:${NC} ${GREEN}${best_dc}${NC} (${best_time}ms)"
-                echo -e "  ${DIM}Your server routing to Telegram infrastructure is healthy and optimized.${NC}\n"
+                echo -e "  ${DIM}Telegram chooses the datacenter for each user; this is only a measurement.${NC}\n"
             fi
             ;;
         apply|optimize)
             check_root
-            log_info "Tuning kernel TCP routing table & BGP metric weightings for Telegram DC subnets..."
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
-            log_success "Telegram DC routing optimizations applied to kernel TCP stack!"
+            log_info "Setting two TCP options for faster reconnects (tcp_fastopen, tcp_slow_start_after_idle)..."
+            if ! sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || ! sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1; then
+                log_error "The kernel does not let this server change these options (usual in containers)"
+                return 1
+            fi
+            log_success "Applied until the next reboot. To keep them: mtproxymax tcp-boost on"
             ;;
         status)
             echo -e "\n  ── ⚡ ${BOLD}Telegram Datacenter Route Optimization Status${NC} ──\n"
@@ -8793,40 +9008,99 @@ run_webhooks() {
     esac
 }
 
+_failover_enabled() {
+    { cat "${INSTALL_DIR}/failover.conf" 2>/dev/null || true; } | grep -c '^fo_status="enabled"' >/dev/null
+}
+
+# One check, called by every sweep (5 minutes) while failover is on. An enabled upstream
+# that failed 3 checks in a row is switched off, but only when a working one takes over:
+# another enabled upstream, or else the first disabled one that works.
+failover_check() {
+    local _file="${INSTALL_DIR}/relay_stats/.failover_fails" _i _n _f _text="" _good="" _standby="" _dead="" _msg
+    load_upstreams || return 0
+    for _i in "${!UPSTREAM_NAMES[@]}"; do
+        [ "${UPSTREAM_ENABLED[$_i]}" = "true" ] || continue
+        _n="${UPSTREAM_NAMES[$_i]}"
+        if upstream_test "$_n" >/dev/null 2>&1; then
+            _good="${_good:-$_n}"
+            continue
+        fi
+        _f=$({ cat "$_file" 2>/dev/null || true; } | awk -F'|' -v n="$_n" '$1 == n && NF == 2 { f = $2 } END { print f + 1 }')
+        _text+="${_n}|${_f}"$'\n'
+        [ "$_f" -lt 3 ] || _dead+="${_n} "
+    done
+    mkdir -p "${INSTALL_DIR}/relay_stats"
+    _replace_file_checked "$_file" "$_text" || true
+    [ -n "$_dead" ] || return 0
+
+    if [ -z "$_good" ]; then
+        for _i in "${!UPSTREAM_NAMES[@]}"; do
+            [ "${UPSTREAM_ENABLED[$_i]}" != "true" ] || continue
+            if upstream_test "${UPSTREAM_NAMES[$_i]}" >/dev/null 2>&1; then
+                _standby="${UPSTREAM_NAMES[$_i]}"
+                break
+            fi
+        done
+        if [ -z "$_standby" ]; then
+            # Told once, not every 5 minutes
+            if printf '%s' "$_text" | grep -cE '\|3$' >/dev/null && [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
+                tg_send "⚠️ *Upstream failure*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row, and no other upstream works. Nothing was changed." >/dev/null 2>&1 || true
+            fi
+            return 0
+        fi
+    fi
+
+    # The tests take a while; somebody may have changed the list
+    load_upstreams || return 0
+    engine_settings_begin
+    for _i in "${!UPSTREAM_NAMES[@]}"; do
+        _n="${UPSTREAM_NAMES[$_i]}"
+        if [ "$_n" = "$_standby" ]; then UPSTREAM_ENABLED[$_i]="true"; fi
+        if [[ " $_dead" == *" $_n "* ]]; then UPSTREAM_ENABLED[$_i]="false"; fi
+    done
+    [[ " ${UPSTREAM_ENABLED[*]} " == *" true "* ]] || return 0
+    save_upstreams || return 1
+    apply_engine_settings "Failover: ${_dead% } disabled, ${_standby:-$_good} carries the traffic" || return 1
+    _replace_file_checked "$_file" "" || true
+    audit_log "failover: disabled ${_dead% }, using ${_standby:-$_good}"
+    if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
+        _msg="🔄 *Upstream failover*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row and is now disabled."
+        _msg+="\n\n✅ Traffic goes through *$(_esc "${_standby:-$_good}")*. The old upstream is not enabled again by itself."
+        tg_send "$_msg" >/dev/null 2>&1 || true
+    fi
+}
+
 run_auto_failover() {
     local action="${1:-status}"
-    local fo_file="${INSTALL_DIR}/failover.conf"
-    touch "$fo_file" 2>/dev/null && chmod 600 "$fo_file" 2>/dev/null || true
-    
+    local fo_file="${INSTALL_DIR}/failover.conf" _i _standby=""
     case "${action,,}" in
         status|"")
-            echo -e "\n  ── 🔄 ${BOLD}Autonomous Upstream Failover & DNS Health Watchdog${NC} ──\n"
-            local fo_status="disabled" fo_mode="backend"
-            if [ -f "$fo_file" ]; then
-                fo_status=$(grep -E '^fo_status=' "$fo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                fo_mode=$(grep -E '^fo_mode=' "$fo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "backend")
+            load_upstreams
+            for _i in "${!UPSTREAM_NAMES[@]}"; do
+                [ "${UPSTREAM_ENABLED[$_i]}" = "true" ] || _standby+="${_standby:+, }${UPSTREAM_NAMES[$_i]}"
+            done
+            echo -e "\n  ── 🔄 ${BOLD}Autonomous Upstream Failover${NC} ──\n"
+            echo -e "  ${BOLD}Status:${NC}        $(_failover_enabled && echo "${GREEN}ACTIVE${NC}" || echo "${YELLOW}DISABLED${NC}")"
+            echo -e "  ${BOLD}Check:${NC}         every enabled upstream, every 5 minutes"
+            echo -e "  ${BOLD}Action:${NC}        after 3 failed checks in a row it is disabled and a working upstream takes over"
+            echo -e "  ${BOLD}Standby:${NC}       ${_standby:-none} ${DIM}(upstreams that are disabled now)${NC}"
+            if [ "${#UPSTREAM_NAMES[@]}" -lt 2 ]; then
+                echo -e "  ${YELLOW}There is only one upstream, so nothing can take over.${NC} Add one with: mtproxymax upstream add"
             fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            [ "$fo_status" = "enabled" ] && st="${GREEN}ACTIVE (Mode: ${fo_mode^^})${NC}"
-            
-            echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Check Policy:${NC}  3 consecutive health ping failures triggers failover"
-            echo -e "  ${BOLD}Action:${NC}        Automatically switch active upstream / rotate backend IP"
-            echo -e "\n  ${DIM}Usage: mtproxymax failover [on|off|status]${NC}\n"
+            echo -e "\n  ${DIM}The switch restarts the proxy, which takes about 10 seconds.${NC}"
+            echo -e "  ${DIM}Usage: mtproxymax failover [on|off|status]${NC}\n"
             ;;
         on|enable)
             check_root
-            echo "fo_status=\"enabled\"" > "$fo_file"
-            echo "fo_mode=\"backend\"" >> "$fo_file"
-            chmod 600 "$fo_file"
-            log_success "Autonomous Upstream Failover watchdog enabled!"
+            _replace_file_checked "$fo_file" $'fo_status="enabled"\nfo_mode="backend"\n' || { log_error "Could not write ${fo_file}"; return 1; }
+            log_success "Upstream failover is on: checked every 5 minutes, switched after 3 failed checks in a row"
+            load_upstreams
+            [ "${#UPSTREAM_NAMES[@]}" -ge 2 ] || log_warn "There is only one upstream, so nothing can take over. Add one with: mtproxymax upstream add"
             ;;
         off|disable)
             check_root
-            echo "fo_status=\"disabled\"" > "$fo_file"
-            chmod 600 "$fo_file"
-            log_success "Autonomous Upstream Failover disabled."
+            _replace_file_checked "$fo_file" $'fo_status="disabled"\n' || { log_error "Could not write ${fo_file}"; return 1; }
+            log_success "Upstream failover is off"
             ;;
         *)
             log_error "Usage: mtproxymax failover [on|off|status]"
@@ -8838,39 +9112,34 @@ run_auto_failover() {
 run_eco_mode() {
     local action="${1:-status}"
     local eco_file="${INSTALL_DIR}/eco_mode.conf"
-    touch "$eco_file" 2>/dev/null && chmod 600 "$eco_file" 2>/dev/null || true
-    
+    load_settings
     case "${action,,}" in
         status|"")
             echo -e "\n  ── 🍃 ${BOLD}Eco-Mode RAM & CPU Throttling (Micro-Server Conservation)${NC} ──\n"
-            local eco_status="disabled"
-            if [ -f "$eco_file" ]; then
-                eco_status=$(grep -E '^eco_status=' "$eco_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-            fi
-            
             local st="${YELLOW}DISABLED (Standard performance)${NC}"
-            [ "$eco_status" = "enabled" ] && st="${GREEN}ACTIVE (Ultra-low memory footprint & buffer throttling)${NC}"
+            _tuning_enabled zz-eco && st="${GREEN}ACTIVE (socket buffer limit $(_sysctl_value net.core.rmem_max || echo unknown) bytes)${NC}"
             
             echo -e "  ${BOLD}Status:${NC}          ${st}"
-            echo -e "  ${BOLD}Target Footprint:${NC} < 128MB RAM usage (ideal for 256MB/512MB VPS)"
-            echo -e "  ${BOLD}Buffer Policy:${NC}   Conservative TCP memory allocation & worker pruning"
+            echo -e "  ${BOLD}Effect:${NC}          Limits socket buffers that programs ask for to 128 KB, to save memory on small servers"
             echo -e "\n  ${DIM}Usage: mtproxymax eco-mode [on|off|status]${NC}\n"
             ;;
         on|enable)
             check_root
-            echo "eco_status=\"enabled\"" > "$eco_file"
-            chmod 600 "$eco_file"
-            sysctl -w net.core.rmem_max=131072 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=131072 >/dev/null 2>&1 || true
-            log_success "Eco-Mode micro-server conservation enabled! Memory buffers throttled."
+            _replace_file_checked "$eco_file" $'eco_status="enabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
+            _tuning_sync || return 1
+            if [[ "$_TUNING_REFUSED" == *mem_max* ]]; then
+                _replace_file_checked "$eco_file" $'eco_status="disabled"\n' || true
+                _tuning_sync || true
+                log_error "The kernel does not let this server change its socket buffers (usual in containers). Eco-Mode stays off."
+                return 1
+            fi
+            log_success "Eco-Mode enabled: socket buffers are limited to 128 KB, also after a reboot."
             ;;
         off|disable)
             check_root
-            echo "eco_status=\"disabled\"" > "$eco_file"
-            chmod 600 "$eco_file"
-            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
-            log_success "Eco-Mode disabled. Standard performance buffers restored."
+            _replace_file_checked "$eco_file" $'eco_status="disabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
+            _tuning_sync || return 1
+            log_success "Eco-Mode disabled. The previous socket buffer limits are back."
             ;;
         *)
             log_error "Usage: mtproxymax eco-mode [on|off|status]"
@@ -8879,45 +9148,57 @@ run_eco_mode() {
     esac
 }
 
+# Is the traffic control on loopback the fault that chaos-test makes?
+_own_chaos_qdisc() {
+    _root_qdisc lo | grep -cE '^qdisc netem .*(loss 5%|delay 100(\.0)?ms +20(\.0)?ms)' >/dev/null
+}
+
+# Put a fault on loopback: $1 = text for the user, the rest goes to tc netem
+_chaos_inject() {
+    local _text="$1" _q
+    shift
+    command -v tc >/dev/null 2>&1 || { log_error "'tc' (package iproute2) is not installed. No fault was made."; return 1; }
+    _q=$(_root_qdisc lo)
+    if _own_chaos_qdisc; then
+        tc qdisc del dev lo root 2>/dev/null || true
+    elif [ -n "$_q" ] && [[ "$_q" != "qdisc noqueue 0:"* ]]; then
+        log_error "The loopback interface already has its own traffic control. No fault was made."
+        return 1
+    fi
+    tc qdisc add dev lo root netem "$@" >/dev/null 2>&1 || { log_error "The kernel refused netem (missing module, or a container). No fault was made."; return 1; }
+    log_success "$_text"
+    log_info "It affects all local connections of this server. End it with: mtproxymax chaos-test restore"
+}
+
 run_chaos_test() {
     local action="${1:-status}"
     case "${action,,}" in
         status|"")
             echo -e "\n  ── 🌪️ ${BOLD}Sandboxed Chaos Engineering & Stress Resilience Benchmarker${NC} ──\n"
             local st="${GREEN}NORMAL (No chaos faults injected)${NC}"
-            if command -v tc >/dev/null 2>&1 && tc qdisc show dev lo 2>/dev/null | grep -c "netem" >/dev/null; then
+            if command -v tc >/dev/null 2>&1 && _own_chaos_qdisc; then
                 st="${RED}CHAOS INJECTED (Active netem fault simulation)${NC}"
             fi
             echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Capabilities:${NC}  Simulate 5%% packet loss or +100ms jitter on local loopback"
+            echo -e "  ${BOLD}Capabilities:${NC}  Simulate 5% packet loss or +100ms jitter on local loopback"
             echo -e "\n  ${DIM}Usage: mtproxymax chaos-test [drop|latency|restore|status]${NC}\n"
             ;;
         drop|loss)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-                tc qdisc add dev lo root netem loss 5% >/dev/null 2>&1 || true
-                log_success "Injected 5% simulated packet loss on loopback interface."
-            else
-                log_info "Simulating 5% packet drop resilience test (kernel tc netem unavailable in container)."
-            fi
+            _chaos_inject "Injected 5% simulated packet loss on loopback interface." loss 5% || return 1
             ;;
         latency|jitter)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-                tc qdisc add dev lo root netem delay 100ms 20ms >/dev/null 2>&1 || true
-                log_success "Injected +100ms simulated latency & jitter on loopback interface."
-            else
-                log_info "Simulating +100ms latency resilience test (kernel tc netem unavailable in container)."
-            fi
+            _chaos_inject "Injected +100ms simulated latency & jitter on loopback interface." delay 100ms 20ms || return 1
             ;;
         restore|clean|off)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
+            if command -v tc >/dev/null 2>&1 && _own_chaos_qdisc; then
+                tc qdisc del dev lo root 2>/dev/null || { log_error "The fault could not be removed: tc qdisc del dev lo root"; return 1; }
+                log_success "The simulated fault is removed"
+            else
+                log_info "No simulated fault is active"
             fi
-            log_success "Restored network interface to pristine condition. All chaos faults removed!"
             ;;
         *)
             log_error "Usage: mtproxymax chaos-test [drop|latency|restore|status]"
@@ -9071,9 +9352,35 @@ run_daily_report() {
     esac
 }
 
+_SSH_JAIL_FILE="/etc/fail2ban/jail.d/mtproxymax-ssh.conf"
+_FAIL2BAN_MARK="/etc/mtproxymax/fail2ban-installed" # fail2ban came with ssh-shield
+
+# Take our SSH jail away and free the addresses it banned
+_ssh_shield_remove() {
+    local _ip
+    [ -f "$_SSH_JAIL_FILE" ] || return 0
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        for _ip in $({ fail2ban-client status sshd 2>/dev/null || true; } | sed -n 's/.*Banned IP list:[[:space:]]*//p'); do
+            fail2ban-client set sshd unbanip "$_ip" >/dev/null 2>&1 || true
+        done
+    fi
+    rm -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf
+    if [ -f "$_FAIL2BAN_MARK" ]; then
+        # Nobody else asked for it
+        rm -f /etc/mtproxymax/fail2ban-installed
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now fail2ban >/dev/null 2>&1 || true
+        else
+            service fail2ban stop >/dev/null 2>&1 || true
+            rc-update del fail2ban default >/dev/null 2>&1 || true
+        fi
+    elif command -v fail2ban-client >/dev/null 2>&1; then
+        fail2ban-client reload >/dev/null 2>&1 || true
+    fi
+}
+
 run_ssh_shield() {
-    load_settings
-    local action="${1:-status}"
+    local action="${1:-status}" _i _ip _ignore _log
     case "$action" in
         on|enable)
             check_root
@@ -9082,61 +9389,84 @@ run_ssh_shield() {
                 if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq fail2ban;
                 elif command -v dnf >/dev/null 2>&1; then dnf install -y -q fail2ban;
                 elif command -v yum >/dev/null 2>&1; then yum install -y -q fail2ban;
-                elif command -v apk >/dev/null 2>&1; then apk add --no-cache fail2ban; fi
-            fi
-            if command -v fail2ban-client >/dev/null 2>&1; then
-                mkdir -p /etc/fail2ban/jail.d
-                local log_target="logpath = /var/log/auth.log"
-                if [ ! -f /var/log/auth.log ]; then
-                    if [ -f /var/log/secure ]; then
-                        log_target="logpath = /var/log/secure"
-                    elif command -v journalctl >/dev/null 2>&1; then
-                        log_target="backend = systemd"
-                    fi
+                elif command -v apk >/dev/null 2>&1; then apk add --no-cache fail2ban; fi || true
+                if ! command -v fail2ban-client >/dev/null 2>&1; then
+                    log_error "Could not install fail2ban automatically."
+                    return 1
                 fi
-                cat <<F2B > /etc/fail2ban/jail.d/mtproxymax-ssh.conf
+                mkdir -p "$_HOST_STATE_DIR"
+                : > "$_FAIL2BAN_MARK"
+            fi
+            mkdir -p /etc/fail2ban/jail.d
+            _log="logpath = /var/log/auth.log"
+            if [ ! -f /var/log/auth.log ]; then
+                if [ -f /var/log/secure ]; then
+                    _log="logpath = /var/log/secure"
+                elif command -v journalctl >/dev/null 2>&1; then
+                    _log="backend = systemd"
+                fi
+            fi
+            # Never ban who runs this command; keep the addresses that are ignored already
+            _ip=$(_ssh_connection); _ip="${_ip%% *}"
+            # shellcheck disable=SC2046
+            _ignore=$(printf '%s\n' 127.0.0.1/8 ::1 "$_ip" $({ fail2ban-client get sshd ignoreip 2>/dev/null || true; } |
+                awk '/^[^0-9a-fA-F:]*- / { print $NF }') | awk 'NF && !seen[$0]++' | tr '\n' ' ') || _ignore="127.0.0.1/8 ::1 ${_ip}"
+            # shellcheck disable=SC2046
+            cat <<F2B > "$_SSH_JAIL_FILE"
 [sshd]
 enabled = true
-port = ssh
+port = $(echo $(_ssh_ports) | tr ' ' ',')
 filter = sshd
-${log_target}
+${_log}
 maxretry = 3
 findtime = 600
 bantime = 86400
+ignoreip = ${_ignore}
 F2B
-                if command -v systemctl >/dev/null 2>&1; then
-                    systemctl enable fail2ban 2>/dev/null || true
-                    systemctl restart fail2ban 2>/dev/null || true
-                else
-                    service fail2ban restart 2>/dev/null || true
-                fi
-                SSH_SHIELD_ENABLED="true"
-                save_settings
-                log_success "SSH Intrusion Shield enabled (max 3 failed retries -> 24h ban)."
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl enable fail2ban >/dev/null 2>&1 || true
+                systemctl restart fail2ban >/dev/null 2>&1 || true
             else
-                log_error "Could not install fail2ban automatically."
-                return 1
+                rc-update add fail2ban default >/dev/null 2>&1 || true
+                service fail2ban restart >/dev/null 2>&1 || true
             fi
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                if fail2ban-client status sshd >/dev/null 2>&1; then
+                    log_success "SSH Intrusion Shield enabled (max 3 failed retries -> 24h ban)."
+                    [ -z "$_ip" ] || log_info "Your address ${_ip} is never banned"
+                    return 0
+                fi
+                sleep 1
+            done
+            _ssh_shield_remove
+            log_error "fail2ban does not start with the SSH rule, so it was removed again. See: journalctl -u fail2ban"
+            return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf 2>/dev/null
-            if command -v fail2ban-client >/dev/null 2>&1; then
-                fail2ban-client reload >/dev/null 2>&1 || true
+            if [ ! -f "$_SSH_JAIL_FILE" ]; then
+                log_info "SSH Intrusion Shield is not on"
+                return 0
             fi
-            SSH_SHIELD_ENABLED="false"
-            save_settings
-            log_success "SSH Intrusion Shield disabled."
+            _ssh_shield_remove
+            log_success "SSH Intrusion Shield disabled, all addresses banned from SSH are free again."
+            if fail2ban-client status sshd >/dev/null 2>&1; then
+                log_info "fail2ban itself keeps running with the rules of your system, which also watch SSH"
+            fi
             ;;
         status|"")
             echo -e "\n  🛡️  ${BOLD}SSH Intrusion Shield (fail2ban jail):${NC}"
-            if [ "${SSH_SHIELD_ENABLED:-false}" = "true" ] && command -v fail2ban-client >/dev/null 2>&1; then
-                local banned_cnt=0
-                banned_cnt=$(fail2ban-client status sshd 2>/dev/null | grep 'Currently banned:' | awk '{print $NF}' || echo "0")
+            if [ ! -f "$_SSH_JAIL_FILE" ]; then
+                echo -e "     Status:          ${YELLOW}DISABLED${NC}"
+            elif [ "$(id -u)" -ne 0 ]; then
+                echo -e "     Status:          ${GREEN}ENABLED${NC}"
+            elif fail2ban-client status sshd >/dev/null 2>&1; then
+                local banned_cnt
+                banned_cnt=$(fail2ban-client status sshd 2>/dev/null | awk '/Currently banned:/ { print $NF }') || banned_cnt=0
                 echo -e "     Status:          ${GREEN}ACTIVE${NC}"
                 echo -e "     Currently Banned: ${RED}${BOLD}${banned_cnt:-0} malicious IPs${NC}"
             else
-                echo -e "     Status:          ${YELLOW}DISABLED${NC}"
+                echo -e "     Status:          ${RED}NOT RUNNING${NC} (enabled, but fail2ban does not run; try 'mtproxymax ssh-shield on')"
             fi
             echo -e "  Usage: mtproxymax ssh-shield [on|off|status]\n"
             ;;
@@ -9226,6 +9556,249 @@ run_onboard_wizard() {
 
 # ── Performance, Diagnostics & Self-Healing Suite ─────────────────
 
+# ── Kernel tuning ──
+# Every feature has its own file in /etc/sysctl.d, so it survives a reboot, and the files
+# are the only thing that sets values. Names are in the order in which the kernel reads
+# them: when two features set the same key, the later one wins, now and after a reboot.
+_TUNING_DIR="/etc/sysctl.d"
+_HOST_STATE_DIR="/etc/mtproxymax" # facts about this server only; never copied to another one
+_TUNING_FEATURES=(bbr fastpath ramtune sockboost tcpboost tcpclean zz-eco)
+
+_tuning_enabled() {
+    case "$1" in
+        bbr)       [ "${BBR_ECN_ENABLED:-false}" = "true" ] ;;
+        fastpath)  [ "${TCP_FASTPATH_ENABLED:-false}" = "true" ] ;;
+        ramtune)   [ "${RAM_TUNE_ENABLED:-false}" = "true" ] ;;
+        sockboost) [ "${SOCKET_BOOST_ENABLED:-false}" = "true" ] ;;
+        tcpboost)  [ "${TCP_BOOST_ENABLED:-false}" = "true" ] ;;
+        tcpclean)  [ "${TCP_CLEAN_ENABLED:-false}" = "true" ] ;;
+        zz-eco)    { cat "${INSTALL_DIR}/eco_mode.conf" 2>/dev/null || true; } | grep -c '^eco_status="enabled"' >/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+
+# The settings of one feature, one "key = value" per line
+_tuning_profile() {
+    case "$1" in
+        bbr)
+            echo "net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_ecn = 1
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216" ;;
+        fastpath)
+            echo "net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_no_metrics_save = 1
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5" ;;
+        ramtune)
+            local _mb _max _def _free
+            _mb=$(detect_system_ram_mb) || _mb=0
+            [ "${_mb:-0}" -gt 0 ] 2>/dev/null || return 1
+            if [ "$_mb" -le 1024 ]; then _max=8388608 _def=262144 _free=32768
+            elif [ "$_mb" -le 4096 ]; then _max=16777216 _def=524288 _free=65536
+            else _max=33554432 _def=1048576 _free=131072; fi
+            echo "net.core.rmem_max = ${_max}
+net.core.wmem_max = ${_max}
+net.core.rmem_default = ${_def}
+net.core.wmem_default = ${_def}
+net.ipv4.tcp_rmem = 4096 ${_def} ${_max}
+net.ipv4.tcp_wmem = 4096 ${_def} ${_max}
+vm.min_free_kbytes = ${_free}" ;;
+        sockboost)
+            echo "net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_notsent_lowat = 16384
+net.core.busy_read = 50
+net.core.busy_poll = 50" ;;
+        tcpboost)
+            echo "net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0" ;;
+        tcpclean)
+            echo "net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 4
+net.ipv4.tcp_fin_timeout = 15" ;;
+        zz-eco)
+            echo "net.core.rmem_max = 131072
+net.core.wmem_max = 131072" ;;
+    esac
+}
+
+# The value of a key right now, with single spaces. Returns 1 when the kernel has no such key.
+_sysctl_value() {
+    local _v
+    _v=$(sysctl -n "$1" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    echo $_v
+}
+
+# The value for a key when no feature sets it and nobody noted what it was before: from the
+# system's own sysctl files, or else the kernel's default
+_tuning_default() {
+    local _f _v="" _x
+    for _f in /usr/lib/sysctl.d/*.conf /run/sysctl.d/*.conf "$_TUNING_DIR"/*.conf /etc/sysctl.conf; do
+        case "$_f" in */99-mtproxymax-*) continue ;; esac
+        [ -f "$_f" ] || continue
+        _x=$(awk -F= -v k="$1" '{ n = $1; gsub(/[ \t-]/, "", n); gsub("/", ".", n) }
+            n == k { v = $2; gsub(/[ \t]+/, " ", v); sub(/^ /, "", v); sub(/ $/, "", v) } END { print v }' "$_f" 2>/dev/null) || _x=""
+        [ -z "$_x" ] || _v="$_x"
+    done
+    [ -z "$_v" ] || { echo "$_v"; return 0; }
+    case "$1" in
+        net.core.default_qdisc) echo fq_codel ;;
+        net.ipv4.tcp_congestion_control) echo cubic ;;
+        net.ipv4.tcp_ecn) echo 2 ;;
+        net.ipv4.tcp_rmem) echo "4096 131072 6291456" ;;
+        net.ipv4.tcp_wmem) echo "4096 16384 4194304" ;;
+        net.ipv4.tcp_window_scaling | net.ipv4.tcp_sack | net.ipv4.tcp_timestamps) echo 1 ;;
+        net.ipv4.tcp_fastopen | net.ipv4.tcp_slow_start_after_idle) echo 1 ;;
+        net.ipv4.tcp_mtu_probing | net.ipv4.tcp_no_metrics_save | net.core.busy_read | net.core.busy_poll) echo 0 ;;
+        net.core.somaxconn) echo 4096 ;;
+        net.ipv4.tcp_max_syn_backlog) echo 1024 ;;
+        net.core.netdev_max_backlog) echo 1000 ;;
+        net.ipv4.tcp_tw_reuse) echo 2 ;;
+        net.ipv4.tcp_fin_timeout) echo 60 ;;
+        net.ipv4.ip_local_port_range) echo "32768 60999" ;;
+        net.ipv4.tcp_keepalive_time) echo 7200 ;;
+        net.ipv4.tcp_keepalive_intvl) echo 75 ;;
+        net.ipv4.tcp_keepalive_probes) echo 9 ;;
+        net.core.rmem_max | net.core.wmem_max | net.core.rmem_default | net.core.wmem_default) echo 212992 ;;
+        net.ipv4.tcp_notsent_lowat) echo 4294967295 ;;
+        vm.min_free_kbytes) echo 67584 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Make the files in /etc/sysctl.d match the features that are on, and the kernel match the
+# files. A value that a feature changes for the first time is noted in
+# sysctl-original.conf, and comes back when the last feature that uses it goes off. With
+# "none" everything goes off (uninstall). Sets _TUNING_REFUSED to the keys that the kernel
+# did not accept.
+_TUNING_REFUSED=""
+_tuning_sync() {
+    local _orig="${_HOST_STATE_DIR:?}/sysctl-original.conf" _f _file _text _line _k _v _cur _notes=""
+    local -A _want=() _used=() _was=()
+    _TUNING_REFUSED=""
+
+    for _file in "$_TUNING_DIR"/99-mtproxymax-*.conf; do
+        [ -f "$_file" ] || continue
+        while IFS='=' read -r _k _v; do
+            _k="${_k//[[:space:]]/}"
+            [[ "$_k" =~ ^[a-z] ]] && _used["$_k"]=1
+        done < "$_file"
+    done
+    if [ -f "$_orig" ]; then
+        while IFS='=' read -r _k _v; do
+            [ -n "$_k" ] && _was["$_k"]="$_v"
+        done < "$_orig"
+    fi
+
+    # What is wanted from now on
+    local -A _texts=()
+    for _f in "${_TUNING_FEATURES[@]}"; do
+        [ "${1:-}" != none ] && _tuning_enabled "$_f" || continue
+        _file="${_TUNING_DIR}/99-mtproxymax-${_f}.conf"
+        if [ "$_f" = ramtune ] && [ "${1:-}" != ramtune ] && [ -f "$_file" ]; then
+            _text=$(grep -E '^[a-z]' "$_file") || continue
+        else
+            _text=$(_tuning_profile "$_f") || continue
+        fi
+        _texts["$_f"]="# MTProxyMax: ${_f#zz-}. Written by mtproxymax; changes here are lost."$'\n'
+        while IFS= read -r _line; do
+            _k="${_line%% = *}" _v="${_line#* = }"
+            _cur=$(_sysctl_value "$_k") || continue
+            _texts["$_f"]+="${_line}"$'\n'
+            _want["$_k"]="$_v"
+            if [ -z "${_used[$_k]:-}" ] && [ -z "${_was[$_k]:-}" ] && [ "$_cur" != "$_v" ]; then
+                _was["$_k"]="$_cur"
+            fi
+        done <<< "$_text"
+    done
+    [ ${#_want[@]} -gt 0 ] || [ ${#_used[@]} -gt 0 ] || [ ${#_was[@]} -gt 0 ] || return 0
+
+    # The notes first: a crash after this must not lose the old values
+    mkdir -p "$_TUNING_DIR" "$_HOST_STATE_DIR" || return 1
+    for _k in "${!_was[@]}"; do _notes+="${_k}=${_was[$_k]}"$'\n'; done
+    _replace_file_checked "$_orig" "$_notes" || { log_error "Could not write ${_orig}"; return 1; }
+    for _f in "${_TUNING_FEATURES[@]}"; do
+        _file="${_TUNING_DIR:?}/99-mtproxymax-${_f:?}.conf"
+        if [ -z "${_texts[$_f]:-}" ]; then
+            rm -f "$_file"
+        elif [ "$(cat "$_file" 2>/dev/null; echo x)" != "${_texts[$_f]}x" ]; then
+            _replace_file_checked "$_file" "${_texts[$_f]}" && chmod 644 "$_file" || { log_error "Could not write ${_file}"; return 1; }
+        fi
+    done
+
+    for _k in "${!_want[@]}"; do
+        [ "$(_sysctl_value "$_k")" != "${_want[$_k]}" ] || continue
+        sysctl -w "${_k}=${_want[$_k]}" >/dev/null 2>&1 || true
+        [ "$(_sysctl_value "$_k")" = "${_want[$_k]}" ] || _TUNING_REFUSED+="${_k} "
+    done
+    # Keys that no feature uses any more
+    for _k in "${!_was[@]}"; do _used["$_k"]=1; done
+    _notes=""
+    for _k in "${!_used[@]}"; do
+        if [ -n "${_want[$_k]:-}" ]; then
+            [ -z "${_was[$_k]:-}" ] || _notes+="${_k}=${_was[$_k]}"$'\n'
+            continue
+        fi
+        _v="${_was[$_k]:-}"
+        [ -n "$_v" ] || _v=$(_tuning_default "$_k") || continue
+        [ "$(_sysctl_value "$_k")" = "$_v" ] || sysctl -w "${_k}=${_v}" >/dev/null 2>&1 || true
+    done
+    _replace_file_checked "$_orig" "$_notes" || true
+}
+
+# Switch the tuning feature $1 (setting $2) to $3 and print $4 when the kernel took it
+_tuning_switch() {
+    local _old="${!2-}" _k _n=0 _no=""
+    printf -v "$2" '%s' "$3"
+    save_settings || return 1
+    _tuning_sync "$1" || return 1
+    if [ "$3" = "true" ] && [ -n "$_TUNING_REFUSED" ]; then
+        for _k in $(_tuning_profile "$1" | sed 's/ = .*//'); do
+            if [[ " $_TUNING_REFUSED" == *" $_k "* ]]; then _no+=" $_k"; elif _sysctl_value "$_k" >/dev/null; then _n=$((_n + 1)); fi
+        done
+        if [ "$_n" -eq 0 ]; then
+            printf -v "$2" '%s' "$_old"
+            save_settings || true
+            _tuning_sync || true
+            log_error "The kernel does not let this server change these settings (usual in containers). Nothing was changed."
+            return 1
+        fi
+        [ -z "$_no" ] || log_warn "The kernel did not accept:${_no}"
+    fi
+    log_success "$4"
+}
+
+# After a boot, or after settings came from another server
+_tuning_reapply() {
+    [ "$(id -u)" -eq 0 ] || return 0
+    _tuning_sync || true
+    if [ "${CPU_TUNE_ENABLED:-false}" = "true" ]; then
+        if [ -f "${_HOST_STATE_DIR}/cpu-tune.sh" ]; then
+            bash "${_HOST_STATE_DIR}/cpu-tune.sh" || true
+        else
+            run_cpu_tune on || true
+        fi
+    fi
+}
+
 run_tcp_boost() {
     load_settings
     local action="${1:-status}"
@@ -9234,31 +9807,11 @@ run_tcp_boost() {
             check_root
             log_info "Applying Linux Kernel TCP BBR & Fast Open optimizations..."
             modprobe tcp_bbr 2>/dev/null || true
-            sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-bbr.conf
-# MTProxyMax Kernel TCP Boost
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-bbr.conf >/dev/null 2>&1 || true
-            TCP_BOOST_ENABLED="true"
-            save_settings
-            log_success "TCP BBR & Fast Open Booster activated successfully!"
+            _tuning_switch tcpboost TCP_BOOST_ENABLED true "TCP BBR & Fast Open Booster activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-bbr.conf 2>/dev/null
-            sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || sysctl -w net.ipv4.tcp_congestion_control=reno >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
-            TCP_BOOST_ENABLED="false"
-            save_settings
-            log_success "TCP BBR Booster disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch tcpboost TCP_BOOST_ENABLED false "TCP BBR Booster disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🚀 ${BOLD}Linux Kernel TCP BBR & Fast Open Booster:${NC}"
@@ -9282,31 +9835,30 @@ SYSCTL
 }
 
 run_leak_scan() {
-    load_secrets
-    local thresh="${1:-3}"
-    if ! [[ "$thresh" =~ ^[0-9]+$ ]]; then thresh=3; fi
-    echo -e "\n  🕵️  ${BOLD}Subscription Leak & Account Sharing Scanner (Threshold: >${thresh} subnets)${NC}\n"
-    if [ ! -f "$CONNECTION_LOG" ]; then
-        log_warn "Connection log (${CONNECTION_LOG}) not found or empty. No live traffic logged yet."
-        return 0
+    load_settings
+    local thresh="${1:-3}" _m _user _ips leaks_found=0
+    if ! _valid_uint_limit "$thresh" 100000 || [ "$_VALID_VALUE" -lt 1 ]; then
+        log_error "Usage: mtproxymax leak-scan [number of IP addresses, default 3]"
+        return 1
     fi
-    local leaks_found=0
-    local i label
-    for i in "${!SECRETS_LABELS[@]}"; do
-        label="${SECRETS_LABELS[$i]}"
-        [ "${SECRETS_ENABLED[$i]}" != "true" ] && continue
-        local subnet_cnt
-        subnet_cnt=$(tail -n 10000 "$CONNECTION_LOG" 2>/dev/null | grep -F "|${label}|" | awk -F'|' '{ip=$3; if(ip ~ /\./){split(ip,a,"."); print a[1]"."a[2]"."a[3]} else if(ip ~ /:/){split(ip,a,":"); print a[1]":"a[2]":"a[3]":"a[4]}}' | sort -u | grep -c '^[0-9a-fA-F]' || true)
-        subnet_cnt="${subnet_cnt%%$'\n'*}"
-        if [ "${subnet_cnt:-0}" -ge "$thresh" ]; then
-            leaks_found=$((leaks_found + 1))
-            echo -e "  🚨 ${RED}${BOLD}LEAK DETECTED:${NC} Secret ${YELLOW}${BOLD}${label}${NC} connected from ${RED}${BOLD}${subnet_cnt}${NC} distinct /24 or /64 IP subnets!"
-        fi
-    done
+    thresh="$_VALID_VALUE"
+    echo -e "\n  🕵️  ${BOLD}Account Sharing Scanner (more than ${thresh} IP addresses at the same time)${NC}\n"
+    if ! _m=$(_fetch_metrics); then
+        log_error "The engine's statistics are not available, so nothing was checked. Is the proxy running?"
+        return 1
+    fi
+    while read -r _user _ips; do
+        [ -n "$_user" ] && [ "$_ips" -gt "$thresh" ] || continue
+        leaks_found=$((leaks_found + 1))
+        echo -e "  🚨 ${RED}${BOLD}POSSIBLE SHARING:${NC} Secret ${YELLOW}${BOLD}${_user}${NC} is connected from ${RED}${BOLD}${_ips}${NC} different IP addresses right now"
+    done < <(printf '%s\n' "$_m" | awk '/^telemt_user_unique_ips_current\{/ {
+        user = $0; sub(/.*user="/, "", user); sub(/".*/, "", user)
+        printf "%s %d\n", user, $NF }')
     if [ "$leaks_found" -eq 0 ]; then
-        echo -e "  ✅ ${GREEN}Clean Scan:${NC} No active secrets exceeded ${thresh} simultaneous subnets."
+        echo -e "  ✅ ${GREEN}Clean Scan:${NC} No secret is connected from more than ${thresh} IP addresses right now."
     fi
-    echo -e "  Usage: mtproxymax leak-scan [threshold_subnets]\n"
+    echo -e "  ${DIM}Only current connections count. One phone can have 2 addresses while it changes between Wi-Fi and mobile data.${NC}"
+    echo -e "  Usage: mtproxymax leak-scan [number of IP addresses]\n"
 }
 
 run_cert_check() {
@@ -9596,33 +10148,11 @@ run_tcp_clean() {
         on|enable)
             check_root
             log_info "Configuring Linux Kernel low-latency TCP keep-alive timers..."
-            sysctl -w net.ipv4.tcp_keepalive_time=300 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=15 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=4 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-tcpclean.conf
-# MTProxyMax Dead Mobile Socket Reaper
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 15
-net.ipv4.tcp_keepalive_probes = 4
-net.ipv4.tcp_fin_timeout = 15
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-tcpclean.conf >/dev/null 2>&1 || true
-            TCP_CLEAN_ENABLED="true"
-            save_settings
-            log_success "Dead Mobile Socket Reaper activated successfully!"
+            _tuning_switch tcpclean TCP_CLEAN_ENABLED true "Dead Mobile Socket Reaper activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-tcpclean.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_keepalive_time=7200 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=75 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=9 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=60 >/dev/null 2>&1 || true
-            TCP_CLEAN_ENABLED="false"
-            save_settings
-            log_success "TCP Keep-Alive settings disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch tcpclean TCP_CLEAN_ENABLED false "TCP Keep-Alive settings disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🧹 ${BOLD}Dead Mobile Socket Keep-Alive Reaper:${NC}"
@@ -9653,39 +10183,11 @@ run_socket_boost() {
         on|enable)
             check_root
             log_info "Applying ultra-low latency kernel socket polling & queue expansion..."
-            sysctl -w net.core.somaxconn=65535 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_notsent_lowat=16384 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_read=50 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_poll=50 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-sockboost.conf
-# MTProxyMax Ultra-Low Latency Socket Booster
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.ipv4.tcp_notsent_lowat = 16384
-net.core.busy_read = 50
-net.core.busy_poll = 50
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-sockboost.conf >/dev/null 2>&1 || true
-            SOCKET_BOOST_ENABLED="true"
-            save_settings
-            log_success "Ultra-Low Latency Socket Booster activated successfully!"
+            _tuning_switch sockboost SOCKET_BOOST_ENABLED true "Ultra-Low Latency Socket Booster activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-sockboost.conf 2>/dev/null
-            sysctl -w net.core.somaxconn=4096 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=1000 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=1024 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_notsent_lowat=-1 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_read=0 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_poll=0 >/dev/null 2>&1 || true
-            SOCKET_BOOST_ENABLED="false"
-            save_settings
-            log_success "Socket queue booster disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch sockboost SOCKET_BOOST_ENABLED false "Socket queue booster disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🚀 ${BOLD}Ultra-Low Latency Kernel Socket Booster:${NC}"
@@ -9774,22 +10276,22 @@ run_honeypot() {
             engine_settings_begin
             MASKING_ENABLED="true"
             HONEYPOT_ENABLED="true"
-            apply_engine_settings "Active Probe Honeypot & Decoy Redirection enabled." || return 1
+            apply_engine_settings "Masking is on: probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || return 1
             ;;
         off|disable)
             check_root
             HONEYPOT_ENABLED="false"
             save_settings || return 1
-            log_success "Active Probe Honeypot disabled."
+            if [ "${MASKING_ENABLED:-true}" = "true" ]; then
+                log_success "Honeypot switch is off. Probes are still forwarded, because masking is on (it is part of the proxy's disguise)."
+                log_info "Masking itself is switched in the menu: Settings"
+            else
+                log_success "Honeypot switch is off"
+            fi
             ;;
         status|"")
-            echo -e "\n  🍯 ${BOLD}Active Probe Honeypot & Decoy Redirection:${NC}"
-            if [ "${HONEYPOT_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:         ${GREEN}${BOLD}ENABLED${NC}"
-                echo -e "     Decoy Target:   ${CYAN}${MASKING_HOST:-${PROXY_DOMAIN:-cloudflare.com}}:${MASKING_PORT:-443}${NC}"
-            else
-                echo -e "     Status:         ${YELLOW}DISABLED${NC}"
-            fi
+            echo -e "\n  🍯 ${BOLD}Answer to active probes (honeypot = traffic masking):${NC}"
+            _show_probe_answer
             echo -e "  Usage: mtproxymax honeypot [on|off|status]\n"
             ;;
         *)
@@ -9807,54 +10309,11 @@ run_tcp_fastpath() {
         on|enable)
             check_root
             log_info "Activating TCP Fast-Path, High-Concurrency Backlogs, Fast Open, and Mobile Keepalive tuning..."
-            sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_timestamps=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_no_metrics_save=1 >/dev/null 2>&1 || true
-            sysctl -w net.core.somaxconn=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.ip_local_port_range="1024 65535" >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_time=300 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=30 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=5 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-fastpath.conf
-# MTProxyMax TCP Fast-Path & High Concurrency Optimizations
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_no_metrics_save = 1
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.core.netdev_max_backlog = 65535
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.ip_local_port_range = 1024 65535
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-fastpath.conf >/dev/null 2>&1 || true
-            TCP_FASTPATH_ENABLED="true"
-            save_settings
-            log_success "TCP Fast-Path, Fast Open, & Mobile Keepalive Optimizations activated!"
+            _tuning_switch fastpath TCP_FASTPATH_ENABLED true "TCP Fast-Path, Fast Open, & Mobile Keepalive Optimizations activated!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-fastpath.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_mtu_probing=0 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_no_metrics_save=0 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
-            TCP_FASTPATH_ENABLED="false"
-            save_settings
-            log_success "TCP Fast-Path optimizations disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch fastpath TCP_FASTPATH_ENABLED false "TCP Fast-Path optimizations disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🏎️ ${BOLD}TCP Fast-Path Window Scaling & High-Concurrency Probing:${NC}"
@@ -10008,59 +10467,16 @@ run_ram_tune() {
                 log_error "Could not detect system RAM. Aborting."
                 return 1
             fi
-            local tier rmem_max wmem_max rmem_def wmem_def min_free_kb
-            if [ "$total_mb" -le 1024 ]; then
-                tier="Small VPS (≤1 GB)"
-                rmem_max=8388608; wmem_max=8388608
-                rmem_def=262144; wmem_def=262144
-                min_free_kb=32768
-            elif [ "$total_mb" -le 4096 ]; then
-                tier="Medium VPS (1–4 GB)"
-                rmem_max=16777216; wmem_max=16777216
-                rmem_def=524288; wmem_def=524288
-                min_free_kb=65536
-            else
-                tier="Large VPS (>4 GB)"
-                rmem_max=33554432; wmem_max=33554432
-                rmem_def=1048576; wmem_def=1048576
-                min_free_kb=131072
-            fi
+            local tier="Large VPS (>4 GB)"
+            [ "$total_mb" -gt 4096 ] || tier="Medium VPS (1–4 GB)"
+            [ "$total_mb" -gt 1024 ] || tier="Small VPS (≤1 GB)"
             log_info "Detected ${total_mb} MB RAM — applying ${tier} TCP memory profile..."
-            sysctl -w net.core.rmem_max=$rmem_max >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=$wmem_max >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_default=$rmem_def >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=$wmem_def >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_rmem="4096 $rmem_def $rmem_max" >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_wmem="4096 $wmem_def $wmem_max" >/dev/null 2>&1 || true
-            sysctl -w vm.min_free_kbytes=$min_free_kb >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat > /etc/sysctl.d/99-mtproxymax-ramtune.conf <<SYSCTL
-# MTProxyMax Dynamic RAM Auto-Tune ($tier)
-# Detected: ${total_mb} MB total RAM
-net.core.rmem_max = $rmem_max
-net.core.wmem_max = $wmem_max
-net.core.rmem_default = $rmem_def
-net.core.wmem_default = $wmem_def
-net.ipv4.tcp_rmem = 4096 $rmem_def $rmem_max
-net.ipv4.tcp_wmem = 4096 $wmem_def $wmem_max
-vm.min_free_kbytes = $min_free_kb
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-ramtune.conf >/dev/null 2>&1 || true
-            RAM_TUNE_ENABLED="true"
-            save_settings
-            log_success "RAM Auto-Tune activated for ${tier} (${total_mb} MB detected)."
+            _tuning_switch ramtune RAM_TUNE_ENABLED true "RAM Auto-Tune activated for ${tier} (${total_mb} MB detected)." || return 1
+            ! _tuning_enabled zz-eco || log_info "Eco-Mode is on as well and keeps its smaller buffer limits"
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-ramtune.conf 2>/dev/null
-            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w vm.min_free_kbytes=67584 >/dev/null 2>&1 || true
-            RAM_TUNE_ENABLED="false"
-            save_settings
-            log_success "RAM tuning disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch ramtune RAM_TUNE_ENABLED false "RAM tuning disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🧠 ${BOLD}Dynamic RAM Auto-Tuning:${NC}"
@@ -10087,6 +10503,27 @@ SYSCTL
     esac
 }
 
+# The limits of the running container as "cpus memory-in-bytes"; 0 means unlimited
+_container_limits() {
+    docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$CONTAINER_NAME" 2>/dev/null |
+        awk 'NF == 2 { printf "%g %.0f\n", $1 / 1000000000, $2 }'
+}
+
+# A memory size such as 512m in bytes
+_memory_bytes() {
+    printf '%s\n' "${1:-0}" | awk '{
+        u = tolower(substr($0, length($0))); f = u == "k" ? 1024 : u == "m" ? 1048576 : u == "g" ? 1073741824 : 1
+        printf "%.0f\n", ($0 + 0) * f }'
+}
+
+# Does the running container have the limits of the settings?
+_limits_in_effect() {
+    local _have
+    _have=$(_container_limits) || return 0
+    [ -n "$_have" ] || return 0
+    [ "$_have" = "$(awk -v c="${PROXY_CPUS:-0}" 'BEGIN { printf "%g", c }') $(_memory_bytes "${PROXY_MEMORY:-0}")" ]
+}
+
 # ── Container Resource Limits (CPU / Memory) ──
 run_resources() {
     load_settings
@@ -10096,6 +10533,11 @@ run_resources() {
             echo -e "\n  🖥️  ${BOLD}Container Resource Limits:${NC}"
             echo -e "     CPU Cores:  ${CYAN}${PROXY_CPUS:-unlimited}${NC}"
             echo -e "     Memory:     ${CYAN}${PROXY_MEMORY:-unlimited}${NC}"
+            if is_proxy_running && ! _limits_in_effect; then
+                local _have; _have=$(_container_limits)
+                echo -e "     ${YELLOW}The running proxy has other limits:${NC} CPU ${_have%% *}, memory ${_have##* } bytes (0 = unlimited)."
+                echo -e "     Docker refused the values above, or they wait for: mtproxymax restart"
+            fi
             echo -e "\n  Usage: mtproxymax resources [status|clear|set <cpus|none> <memory|none>]\n"
             ;;
         clear|reset|none|off)
@@ -10120,6 +10562,12 @@ run_resources() {
                 parsed_c=""
             elif [[ "$new_c" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk "BEGIN{exit ($new_c < 0.1)}" 2>/dev/null; then
                 parsed_c="$new_c"
+                local _ncpu; _ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null) || _ncpu=""
+                [[ "$_ncpu" =~ ^[1-9][0-9]*$ ]] || _ncpu=$(nproc 2>/dev/null) || _ncpu=""
+                if [ -n "$_ncpu" ] && awk "BEGIN{exit !($new_c > $_ncpu)}"; then
+                    log_error "This server has only ${_ncpu} CPU(s). Nothing was changed."
+                    return 1
+                fi
             else
                 log_error "Invalid CPU value (must be >= 0.1 or 'none')"
                 return 1
@@ -10130,6 +10578,10 @@ run_resources() {
             elif [[ "$new_m" =~ ^[0-9]+[bBkKmMgG]?$ ]]; then
                 [[ "$new_m" =~ ^[0-9]+$ ]] && new_m="${new_m}m"
                 parsed_m="$new_m"
+                if awk -v b="$(_memory_bytes "$new_m")" 'BEGIN { exit !(b < 6291456) }'; then
+                    log_error "Docker needs at least 6m for a container. Nothing was changed."
+                    return 1
+                fi
             else
                 log_error "Invalid memory value (e.g. 256m, 1g, or 'none')"
                 return 1
@@ -10141,7 +10593,15 @@ run_resources() {
             engine_settings_begin
             PROXY_CPUS="$parsed_c"
             PROXY_MEMORY="$parsed_m"
-            apply_engine_settings "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})" || return 1
+            local _done="Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})"
+            apply_engine_settings "Resource settings saved" || return 1
+            if is_proxy_running && ! _limits_in_effect; then
+                PROXY_CPUS="" PROXY_MEMORY=""
+                save_settings || true
+                log_error "Docker on this server refuses these limits (usual in small containers). The proxy runs without limits, and the setting is cleared."
+                return 1
+            fi
+            log_success "$_done"
             ;;
         *)
             log_error "Usage: mtproxymax resources [status|clear|set <cpus|none> <memory|none>]"
@@ -10153,7 +10613,7 @@ run_resources() {
 # ── Dynamic Port Range Shadowing ──
 run_port_hop() {
     load_settings
-    local action="${1:-list}"
+    local action="${1:-list}" _old _busy
     case "$action" in
         add)
             check_root
@@ -10166,14 +10626,16 @@ run_port_hop() {
             start_port="${range%%:*}"
             end_port="${range##*:}"
             # Validate port range
-            if ! [[ "$start_port" =~ ^[0-9]+$ ]] || ! [[ "$end_port" =~ ^[0-9]+$ ]]; then
-                log_error "Invalid port range format. Use: <start>:<end> (e.g. 2000:2050)"
+            if ! _valid_uint_limit "$start_port" 65535 || ! start_port="$_VALID_VALUE" ||
+               ! _valid_uint_limit "$end_port" 65535 || ! end_port="$_VALID_VALUE" || [[ "$range" == *:*:* ]]; then
+                log_error "Invalid port range. Use: <start>:<end>, ports 1-65535 (e.g. 2000:2050)"
                 return 1
             fi
-            if [ "$start_port" -lt 1 ] || [ "$end_port" -gt 65535 ] || [ "$start_port" -gt "$end_port" ]; then
+            if [ "$start_port" -lt 1 ] || [ "$start_port" -gt "$end_port" ]; then
                 log_error "Port range must be 1-65535 and start ≤ end."
                 return 1
             fi
+            range="${start_port}:${end_port}"
             local target_port="${PROXY_PORT:-443}"
             # Check if range overlaps with proxy port
             if [ "$start_port" -le "$target_port" ] && [ "$end_port" -ge "$target_port" ]; then
@@ -10185,30 +10647,21 @@ run_port_hop() {
                 log_warn "Port range ${range} is already active."
                 return 0
             fi
-            # Apply iptables NAT redirect
-            if command -v iptables &>/dev/null; then
-                iptables -t nat -A PREROUTING -p tcp --dport "${start_port}:${end_port}" -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "$target_port" 2>/dev/null || {
-                    log_error "Failed to apply iptables redirect rule."
-                    return 1
-                }
-            elif command -v nft &>/dev/null; then
-                nft add table inet mtproxymax_hop 2>/dev/null || true
-                nft add chain inet mtproxymax_hop prerouting '{ type nat hook prerouting priority -100; }' 2>/dev/null || true
-                nft add rule inet mtproxymax_hop prerouting tcp dport "${start_port}-${end_port}" redirect to :"$target_port" 2>/dev/null || {
-                    log_error "Failed to apply nftables redirect rule."
-                    return 1
-                }
-            else
-                log_error "Neither iptables nor nft found. Cannot apply port-hop."
+            _busy=$(_redirect_conflicts "$start_port" "$end_port")
+            if [ -n "$_busy" ]; then
+                log_error "These ports in the range would no longer be reachable: ${_busy}. Choose a range without them. Nothing was changed."
                 return 1
             fi
-            # Persist range
-            if [ -n "$PORT_HOP_RANGES" ]; then
-                PORT_HOP_RANGES="${PORT_HOP_RANGES},${range}"
-            else
-                PORT_HOP_RANGES="$range"
+            _old="$PORT_HOP_RANGES"
+            PORT_HOP_RANGES="${PORT_HOP_RANGES:+${PORT_HOP_RANGES},}${range}"
+            save_settings || return 1
+            if ! apply_firewall_rules apply_port_hop_rules; then
+                PORT_HOP_RANGES="$_old"
+                save_settings || true
+                apply_firewall_rules apply_port_hop_rules || true
+                log_error "The firewall refused to redirect ${range}. It was not added."
+                return 1
             fi
-            save_settings
             log_success "Port-hop range ${start_port}:${end_port} → port ${target_port} activated!"
             ;;
         remove|rm)
@@ -10218,17 +10671,9 @@ run_port_hop() {
                 log_error "Usage: mtproxymax port-hop remove <start>:<end>"
                 return 1
             fi
-            local start_port end_port
-            start_port="${range%%:*}"
-            end_port="${range##*:}"
-            local target_port="${PROXY_PORT:-443}"
-            # Remove iptables rule
-            if command -v iptables &>/dev/null; then
-                iptables -t nat -D PREROUTING -p tcp --dport "${start_port}:${end_port}" -j REDIRECT --to-ports "$target_port" 2>/dev/null || true
-                iptables -t nat -D PREROUTING -p tcp --dport "${start_port}:${end_port}" -m comment --comment "mtproxymax_porthop" -j REDIRECT --to-ports "$target_port" 2>/dev/null || true
-            fi
-            if command -v nft &>/dev/null; then
-                nft delete table inet mtproxymax_hop 2>/dev/null || true
+            if [[ ",${PORT_HOP_RANGES}," != *",${range},"* ]]; then
+                log_error "Port range ${range} is not active. See: mtproxymax port-hop list"
+                return 1
             fi
             # Remove from saved ranges
             local new_ranges=""
@@ -10239,11 +10684,8 @@ run_port_hop() {
                 new_ranges="${new_ranges:+$new_ranges,}$p"
             done
             PORT_HOP_RANGES="$new_ranges"
-            save_settings
-            # If nftables table was flushed, rebuild remaining ranges
-            if command -v nft &>/dev/null; then
-                apply_port_hop_rules
-            fi
+            save_settings || return 1
+            apply_firewall_rules apply_port_hop_rules || { log_error "Range ${range} is removed, but the firewall could not be updated"; return 1; }
             log_success "Port-hop range ${range} removed."
             ;;
         list|status|"")
@@ -10266,6 +10708,19 @@ run_port_hop() {
             return 1
             ;;
     esac
+}
+
+_cpu_tune_reset() {
+    local iface q
+    for iface in /sys/class/net/*/; do
+        [ "$(basename "$iface")" != "lo" ] || continue
+        for q in "${iface}queues/rx-"*; do
+            [ -d "$q" ] || continue
+            [ ! -f "${q}/rps_cpus" ] || echo 0 > "${q}/rps_cpus" 2>/dev/null || true
+            [ ! -f "${q}/rps_flow_cnt" ] || echo 0 > "${q}/rps_flow_cnt" 2>/dev/null || true
+        done
+    done
+    [ ! -f /proc/sys/net/core/rps_sock_flow_entries ] || echo 0 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
 }
 
 # ── Multi-Core IRQ Packet Spreading (RPS/RFS) ──
@@ -10355,18 +10810,7 @@ CPUTUNE
             ;;
         off|disable)
             check_root
-            # Reset RPS mask to 0 on all interfaces
-            local iface
-            for iface in /sys/class/net/*/; do
-                local ifname
-                ifname=$(basename "$iface")
-                [ "$ifname" = "lo" ] && continue
-                local q
-                for q in "${iface}queues/rx-"*; do
-                    [ -d "$q" ] || continue
-                    [ -f "${q}/rps_cpus" ] && echo "0" > "${q}/rps_cpus" 2>/dev/null || true
-                done
-            done
+            _cpu_tune_reset
             rm -f /etc/mtproxymax/cpu-tune.sh 2>/dev/null
             CPU_TUNE_ENABLED="false"
             save_settings
@@ -10413,50 +10857,16 @@ run_bbr() {
     case "$action" in
         on|enable)
             check_root
-            log_info "Activating TCP BBRv3 Congestion Control, ECN, and Network Buffer Tuning..."
+            log_info "Activating BBR congestion control, ECN, and TCP buffer tuning..."
             modprobe tcp_bbr 2>/dev/null || true
-            local avail_cc
-            avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")
-            if ! echo "$avail_cc" | grep -cw "bbr" >/dev/null; then
-                log_warn "Kernel does not report 'bbr' in available congestion controls. Attempting sysctl anyway..."
-            fi
-            local sysctl_content="# MTProxyMax BBRv3 & ECN High-Throughput Optimization\n"
-            if sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1; then
-                sysctl_content+="net.core.default_qdisc = fq\n"
-            fi
-            if sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_congestion_control = bbr\n"
-            else
-                log_warn "Kernel rejected 'bbr' congestion control (common in OpenVZ/LXC containers). Keeping default CC."
-            fi
-            if sysctl -w net.ipv4.tcp_ecn=1 >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_ecn = 1\n"
-            fi
-            if sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216" >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_rmem = 4096 87380 16777216\n"
-            fi
-            if sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216" >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_wmem = 4096 65536 16777216\n"
-            fi
-            mkdir -p /etc/sysctl.d
-            echo -e "$sysctl_content" > /etc/sysctl.d/99-mtproxymax-bbr.conf
-            sysctl -p /etc/sysctl.d/99-mtproxymax-bbr.conf >/dev/null 2>&1 || true
-            BBR_ECN_ENABLED="true"
-            save_settings
-            log_success "BBRv3 Congestion Control, ECN, and 16MB TCP Buffers activated!"
+            _tuning_switch bbr BBR_ECN_ENABLED true "BBR Congestion Control, ECN, and TCP buffer tuning activated!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-bbr.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_ecn=2 >/dev/null 2>&1 || true
-            sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-            BBR_ECN_ENABLED="false"
-            save_settings
-            log_success "BBR/ECN tuning disabled (restored cubic and standard sysctl defaults)."
+            _tuning_switch bbr BBR_ECN_ENABLED false "BBR/ECN tuning disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
-            echo -e "\n  🚀 ${BOLD}Suite 1: BBRv3 Congestion Control & ECN Auto-Tuning:${NC}"
+            echo -e "\n  🚀 ${BOLD}Suite 1: BBR Congestion Control & ECN Auto-Tuning:${NC}"
             local cur_cc cur_qdisc cur_ecn
             cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
             cur_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
@@ -10478,6 +10888,36 @@ run_bbr() {
     esac
 }
 
+# Lower the segment size (MSS) that both sides of a client connection announce, so that the
+# proxy and the client send smaller packets. Nothing else is changed.
+apply_anti_dpi_rules() {
+    local _p _cmd _rc=0
+    _ipt_delete_by_comment 'mtproxymax_antidpi' || _rc=1
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_antidpi 2>/dev/null || true; fi
+    [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] || return "$_rc"
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        nft add table inet mtproxymax_antidpi 2>/dev/null || return 1
+        nft add chain inet mtproxymax_antidpi input '{ type filter hook input priority mangle; policy accept; }' 2>/dev/null || true
+        nft add chain inet mtproxymax_antidpi output '{ type route hook output priority mangle; policy accept; }' 2>/dev/null || true
+    fi
+    for _p in $(_firewall_ports); do
+        if command -v iptables >/dev/null 2>&1; then
+            for _cmd in iptables ip6tables; do
+                command -v "$_cmd" >/dev/null 2>&1 || continue
+                # The client's SYN limits what the proxy sends, the proxy's SYN-ACK what the client sends
+                { $_cmd -t mangle -I INPUT 1 -p tcp --tcp-flags SYN,RST SYN --dport "$_p" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 &&
+                  $_cmd -t mangle -I OUTPUT 1 -p tcp --tcp-flags SYN,RST SYN --sport "$_p" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360; } 2>/dev/null ||
+                    [ "$_cmd" = ip6tables ] || _rc=1
+            done
+        else
+            nft add rule inet mtproxymax_antidpi input tcp flags '& (syn|rst) == syn' tcp dport "$_p" tcp option maxseg size set 1360 2>/dev/null || _rc=1
+            nft add rule inet mtproxymax_antidpi output tcp flags '& (syn|rst) == syn' tcp sport "$_p" tcp option maxseg size set 1360 2>/dev/null || _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
 # ── Section 7k: Suite 2 — Anti-DPI Packet Padding & TLS Fingerprint Shield ──
 run_anti_dpi_shield() {
     load_settings
@@ -10486,58 +10926,26 @@ run_anti_dpi_shield() {
         on|enable)
             check_root
             [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
-            log_info "Activating Anti-DPI Packet Padding & TLS Fingerprint Scrubbing Shield..."
-            local _ok=false
-            if command -v iptables >/dev/null 2>&1; then
-                local _chain
-                for _chain in FORWARD OUTPUT POSTROUTING; do
-                    while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --dport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
-                    while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --sport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
-                    iptables -t mangle -I "$_chain" 1 -p tcp --tcp-flags SYN,RST SYN --dport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null && _ok=true || true
-                    iptables -t mangle -I "$_chain" 2 -p tcp --tcp-flags SYN,RST SYN --sport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null || true
-                done
-            fi
-            if [ "$_ok" = "false" ] && command -v nft >/dev/null 2>&1; then
-                nft add table inet mtproxymax_antidpi 2>/dev/null || true
-                nft add chain inet mtproxymax_antidpi forward '{ type filter hook forward priority mangle; policy accept; }' 2>/dev/null || true
-                nft add chain inet mtproxymax_antidpi postrouting '{ type filter hook postrouting priority mangle; policy accept; }' 2>/dev/null || true
-                nft add rule inet mtproxymax_antidpi forward tcp flags '& (syn|rst) == syn' tcp dport "$PROXY_PORT" tcp option maxseg size set 1360 2>/dev/null && _ok=true || true
-                nft add rule inet mtproxymax_antidpi postrouting tcp flags '& (syn|rst) == syn' tcp sport "$PROXY_PORT" tcp option maxseg size set 1360 2>/dev/null || true
-            fi
-            ANTI_DPI_SHIELD_ENABLED="true"
-            save_settings
-            if [ "$_ok" = "true" ]; then
-                log_success "Anti-DPI Packet Padding Shield activated! (Kernel MSS clamped to 1360 & FakeTLS size randomized)"
-            else
-                log_success "Anti-DPI Packet Padding Shield activated! (Note: Local kernel Netfilter rules skipped due to container/firewall restriction; application-layer padding active)"
-            fi
+            _switch_firewall_feature ANTI_DPI_SHIELD_ENABLED true mtproxymax_antidpi mtproxymax_antidpi \
+                "Anti-DPI shield activated: packets on client connections carry at most 1360 bytes in both directions" || return 1
+            log_info "It applies to new connections"
             ;;
         off|disable)
             check_root
-            [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
-            if command -v iptables >/dev/null 2>&1; then
-                local _chain
-                for _chain in FORWARD OUTPUT POSTROUTING; do
-                    while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --dport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
-                    while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --sport "${PROXY_PORT}" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 2>/dev/null; do :; done
-                done
-            fi
-            if command -v nft >/dev/null 2>&1; then
-                nft delete table inet mtproxymax_antidpi 2>/dev/null || true
-            fi
-            ANTI_DPI_SHIELD_ENABLED="false"
-            save_settings
-            log_success "Anti-DPI Packet Padding Shield disabled."
+            _switch_firewall_feature ANTI_DPI_SHIELD_ENABLED false mtproxymax_antidpi mtproxymax_antidpi "Anti-DPI shield disabled" || return 1
             ;;
         status|"")
-            echo -e "\n  🛡️ ${BOLD}Suite 2: Anti-DPI Packet Padding & TLS Fingerprint Shield:${NC}"
-            if [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:        ${GREEN}${BOLD}ENABLED${NC} (Active TCP Window & MSS Fingerprint Scrubbing)"
-            else
+            echo -e "\n  🛡️ ${BOLD}Suite 2: Anti-DPI Shield (smaller TCP packets):${NC}"
+            if [ "${ANTI_DPI_SHIELD_ENABLED:-false}" != "true" ]; then
                 echo -e "     Status:        ${YELLOW}DISABLED${NC}"
+            elif [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_antidpi mtproxymax_antidpi; then
+                echo -e "     Status:        ${GREEN}${BOLD}ENABLED${NC} (TCP MSS limited to 1360)"
+            else
+                echo -e "     Status:        ${RED}NOT LOADED${NC} (enabled, but its firewall rules are missing; 'mtproxymax start' loads them)"
             fi
-            echo -e "     Target Port:   ${CYAN}${PROXY_PORT:-443}${NC}"
-            echo -e "     Protection:    ${CYAN}Scrubs MTProto FakeTLS packet size signatures from GFW/TSPU/TIC DPI boxes${NC}"
+            # shellcheck disable=SC2046
+            echo -e "     Target Port:   ${CYAN}$(echo $(_firewall_ports))${NC}"
+            echo -e "     Effect:        ${CYAN}Client connections do not use the usual 1460-byte segments; the content is unchanged${NC}"
             echo -e "  Usage: mtproxymax shield [on|off|status]\n"
             ;;
         *)
@@ -10545,6 +10953,41 @@ run_anti_dpi_shield() {
             return 1
             ;;
     esac
+}
+
+# Split a cover site such as https://example.com:8443/x or https://[2001:db8::1]:443 into
+# _COVER_HOST and _COVER_PORT. Returns 1 for anything that the engine cannot use.
+_COVER_HOST="" _COVER_PORT=""
+_parse_cover_target() {
+    local _t="${1#*://}"
+    _t="${_t%%/*}"
+    if [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\](:([0-9]+))?$ ]]; then
+        _COVER_HOST="${BASH_REMATCH[1]}" _COVER_PORT="${BASH_REMATCH[3]:-443}"
+        _canonical_cidr "$_COVER_HOST" >/dev/null || return 1
+    elif [[ "$_t" =~ ^([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?)(:([0-9]+))?$ ]]; then
+        _COVER_HOST="${BASH_REMATCH[1]}" _COVER_PORT="${BASH_REMATCH[4]:-443}"
+        [[ "$_COVER_HOST" != *..* ]] || return 1
+    else
+        return 1
+    fi
+    _valid_uint_limit "$_COVER_PORT" 65535 && [ "$_VALID_VALUE" -ge 1 ] || return 1
+    _COVER_PORT="$_VALID_VALUE"
+}
+
+# Make $1 the cover site, and remember what probes got before, for cover-shield off
+_use_cover_target() {
+    local _target="${1//[\' ]/}"
+    [[ "$_target" =~ ^https?:// ]] || _target="https://${_target}"
+    if ! _parse_cover_target "$_target"; then
+        log_error "'${1}' is not a usable site. Examples: https://example.com, https://example.com:8443, https://[2001:db8::1]:443. Nothing was changed."
+        return 1
+    fi
+    if [ -z "${COVER_PREV_MASK:-}" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+        COVER_PREV_MASK="${MASKING_HOST:-}|${MASKING_PORT:-443}|${UNKNOWN_SNI_ACTION:-mask}"
+    fi
+    COVER_FALLBACK_TARGET="$_target"
+    MASKING_HOST="$_COVER_HOST"
+    MASKING_PORT="$_COVER_PORT"
 }
 
 # ── Section 7l: Suite 3 — Reverse-Proxy Cover Shield & Active Probe Defense ──
@@ -10557,20 +11000,9 @@ run_cover_shield() {
             check_root
             [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
             engine_settings_begin
-            if [ -n "$target" ]; then
-                [[ "$target" =~ ^https?:// ]] || target="https://${target}"
-                COVER_FALLBACK_TARGET="$target"
-                local _ct="${target#*://}"; _ct="${_ct%%/*}"
-                if [[ "$_ct" == *":"* ]]; then
-                    MASKING_HOST="${_ct%%:*}"
-                    MASKING_PORT="${_ct#*:}"
-                else
-                    MASKING_HOST="$_ct"
-                    MASKING_PORT="443"
-                fi
-            fi
+            _use_cover_target "${target:-${COVER_FALLBACK_TARGET:-https://cloudflare.com}}" || return 1
             log_info "Activating Reverse-Proxy Cover Shield (Active Probe Defense)..."
-            log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET:-https://cloudflare.com}"
+            log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET}"
             UNKNOWN_SNI_ACTION="mask"
             COVER_SHIELD_ENABLED="true"
             apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})" || return 1
@@ -10579,24 +11011,20 @@ run_cover_shield() {
             check_root
             engine_settings_begin
             COVER_SHIELD_ENABLED="false"
-            apply_engine_settings "Reverse-Proxy Cover Shield disabled." || return 1
+            if [ -n "${COVER_PREV_MASK:-}" ]; then
+                IFS='|' read -r MASKING_HOST MASKING_PORT UNKNOWN_SNI_ACTION <<< "$COVER_PREV_MASK"
+                COVER_PREV_MASK=""
+            elif [ -n "${MASKING_HOST:-}" ]; then
+                # Turned on by an older version, which did not note the earlier site
+                log_info "Probes still go to ${MASKING_HOST}. To use the cover domain again: mtproxymax mask-backend default"
+            fi
+            apply_engine_settings "Reverse-Proxy Cover Shield disabled. Probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}." || return 1
             ;;
         target|set-target)
             check_root
             [ -z "$target" ] && { log_error "Usage: mtproxymax cover-shield target <https://domain.com>"; return 1; }
-            target="${target//\'/}" # strip single quotes for safe settings persistence
-            target="${target// /}"  # strip whitespace
-            [[ "$target" =~ ^https?:// ]] || target="https://${target}"
             engine_settings_begin
-            COVER_FALLBACK_TARGET="$target"
-            local _ct="${target#*://}"; _ct="${_ct%%/*}"
-            if [[ "$_ct" == *":"* ]]; then
-                MASKING_HOST="${_ct%%:*}"
-                MASKING_PORT="${_ct#*:}"
-            else
-                MASKING_HOST="$_ct"
-                MASKING_PORT="443"
-            fi
+            _use_cover_target "$target" || return 1
             apply_engine_settings "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}" || return 1
             ;;
         status|"")
@@ -10608,7 +11036,7 @@ run_cover_shield() {
             fi
             echo -e "     Listen Port:   ${CYAN}${PROXY_PORT:-443}${NC}"
             echo -e "     Fallback Site: ${CYAN}${COVER_FALLBACK_TARGET:-https://cloudflare.com}${NC}"
-            echo -e "     Behavior:      ${CYAN}Forwards HTTP GET & invalid TLS handshakes to fallback site instead of resetting socket${NC}"
+            _show_probe_answer
             echo -e "  Usage: mtproxymax cover-shield [on|off|status|target <url>]\n"
             ;;
         *)
@@ -11210,7 +11638,8 @@ run_proxy_container() {
             # Check if failure was caused by resource limits (CPU/Memory cgroup rejection in unprivileged LXC/containers)
             if [ -n "${PROXY_MEMORY}" ] || [ -n "${PROXY_CPUS}" ]; then
                 if echo "$_run_out" | grep -E -iq "(cgroup|permission denied|OCI runtime create failed|memory|swap|cpus)"; then
-                    log_warn "Host cgroup rejected container CPU/memory constraints (e.g. unprivileged LXC). Retrying without resource limits..."
+                    log_warn "Docker refused the CPU/memory limits: $(printf '%s\n' "$_run_out" | awk '/rror/ { l = $0 } END { print l }')"
+                    log_warn "Starting without limits. Set others with: mtproxymax resources set <cpus> <memory>"
                     _docker_args=(
                         --name "$CONTAINER_NAME"
                         --restart unless-stopped
@@ -11338,11 +11767,12 @@ _prepare_proxy_start() {
 # itself. Safe to call at any time; a rule that is already there is not added twice.
 apply_host_state() {
     traffic_tracking_setup 2>/dev/null || true
-    geoblock_reapply_all || true
+    apply_firewall_rules geoblock_reapply_all || true
     bans_reapply 2>/dev/null || true
-    maintenance_reapply 2>/dev/null || true
-    apply_firewall_rules 2>/dev/null || true
-    speed_limit_apply 2>/dev/null || true
+    apply_firewall_rules maintenance_reapply 2>/dev/null || true
+    apply_firewall_rules || log_warn "Some firewall rules could not be loaded. See: mtproxymax dpi-inspect"
+    speed_limit_apply || true
+    _tuning_reapply >/dev/null 2>&1 || true
     _start_all_instances || true
     return 0
 }
@@ -11537,7 +11967,7 @@ reload_proxy_config() {
         done
     fi
 
-    speed_limit_apply 2>/dev/null || true
+    speed_limit_apply >/dev/null 2>&1 || true
 
     # Verify the running engine can actually see the bytes we wrote. Without this a
     # detached mount shows up as a silent no-op: secrets that were removed keep
@@ -11909,115 +12339,88 @@ _download_country_cidrs() {
     log_info "Downloaded ${count} IP ranges for ${code^^}"
 }
 
-# Apply iptables/ipset rules for one country
+# Load the IP list of one country and, in blacklist mode, block it
 _apply_country_rules() {
-    local code="$1"
+    local code="$1" _p _rc=0
     local setname="${GEOBLOCK_IPSET_PREFIX}${code}"
     local cache_file="${GEOBLOCK_CACHE_DIR}/${code}.zone"
 
-    [ -f "$cache_file" ] || { log_error "No cached IP list for ${code}"; return 1; }
+    [ -s "$cache_file" ] || { log_error "No cached IP list for ${code}"; return 1; }
 
     # Create if not exists, then flush to clear stale entries
-    ipset create -exist "$setname" hash:net family inet maxelem 131072
+    ipset create -exist "$setname" hash:net family inet maxelem 131072 || return 1
     ipset flush "$setname"
 
     # Batch load all CIDRs via ipset restore (fast, single pass)
     awk -v s="$setname" 'NF && !/^#/ { print "add " s " " $1 }' "$cache_file" \
-        | ipset restore -exist
+        | ipset restore -exist || return 1
 
-    if [ "$GEOBLOCK_MODE" = "whitelist" ]; then
-        # Whitelist: ACCEPT matching countries
-        if ! iptables -C INPUT -m set --match-set "$setname" src \
-            -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT 2>/dev/null; then
-            iptables -I INPUT -m set --match-set "$setname" src \
-                -p tcp --dport "$PROXY_PORT" \
-                -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT
-        fi
-    else
-        # Blacklist: DROP matching countries
-        if ! iptables -C INPUT -m set --match-set "$setname" src \
-            -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null; then
-            iptables -I INPUT -m set --match-set "$setname" src \
-                -p tcp --dport "$PROXY_PORT" \
-                -m comment --comment "$GEOBLOCK_COMMENT" -j DROP
-        fi
-    fi
-
-    log_success "Geo-${GEOBLOCK_MODE} active for ${code^^} (port ${PROXY_PORT})"
-}
-
-# Remove iptables rules and ipset for one country
-_remove_country_rules() {
-    local code="$1"
-    local setname="${GEOBLOCK_IPSET_PREFIX}${code}"
-
-    # Remove iptables rule (try both DROP and ACCEPT for mode compatibility)
-    iptables -D INPUT -m set --match-set "$setname" src \
-        -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null || true
-    iptables -D INPUT -m set --match-set "$setname" src \
-        -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT 2>/dev/null || true
-
-    # Destroy ipset
-    ipset destroy "$setname" 2>/dev/null || true
+    # Whitelist mode has one rule for all countries: _ensure_default_drop
+    [ "$GEOBLOCK_MODE" != "whitelist" ] || return 0
+    for _p in $(_firewall_ports); do
+        iptables -C INPUT -p tcp --dport "$_p" -m set --match-set "$setname" src \
+            -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null ||
+            iptables -I INPUT -p tcp --dport "$_p" -m set --match-set "$setname" src \
+                -m comment --comment "$GEOBLOCK_COMMENT" -j DROP || _rc=1
+    done
+    return "$_rc"
 }
 
 # Remove whitelist default-DROP rule
 _remove_default_drop() {
-    iptables -D INPUT -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP 2>/dev/null || true
+    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}-default" || true
 }
 
-# Add whitelist default-DROP rule if in whitelist mode and countries exist
+# Whitelist mode: one rule that drops everything outside the listed countries
 _ensure_default_drop() {
+    local _p _code _set _rc=0
+    local -a _codes=() _not_in=()
     [ "$GEOBLOCK_MODE" = "whitelist" ] || return 0
     [ -n "$BLOCKLIST_COUNTRIES" ] || return 0
-    if ! iptables -C INPUT -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP 2>/dev/null; then
-        iptables -A INPUT -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP
-    fi
+    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
+    for _code in "${_codes[@]}"; do
+        _set="${GEOBLOCK_IPSET_PREFIX}${_code}"
+        [ -z "$_code" ] || ! ipset list -n "$_set" >/dev/null 2>&1 || _not_in+=(-m set ! --match-set "$_set" src)
+    done
+    # Without any country list this would lock out everybody
+    [ ${#_not_in[@]} -gt 0 ] || return 1
+    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}-default" || _rc=1
+    for _p in $(_firewall_ports); do
+        # Placed first: a firewall such as ufw accepts the port further down. There is no
+        # ACCEPT rule, so bans and shields work for the allowed countries as well.
+        iptables -I INPUT ! -i lo -p tcp --dport "$_p" "${_not_in[@]}" \
+            -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP || _rc=1
+    done
+    return "$_rc"
 }
 
 # Reapply all saved geoblock rules (called on proxy start)
 geoblock_reapply_all() {
+    local code _rc=0
+    local -a codes=()
+    # Also rules for ports, instances and countries that are gone
+    geoblock_remove_all
     [ -z "$BLOCKLIST_COUNTRIES" ] && return 0
-    command -v ipset &>/dev/null || return 0
+    if ! command -v ipset &>/dev/null || ! command -v iptables &>/dev/null; then
+        log_warn "Geo-blocking is configured but not active: ipset or iptables is not installed"
+        return 1
+    fi
 
-    local code
     IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
     for code in "${codes[@]}"; do
         [ -z "$code" ] && continue
-        if [ -f "${GEOBLOCK_CACHE_DIR}/${code}.zone" ]; then
-            _apply_country_rules "$code" &>/dev/null || true
+        if ! _apply_country_rules "$code" &>/dev/null; then
+            log_warn "Geo-blocking for ${code^^} is not active: its IP list is missing. Remove the country and add it again."
+            _rc=1
         fi
     done
-
-    # Whitelist mode: add default DROP for proxy port at the end (after all ACCEPTs)
-    _ensure_default_drop
-
-    # Apply same rules to secondary instance ports
-    if [ -f "$INSTANCES_FILE" ]; then
-        load_instances 2>/dev/null
-        local _orig_port="$PROXY_PORT" i
-        for i in "${!INSTANCE_PORTS[@]}"; do
-            [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
-            PROXY_PORT="${INSTANCE_PORTS[$i]}"
-            for code in "${codes[@]}"; do
-                [ -z "$code" ] && continue
-                [ -f "${GEOBLOCK_CACHE_DIR}/${code}.zone" ] && _apply_country_rules "$code" &>/dev/null || true
-            done
-            _ensure_default_drop
-        done
-        PROXY_PORT="$_orig_port"
-    fi
+    _ensure_default_drop 2>/dev/null || _rc=1
+    return "$_rc"
 }
 
 # Delete every iptables and ip6tables rule, in every table and for any port, whose whole
-# comment matches the extended regex $1, e.g. 'mtproxymax_(shield|mss)'. The rules go back
+# comment matches the extended regex $1, e.g. 'mtproxymax_(shield|mss)', or whose text matches
+# the optional regex $2, for the rules of older versions without a comment. The rules go back
 # to iptables-restore as iptables-save printed them, so nothing is quoted or evaluated
 # here. Returns 0 also when nothing matches, 1 when a matching rule is still there.
 _ipt_delete_by_comment() {
@@ -12026,15 +12429,15 @@ _ipt_delete_by_comment() {
         command -v "${_tool}-save" >/dev/null 2>&1 && command -v "${_tool}-restore" >/dev/null 2>&1 || continue
         # Another program can change a table between the two commands, so read it again
         for _try in 1 2 3 4; do
-            _rules=$("${_tool}-save" 2>/dev/null | _IPT_COMMENT="^(${1})\$" awk '
+            _rules=$("${_tool}-save" 2>/dev/null | _IPT_COMMENT="^(${1})\$" _IPT_RULE="${2:-}" awk '
                 /^\*/ { table = $0; open = 0; next }
                 /^-A / {
                     at = index($0, " --comment ")
-                    if (!at) next
-                    text = substr($0, at + 11)
+                    text = at ? substr($0, at + 11) : ""
                     if (substr(text, 1, 1) == "\"") { text = substr(text, 2); sub(/".*/, "", text) }
                     else sub(/ .*/, "", text)
-                    if (text !~ ENVIRON["_IPT_COMMENT"]) next
+                    if (!(at && text ~ ENVIRON["_IPT_COMMENT"]) &&
+                        !(ENVIRON["_IPT_RULE"] != "" && $0 ~ ENVIRON["_IPT_RULE"])) next
                     if (!open) { print table; open = 1 }
                     print "-D " substr($0, 4)
                 }
@@ -12045,6 +12448,53 @@ _ipt_delete_by_comment() {
         done
     done
     return "$_rc"
+}
+
+# Take back everything this program ever added to the host's network and kernel settings,
+# for any port and any version: firewall rules and chains, ipsets, nftables tables, traffic
+# shaping, kernel tuning files and the SSH jail. Nothing else is touched. For uninstall:
+# call it while the settings are still loaded, and after the service and the containers
+# are stopped. Returns 1 and says what is left when something could not be removed.
+_firewall_remove_all() {
+    local _t _p _set _left="" _chain
+    # iptables rules; the first versions wrote some without a comment
+    traffic_tracking_teardown
+    _ipt_delete_by_comment 'mtproxymax[-_](in|out|maintenance|ban|geoblock|geoblock-default|shield|mss|antidpi|portpool|porthop|qos|speed|scanner)' \
+        "--name mtproxy_syn |--hashlimit-name (mtproxy_qos_in|mtproxy_qos_out|mtproxy_syn_in) |--match-set (${SCANNER_SHIELD_SET}|${GEOBLOCK_IPSET_PREFIX}[a-z][a-z]) " ||
+        _left+="iptables rules, "
+    if command -v iptables >/dev/null 2>&1; then
+        for _p in $(_firewall_ports); do
+            for _chain in FORWARD OUTPUT POSTROUTING; do
+                while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --dport "$_p" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+                while iptables -t mangle -D "$_chain" -p tcp --tcp-flags SYN,RST SYN --sport "$_p" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+            done
+        done
+        ! iptables -S "$IPTABLES_CHAIN" >/dev/null 2>&1 || _left+="chain ${IPTABLES_CHAIN}, "
+    fi
+    # First the sysctls: the interface gets its default queue back when ours is removed
+    _tuning_sync none || _left+="kernel settings, "
+    speed_limit_clear
+    if command -v ipset >/dev/null 2>&1; then
+        for _set in $({ ipset list -n 2>/dev/null || true; } | awk -v s="$SCANNER_SHIELD_SET" -v p="$GEOBLOCK_IPSET_PREFIX" '$0 == s || index($0, p) == 1'); do
+            ipset destroy "$_set" 2>/dev/null || _left+="ipset ${_set}, "
+        done
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        for _t in shield mss antidpi pool hop scanners; do
+            nft delete table inet "mtproxymax_${_t}" 2>/dev/null || true
+        done
+    fi
+    if command -v tc >/dev/null 2>&1 && _own_chaos_qdisc; then tc qdisc del dev lo root 2>/dev/null || true; fi
+
+    if [ -f "${_HOST_STATE_DIR}/cpu-tune.sh" ]; then _cpu_tune_reset; fi
+    rm -f /etc/sysctl.d/99-mtproxymax-*.conf
+    _ssh_shield_remove
+    rm -f /etc/mtproxymax/cpu-tune.sh /etc/mtproxymax/sysctl-original.conf
+    rmdir /etc/mtproxymax 2>/dev/null || true
+
+    [ -n "$_left" ] || return 0
+    log_warn "Could not remove: ${_left%, }"
+    return 1
 }
 
 # Remove ALL mtproxymax geoblock rules (called on uninstall)
@@ -12062,6 +12512,89 @@ geoblock_remove_all() {
     fi
 }
 
+
+# Use mode $1 (blacklist or whitelist) with the comma-separated countries $2, or nothing
+# when a list cannot be downloaded
+_geoblock_set() {
+    local mode="$1" list="${2,,}" code _old_mode="$GEOBLOCK_MODE" _old_list="$BLOCKLIST_COUNTRIES"
+    local -a codes=()
+    IFS=',' read -ra codes <<< "$list"
+    for code in "${codes[@]}"; do
+        [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code '${code}' (use 2-letter ISO codes, e.g. us,de,ir)"; return 1; }
+    done
+    command -v iptables &>/dev/null || { log_error "Geo-blocking needs iptables, which is not installed. Nothing was changed."; return 1; }
+    _ensure_ipset || return 1
+    for code in "${codes[@]}"; do _download_country_cidrs "$code" || { log_error "Nothing was changed"; return 1; }; done
+    GEOBLOCK_MODE="$mode" BLOCKLIST_COUNTRIES="$(IFS=,; echo "${codes[*]}")"
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all && return 0
+    GEOBLOCK_MODE="$_old_mode" BLOCKLIST_COUNTRIES="$_old_list"
+    save_settings || true
+    apply_firewall_rules geoblock_reapply_all || true
+    log_error "The firewall refused the geo-blocking rules. The change was undone."
+    return 1
+}
+
+geoblock_add() {
+    local code="${1,,}"
+    [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"; return 1; }
+    if [[ ",$BLOCKLIST_COUNTRIES," == *",${code},"* ]]; then
+        log_info "Country '${code^^}' is already in the list"
+        return 0
+    fi
+    _geoblock_set "$GEOBLOCK_MODE" "${BLOCKLIST_COUNTRIES:+${BLOCKLIST_COUNTRIES},}${code}" || return 1
+    # shellcheck disable=SC2046
+    log_success "Geo-${GEOBLOCK_MODE} active for ${code^^} (port $(echo $(_firewall_ports)))"
+}
+
+geoblock_remove() {
+    local code="${1,,}" _left
+    [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code)"; return 1; }
+    if [[ ",$BLOCKLIST_COUNTRIES," != *",${code},"* ]]; then
+        log_info "Country '${code^^}' is not in the list"
+        return 0
+    fi
+    _left=",${BLOCKLIST_COUNTRIES},"
+    _left="${_left/,${code},/,}"; _left="${_left#,}"; _left="${_left%,}"
+    BLOCKLIST_COUNTRIES="$_left"
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all || log_warn "Some geo-blocking rules could not be loaded"
+    rm -f "${GEOBLOCK_CACHE_DIR:?}/${code:?}.zone"
+    log_success "Removed ${code^^} — rules and cache cleared"
+}
+
+geoblock_clear() {
+    local code
+    local -a codes=()
+    IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
+    BLOCKLIST_COUNTRIES=""
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all || true
+    for code in "${codes[@]}"; do
+        [ -n "$code" ] || continue
+        rm -f "${GEOBLOCK_CACHE_DIR:?}/${code:?}.zone"
+    done
+    if _firewall_rule_live "${GEOBLOCK_COMMENT}(-default)?"; then
+        log_error "Some geo-blocking rules could not be removed"
+        return 1
+    fi
+    log_success "All geo-blocks cleared"
+}
+
+geoblock_show() {
+    if [ -z "$BLOCKLIST_COUNTRIES" ]; then
+        echo -e "  ${BOLD}Geo-blocking:${NC} off"
+        return 0
+    fi
+    if [ "$GEOBLOCK_MODE" = "whitelist" ]; then
+        echo -e "  ${BOLD}Allowed countries (all others are blocked):${NC} ${BLOCKLIST_COUNTRIES^^}"
+    else
+        echo -e "  ${BOLD}Blocked countries:${NC} ${BLOCKLIST_COUNTRIES^^}"
+    fi
+    if [ "$(id -u)" -eq 0 ] && ! _firewall_rule_live "${GEOBLOCK_COMMENT}(-default)?"; then
+        echo -e "  ${RED}The firewall rules are not loaded.${NC} 'mtproxymax start' loads them."
+    fi
+}
 
 show_geoblock_menu() {
     while true; do
@@ -12090,20 +12623,7 @@ show_geoblock_menu() {
                 local code
                 read -r code
                 code=$(echo "$code" | tr '[:upper:]' '[:lower:]')
-                if [[ "$code" =~ ^[a-z]{2}$ ]]; then
-                    if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${code}," >/dev/null; then
-                        log_info "Country '${code}' is already in the list"
-                    else
-                        _ensure_ipset && _download_country_cidrs "$code" && {
-                            [ -z "$BLOCKLIST_COUNTRIES" ] && BLOCKLIST_COUNTRIES="$code" || BLOCKLIST_COUNTRIES="${BLOCKLIST_COUNTRIES},${code}"
-                            save_settings
-                            _apply_country_rules "$code"
-                            _ensure_default_drop
-                        }
-                    fi
-                else
-                    log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"
-                fi
+                geoblock_add "$code" || true
                 press_any_key
                 ;;
             2)
@@ -12111,47 +12631,22 @@ show_geoblock_menu() {
                 local rm_code
                 read -r rm_code
                 rm_code=$(echo "$rm_code" | tr '[:upper:]' '[:lower:]')
-                if [[ "$rm_code" =~ ^[a-z]{2}$ ]]; then
-                    if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${rm_code}," >/dev/null; then
-                        BLOCKLIST_COUNTRIES=$(echo ",$BLOCKLIST_COUNTRIES," | sed "s/,${rm_code},/,/g;s/^,//;s/,$//")
-                        save_settings
-                        _remove_country_rules "$rm_code"
-                        rm -f "${GEOBLOCK_CACHE_DIR}/${rm_code}.zone"
-                        # Remove default-DROP if no countries left in whitelist mode
-                        [ -z "$BLOCKLIST_COUNTRIES" ] && _remove_default_drop
-                        log_success "Removed ${rm_code^^} — rules and cache cleared"
-                    else
-                        log_info "Country '${rm_code}' is not in the list"
-                    fi
-                else
-                    log_error "Invalid country code (use 2-letter ISO code)"
-                fi
+                geoblock_remove "$rm_code" || true
                 press_any_key
                 ;;
             3)
-                local code
-                IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
-                for code in "${codes[@]}"; do
-                    [ -z "$code" ] && continue
-                    _remove_country_rules "$code"
-                    rm -f "${GEOBLOCK_CACHE_DIR}/${code}.zone"
-                done
-                _remove_default_drop
-                BLOCKLIST_COUNTRIES=""
-                save_settings
-                log_success "All geo-blocks cleared"
+                geoblock_clear || true
                 press_any_key
                 ;;
             4)
-                # Remove all current rules before switching mode
-                geoblock_remove_all
-                _remove_default_drop
-                # Toggle mode
-                [ "$GEOBLOCK_MODE" = "blacklist" ] && GEOBLOCK_MODE="whitelist" || GEOBLOCK_MODE="blacklist"
-                save_settings
-                # Reapply rules in new mode
-                [ -n "$BLOCKLIST_COUNTRIES" ] && geoblock_reapply_all
-                log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+                local _mode="whitelist"
+                [ "$GEOBLOCK_MODE" = "blacklist" ] || _mode="blacklist"
+                if [ -z "$BLOCKLIST_COUNTRIES" ]; then
+                    GEOBLOCK_MODE="$_mode"
+                    save_settings && log_success "Geo-blocking mode: ${GEOBLOCK_MODE}" || true
+                elif _geoblock_set "$_mode" "$BLOCKLIST_COUNTRIES"; then
+                    log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+                fi
                 press_any_key
                 ;;
             0|"") return ;;
@@ -13851,78 +14346,89 @@ show_webui_menu() {
     done
 }
 
+_SCANNER_SUBNETS=("162.142.125.0/24" "167.94.138.0/24" "167.94.145.0/24" "167.94.146.0/24" "71.6.135.0/24" "80.82.77.0/24" "185.181.102.0/24")
+
+# Load or remove the scanner block list. Up to v1.5-LTS its rules had no comment.
+apply_scanner_shield_rules() {
+    local _p _sub _ok=false _list
+    _ipt_delete_by_comment 'mtproxymax_scanner' "--match-set ${SCANNER_SHIELD_SET} " || true
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_scanners 2>/dev/null || true; fi
+    if [ "${SCANNER_SHIELD_ENABLED:-false}" != "true" ]; then
+        if command -v ipset >/dev/null 2>&1; then ipset destroy "$SCANNER_SHIELD_SET" 2>/dev/null || true; fi
+        return 0
+    fi
+
+    if command -v iptables >/dev/null 2>&1 && command -v ipset >/dev/null 2>&1 &&
+       ipset create -exist "$SCANNER_SHIELD_SET" hash:net maxelem 65536 2>/dev/null &&
+       ipset flush "$SCANNER_SHIELD_SET" 2>/dev/null; then
+        _ok=true
+        for _sub in "${_SCANNER_SUBNETS[@]}"; do
+            ipset add -exist "$SCANNER_SHIELD_SET" "$_sub" 2>/dev/null || _ok=false
+        done
+        for _p in $(_firewall_ports); do
+            iptables -I INPUT 1 -p tcp --dport "$_p" -m set --match-set "$SCANNER_SHIELD_SET" src -m comment --comment "mtproxymax_scanner" -j DROP 2>/dev/null || _ok=false
+        done
+    fi
+    if [ "$_ok" = false ] && command -v nft >/dev/null 2>&1; then
+        _ok=true
+        _list=$(IFS=,; echo "${_SCANNER_SUBNETS[*]}")
+        nft add table inet mtproxymax_scanners 2>/dev/null || true
+        nft add chain inet mtproxymax_scanners input '{ type filter hook input priority filter; policy accept; }' 2>/dev/null || true
+        for _p in $(_firewall_ports); do
+            nft add rule inet mtproxymax_scanners input tcp dport "$_p" ip saddr "{ ${_list} }" counter drop 2>/dev/null || _ok=false
+        done
+    fi
+    [ "$_ok" = true ]
+}
+
+# How many scanner networks are blocked right now
+_scanner_shield_count() {
+    if _firewall_rule_live mtproxymax_scanner && command -v ipset >/dev/null 2>&1; then
+        { ipset list "$SCANNER_SHIELD_SET" 2>/dev/null || true; } | grep -cE '^[0-9]' || true
+    elif _firewall_rule_live mtproxymax_scanner mtproxymax_scanners; then
+        echo "${#_SCANNER_SUBNETS[@]}"
+    else
+        echo 0
+    fi
+}
+
 # ── Section 13f: Automated Hostile Scanner Shield ───────────
 scanner_shield_on() {
     check_root
-    local _ok=false
-    if _ensure_ipset && ipset create "$SCANNER_SHIELD_SET" hash:net maxelem 65536 2>/dev/null; then
-        if ! iptables -C INPUT -p tcp --dport "$PROXY_PORT" -m set --match-set "$SCANNER_SHIELD_SET" src -j DROP 2>/dev/null; then
-            iptables -I INPUT 1 -p tcp --dport "$PROXY_PORT" -m set --match-set "$SCANNER_SHIELD_SET" src -j DROP 2>/dev/null && _ok=true || true
-        else
-            _ok=true
-        fi
-    fi
-    if [ "$_ok" = "false" ] && command -v nft >/dev/null 2>&1; then
-        nft add table inet mtproxymax_scanners 2>/dev/null || true
-        nft add set inet mtproxymax_scanners blacklist '{ type ipv4_addr; flags interval; }' 2>/dev/null || true
-        nft add chain inet mtproxymax_scanners input '{ type filter hook input priority filter; policy accept; }' 2>/dev/null || true
-        nft add rule inet mtproxymax_scanners input tcp dport "$PROXY_PORT" ip saddr @blacklist counter drop 2>/dev/null && _ok=true || true
-    fi
-    SCANNER_SHIELD_ENABLED="true"
-    save_settings
-    scanner_shield_update
-    if [ "$_ok" = "true" ]; then
-        log_success "Automated Hostile Scanner Shield activated on port ${PROXY_PORT}"
-    else
-        log_success "Automated Hostile Scanner Shield enabled (Note: Local Netfilter set skipped due to container/firewall restriction)"
-    fi
+    _ensure_ipset || true
+    # shellcheck disable=SC2046
+    _switch_firewall_feature SCANNER_SHIELD_ENABLED true mtproxymax_scanner mtproxymax_scanners \
+        "Scanner Shield activated: ${#_SCANNER_SUBNETS[@]} known scanner networks are blocked on port $(echo $(_firewall_ports))"
 }
 
 scanner_shield_off() {
     check_root
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -D INPUT -p tcp --dport "$PROXY_PORT" -m set --match-set "$SCANNER_SHIELD_SET" src -j DROP 2>/dev/null || true
-    fi
-    if command -v ipset >/dev/null 2>&1; then
-        ipset destroy "$SCANNER_SHIELD_SET" 2>/dev/null || true
-    fi
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_scanners 2>/dev/null || true
-    fi
-    SCANNER_SHIELD_ENABLED="false"
-    save_settings
-    log_success "Scanner Shield deactivated"
+    _switch_firewall_feature SCANNER_SHIELD_ENABLED false mtproxymax_scanner mtproxymax_scanners "Scanner Shield deactivated"
 }
 
 scanner_shield_update() {
-    [ "${SCANNER_SHIELD_ENABLED:-false}" != "true" ] && return 0
-    local subnets=("162.142.125.0/24" "167.94.138.0/24" "167.94.145.0/24" "167.94.146.0/24" "71.6.135.0/24" "80.82.77.0/24" "185.181.102.0/24")
-    if command -v ipset &>/dev/null && ipset create "$SCANNER_SHIELD_SET" hash:net maxelem 65536 2>/dev/null; then
-        for sub in "${subnets[@]}"; do
-            ipset add "$SCANNER_SHIELD_SET" "$sub" 2>/dev/null || true
-        done
-    elif command -v nft &>/dev/null; then
-        nft add table inet mtproxymax_scanners 2>/dev/null || true
-        nft add set inet mtproxymax_scanners blacklist '{ type ipv4_addr; flags interval; }' 2>/dev/null || true
-        for sub in "${subnets[@]}"; do
-            nft add element inet mtproxymax_scanners blacklist "{ $sub }" 2>/dev/null || true
-        done
+    if [ "${SCANNER_SHIELD_ENABLED:-false}" != "true" ]; then
+        log_info "The Scanner Shield is off. Turn it on with: mtproxymax scanner-shield enable"
+        return 0
     fi
+    apply_firewall_rules apply_scanner_shield_rules || { log_error "The block list could not be loaded into the firewall"; return 1; }
+    log_success "Block list loaded: ${#_SCANNER_SUBNETS[@]} scanner networks. The list itself is updated together with MTProxyMax."
 }
 
 # ── Section 13g: Suite 1 — Real-Time QoS Bandwidth Throttling (speed-limit) ──
 
 load_speed_limits() {
     local target type down up enabled
-    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     SPEED_LIMIT_TARGETS=()
     SPEED_LIMIT_TYPES=()
     SPEED_LIMIT_DOWN=()
     SPEED_LIMIT_UP=()
     SPEED_LIMIT_ENABLED=()
+    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     while IFS='|' read -r target type down up enabled; do
         [[ "$target" =~ ^# ]] && continue
-        [ -z "$target" ] && continue
+        # A damaged row (older versions could write "||||true") must not break the others
+        [[ "$target" =~ ^(global|[0-9]+)$ && "$down" =~ ^[1-9][0-9]*$ && "$up" =~ ^[1-9][0-9]*$ ]] || continue
         SPEED_LIMIT_TARGETS+=("$target")
         SPEED_LIMIT_TYPES+=("$type")
         SPEED_LIMIT_DOWN+=("$down")
@@ -13932,103 +14438,160 @@ load_speed_limits() {
 }
 
 save_speed_limits() {
-    local i
-    local tmp; tmp=$(_mktemp) || return 1
+    local i text=""
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        echo "${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}" >> "$tmp"
+        text+="${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}"$'\n'
     done
-    cp "$tmp" "$SPEED_LIMITS_FILE" && chmod 600 "$SPEED_LIMITS_FILE"
-    rm -f "$tmp"
+    _replace_file_checked "$SPEED_LIMITS_FILE" "$text" || { log_error "Could not write ${SPEED_LIMITS_FILE}. It was not changed."; return 1; }
+}
+
+# Speed limits use one htb tree on the internet interface, marked by this handle ("MT"),
+# and rules with the comment mtproxymax_speed. Another root qdisc belongs to the admin.
+_SPEED_TC_HANDLE="4d54"
+
+_default_iface() {
+    local _dev
+    _dev=$(ip route show default 2>/dev/null | awk '/default/ { for (i = 1; i < NF; i++) if ($i == "dev" && !n++) print $(i + 1) }') || _dev=""
+    printf '%s\n' "${_dev:-eth0}"
+}
+
+_root_qdisc() {
+    { tc qdisc show dev "$1" 2>/dev/null || true; } | awk '/ root / && !n++'
+}
+
+# Did this program create the root qdisc of interface $1? Up to v1.5-LTS it had the common
+# handle "1:", but only together with the chain MTPROXYMAX_QOS.
+_own_root_qdisc() {
+    case "$(_root_qdisc "$1")" in
+        "qdisc htb ${_SPEED_TC_HANDLE}: root"*) return 0 ;;
+        "qdisc htb 1: root"*" default 0x10 "* | "qdisc htb 1: root"*" default 10 "*)
+            command -v iptables >/dev/null 2>&1 && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
 }
 
 speed_limit_clear() {
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
+    local _dev
     if command -v tc &>/dev/null; then
-        tc qdisc del dev "$iface" root 2>/dev/null || true
+        for _dev in $({ tc qdisc show 2>/dev/null || true; } | awk '/ root / { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }'); do
+            if _own_root_qdisc "$_dev"; then tc qdisc del dev "$_dev" root 2>/dev/null || true; fi
+        done
     fi
-    # Also clean iptables marks if any
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -D PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -D POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
+    _ipt_delete_by_comment 'mtproxymax_speed' || true
+    # Chain of older versions
+    if command -v iptables &>/dev/null && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1; then
+        while iptables -t mangle -D PREROUTING -j MTPROXYMAX_QOS 2>/dev/null; do :; done
+        while iptables -t mangle -D POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null; do :; done
         iptables -t mangle -F MTPROXYMAX_QOS 2>/dev/null || true
         iptables -t mangle -X MTPROXYMAX_QOS 2>/dev/null || true
     fi
+    return 0
 }
 
 speed_limit_apply() {
+    local i _p iface _q _h="$_SPEED_TC_HANDLE" _all _own=" " _gdown="" _gup="" _share _n=1 _down _parent _rate _class _rc=0
     speed_limit_clear
     load_speed_limits
-    [ "${#SPEED_LIMIT_TARGETS[@]}" -eq 0 ] && return 0
-
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
-
-    if ! command -v tc &>/dev/null; then
-        log_warn "Linux 'tc' (Traffic Control) not installed. Installing or skipping QoS..."
-        if command -v apt-get &>/dev/null; then apt-get update -qq && apt-get install -y -qq iproute2 2>/dev/null || true; fi
-    fi
-    if ! command -v tc &>/dev/null; then return 0; fi
-
-    # Create HTB root qdisc with handle 1:
-    tc qdisc add dev "$iface" root handle 1: htb default 10 2>/dev/null || return 0
-    tc class add dev "$iface" parent 1: classid 1:10 htb rate 1000mbit 2>/dev/null || true
-
-    # Prepare iptables mangle chain for marking
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -N MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-    fi
-
-    local class_idx=100
+    # shellcheck disable=SC2046
+    _all=" $(echo $(_firewall_ports)) "
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || continue
-        local target="${SPEED_LIMIT_TARGETS[$i]}" type="${SPEED_LIMIT_TYPES[$i]}" down="${SPEED_LIMIT_DOWN[$i]}" up="${SPEED_LIMIT_UP[$i]}"
-        class_idx=$((class_idx + 1))
-        local class_hex; class_hex=$(printf '%x' "$class_idx")
-
-        if [ "$type" = "global" ]; then
-            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 1 u32 match ip dst 0.0.0.0/0 flowid "1:${class_hex}" 2>/dev/null || true
-        elif [ "$type" = "port" ]; then
-            # Egress (Download sent to clients from proxy port)
-            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --sport "$target" -j MARK --set-mark "$class_idx" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx" fw flowid "1:${class_hex}" 2>/dev/null || true
-
-            # Ingress/Upload (Traffic sent from clients to proxy port; convert minor classid to hex <= 0xffff)
-            local class_idx_up=$((class_idx + 10000))
-            local class_up_hex; class_up_hex=$(printf '%x' "$class_idx_up")
-            tc class add dev "$iface" parent 1: classid "1:${class_up_hex}" htb rate "${up}kbit" ceil "${up}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --dport "$target" -j MARK --set-mark "$class_idx_up" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx_up" fw flowid "1:${class_up_hex}" 2>/dev/null || true
+        if [ "${SPEED_LIMIT_TYPES[$i]}" = "global" ]; then
+            _gdown="${SPEED_LIMIT_DOWN[$i]}" _gup="${SPEED_LIMIT_UP[$i]}"
+        else
+            _own+="${SPEED_LIMIT_TARGETS[$i]} "
+            [[ "$_all" != *" ${SPEED_LIMIT_TARGETS[$i]} "* ]] || _n=$((_n + 1))
         fi
     done
+    [ -n "$_gdown" ] || [ "$_own" != " " ] || return 0
+
+    if ! command -v tc &>/dev/null; then
+        log_info "Installing 'tc' (iproute2) for the speed limits..."
+        if command -v apt-get &>/dev/null; then { apt-get update -qq && apt-get install -y -qq iproute2; } >/dev/null 2>&1 || true; fi
+    fi
+    if ! command -v tc &>/dev/null || ! command -v iptables &>/dev/null; then
+        log_warn "Speed limits are not active: they need 'tc' (package iproute2) and iptables"
+        return 1
+    fi
+    iface=$(_default_iface)
+    _q=$(_root_qdisc "$iface")
+    case "$_q" in
+        "" | "qdisc "*" 0: root"*) ;;
+        *)
+            # shellcheck disable=SC2086
+            set -- $_q
+            log_warn "Speed limits are not active: ${iface} already has its own traffic shaping (${2} ${3}), which is left alone"
+            return 1
+            ;;
+    esac
+
+    # Traffic without a class, such as SSH, is not limited
+    tc qdisc add dev "$iface" root handle "${_h}:" htb 2>/dev/null || { log_warn "Speed limits are not active: the kernel refused htb on ${iface}"; return 1; }
+
+    # Downloads: the proxy's packets are sorted into a class by their source port. Uploads:
+    # packets above the rate are dropped as they arrive.
+    if [ -n "$_gdown" ]; then
+        _share=$((_gdown / _n)); [ "$_share" -ge 1 ] || _share=1
+        tc class add dev "$iface" parent "${_h}:" classid "${_h}:1" htb rate "${_gdown}kbit" ceil "${_gdown}kbit" 2>/dev/null || _rc=1
+        tc class add dev "$iface" parent "${_h}:1" classid "${_h}:2" htb rate "${_share}kbit" ceil "${_gdown}kbit" 2>/dev/null || _rc=1
+        for _p in $_all; do
+            _speed_upload_rule "$_p" mtpmax_up_all "$_gup" || _rc=1
+            [[ "$_own" == *" $_p "* ]] || _speed_class_rule "$_p" "${_h}:2" || _rc=1
+        done
+    fi
+    for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] && [ "${SPEED_LIMIT_TYPES[$i]}" != "global" ] || continue
+        _p="${SPEED_LIMIT_TARGETS[$i]}" _down="${SPEED_LIMIT_DOWN[$i]}" _parent="${_h}:"
+        _rate="$_down"
+        if [ -n "$_gdown" ] && [[ "$_all" == *" $_p "* ]]; then
+            # Part of the global limit
+            _parent="${_h}:1"
+            [ "$_down" -le "$_gdown" ] || _down="$_gdown"
+            _rate="$_down"
+            [ "$_rate" -le "$_share" ] || _rate="$_share"
+        fi
+        _class="${_h}:$(printf '%x' $((i + 16)))"
+        tc class add dev "$iface" parent "$_parent" classid "$_class" htb rate "${_rate}kbit" ceil "${_down}kbit" 2>/dev/null || _rc=1
+        _speed_class_rule "$_p" "$_class" || _rc=1
+        _speed_upload_rule "$_p" "mtpmax_up_${_p}" "${SPEED_LIMIT_UP[$i]}" || _rc=1
+    done
+    [ "$_rc" -eq 0 ] || log_warn "The kernel refused a part of the speed limits"
+    return "$_rc"
+}
+
+# Put what port $1 sends into tc class $2
+_speed_class_rule() {
+    ip6tables -t mangle -A POSTROUTING -p tcp --sport "$1" -m comment --comment "mtproxymax_speed" -j CLASSIFY --set-class "$2" 2>/dev/null || true
+    iptables -t mangle -A POSTROUTING -p tcp --sport "$1" -m comment --comment "mtproxymax_speed" -j CLASSIFY --set-class "$2" 2>/dev/null
+}
+
+# Drop what arrives on port $1 above $3 kbit/s. Rules with the same name $2 share one limit.
+_speed_upload_rule() {
+    local -a _rule=(INPUT -p tcp --dport "$1" -m hashlimit --hashlimit-name "$2" --hashlimit-above "$(($3 * 125))b/s" -m comment --comment "mtproxymax_speed" -j DROP)
+    ip6tables -I "${_rule[@]}" 2>/dev/null || true
+    iptables -I "${_rule[@]}" 2>/dev/null
 }
 
 speed_limit_set() {
-    local target="$1" down="$2" up="${3:-$2}"
+    local target="$1" down="$2" up="${3:-$2}" i _before=""
     [ -z "$target" ] || [ -z "$down" ] && { log_error "Usage: mtproxymax speed-limit set <global|port_number> <down_kbps> [up_kbps]"; return 1; }
-    [[ "$down" =~ ^[0-9]+$ ]] || { log_error "Down rate must be numeric (kbps)"; return 1; }
-    [[ "$up" =~ ^[0-9]+$ ]] || { log_error "Up rate must be numeric (kbps)"; return 1; }
+    _valid_uint_limit "$down" 100000000 && [ "$_VALID_VALUE" -ge 8 ] || { log_error "Down rate must be a number in kbps, 8 or more"; return 1; }
+    down="$_VALID_VALUE"
+    _valid_uint_limit "$up" 100000000 && [ "$_VALID_VALUE" -ge 8 ] || { log_error "Up rate must be a number in kbps, 8 or more"; return 1; }
+    up="$_VALID_VALUE"
     if [ "$target" != "global" ]; then
-        if ! [[ "$target" =~ ^[0-9]+$ ]] || [ "$target" -lt 1 ] || [ "$target" -gt 65535 ] 2>/dev/null; then
+        if ! _valid_uint_limit "$target" 65535 || [ "$_VALID_VALUE" -lt 1 ]; then
             log_error "Target must be 'global' or a valid numeric port number (1-65535)"
             return 1
         fi
+        target="$_VALID_VALUE"
     fi
 
     local type="port"
     if [ "$target" = "global" ]; then type="global"; fi
 
     load_speed_limits
+    _before=$(cat "$SPEED_LIMITS_FILE" 2>/dev/null; echo x)
     local found=false
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         if [ "${SPEED_LIMIT_TARGETS[$i]}" = "$target" ]; then
@@ -14046,8 +14609,13 @@ speed_limit_set() {
         SPEED_LIMIT_UP+=("$up")
         SPEED_LIMIT_ENABLED+=("true")
     fi
-    save_speed_limits
-    speed_limit_apply
+    save_speed_limits || return 1
+    if ! speed_limit_apply; then
+        _replace_file_checked "$SPEED_LIMITS_FILE" "${_before%x}" || true
+        speed_limit_apply 2>/dev/null || true
+        log_error "The speed limit was not set"
+        return 1
+    fi
     log_success "QoS speed limit set for ${target}: ${down} kbps down / ${up} kbps up"
 }
 
@@ -14073,9 +14641,17 @@ speed_limit_remove() {
     SPEED_LIMIT_DOWN=("${new_d[@]}")
     SPEED_LIMIT_UP=("${new_u[@]}")
     SPEED_LIMIT_ENABLED=("${new_e[@]}")
-    save_speed_limits
-    speed_limit_apply
+    save_speed_limits || return 1
+    speed_limit_apply || return 1
     log_success "Removed QoS speed limit for ${target}"
+}
+
+speed_limit_remove_all() {
+    load_speed_limits
+    SPEED_LIMIT_TARGETS=() SPEED_LIMIT_TYPES=() SPEED_LIMIT_DOWN=() SPEED_LIMIT_UP=() SPEED_LIMIT_ENABLED=()
+    save_speed_limits || return 1
+    speed_limit_clear
+    log_success "All QoS speed limits removed"
 }
 
 speed_limit_list() {
@@ -14087,10 +14663,13 @@ speed_limit_list() {
     fi
     printf "  %-12s %-10s %-15s %-15s %-10s\n" "TARGET" "TYPE" "DOWN (kbps)" "UP (kbps)" "STATUS"
     draw_box_line "" "65"
+    local i st live="🟢 Active"
+    { command -v tc && _own_root_qdisc "$(_default_iface)"; } >/dev/null 2>&1 || live="🔴 Not loaded"
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        local st="🟢 Active"; [ "${SPEED_LIMIT_ENABLED[$i]}" != "true" ] && st="🔴 Disabled"
+        st="$live"; [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || st="🔴 Disabled"
         printf "  %-12s %-10s %-15s %-15s %-10s\n" "${SPEED_LIMIT_TARGETS[$i]}" "${SPEED_LIMIT_TYPES[$i]}" "${SPEED_LIMIT_DOWN[$i]}" "${SPEED_LIMIT_UP[$i]}" "$st"
     done
+    echo -e "\n  ${DIM}'global' is the sum of all proxy ports. Other traffic of the server is not limited.${NC}"
     echo ""
 }
 
@@ -20506,9 +21085,9 @@ show_install_summary() {
     draw_box_line "  ${GREEN}mtproxymax${NC}              Open TUI Menu -> ${CYAN}[p] Performance Suite${NC}" "$w"
     draw_box_line "  ${GREEN}mtproxymax status${NC}       Show proxy status & live health" "$w"
     draw_box_line "  ${GREEN}mtproxymax secret add${NC}   Add a new user secret" "$w"
-    draw_box_line "  ${GREEN}mtproxymax bbr on${NC}       Toggle BBRv3 & ECN Network Booster" "$w"
-    draw_box_line "  ${GREEN}mtproxymax shield on${NC}    Toggle Anti-DPI Packet Padding Shield" "$w"
-    draw_box_line "  ${GREEN}mtproxymax syn-shield on${NC} Toggle Kernel SYN Flood Tarpit Shield" "$w"
+    draw_box_line "  ${GREEN}mtproxymax bbr on${NC}       Toggle BBR & ECN Network Booster" "$w"
+    draw_box_line "  ${GREEN}mtproxymax shield on${NC}    Toggle Anti-DPI Shield (MSS 1360)" "$w"
+    draw_box_line "  ${GREEN}mtproxymax syn-shield on${NC} Toggle Kernel SYN Flood Shield" "$w"
     draw_box_empty "$w"
     draw_box_sep "$w"
     draw_box_line "  ${CYAN}💡 Tip: 13+ anti-DPI shields & boosters are available inside menu [p]${NC}" "$w"
@@ -20802,6 +21381,8 @@ instance_add() {
     }
 
     apply_firewall_rules 2>/dev/null || true
+    apply_firewall_rules geoblock_reapply_all || true
+    apply_firewall_rules maintenance_reapply || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
 }
 
@@ -20835,8 +21416,10 @@ instance_remove() {
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
     save_instances || return 1
-    # Also removes the shield and MSS rules of the port that is gone
+    # The firewall functions first delete their rules for every port
     apply_firewall_rules 2>/dev/null || true
+    apply_firewall_rules geoblock_reapply_all || true
+    apply_firewall_rules maintenance_reapply || true
 
     log_success "Instance on port ${port} removed"
 }
@@ -21070,7 +21653,7 @@ show_cli_help() {
     echo -e "    ${GREEN}ip${NC} [get|auto|<address>]   Show, reset, or set custom IP/domain for links"
     echo -e "    ${GREEN}domain${NC} [get|clear|<host>] Show, clear, or change FakeTLS domain"
     echo -e "    ${GREEN}domain-pool${NC} [get|<pool>] Configure multi-domain SNI pool (comma-separated)"
-    echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Kernel SYN Shield rate limiter (>15 SYN/5s tarpit)"
+    echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Kernel SYN Shield: drops more than 25 new connections/s per IP"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status]  Switch stealth defense preset (anti-replay tuning)"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status] Toggle TCP MSS Clamping (--clamp-mss-to-pmtu)"
     echo -e "    ${GREEN}client-mss${NC} [status|off|tspu]  Configure Telemt client-side MSS (off=normal TCP, tspu=DPI evasion)"
@@ -21116,7 +21699,7 @@ show_cli_help() {
     echo -e "    ${GREEN}health${NC}                  Run health diagnostics"
     echo ""
     echo -e "  ${BOLD}Anti-DPI & Stealth Defenses:${NC}"
-    echo -e "    ${GREEN}syn-shield${NC} [on|off|status]  Toggle Kernel SYN Shield (>15 SYN/5s tarpit)"
+    echo -e "    ${GREEN}syn-shield${NC} [on|off|status]  Toggle Kernel SYN Shield (more than 25 new connections/s per IP)"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status] Switch Stealth Preset"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status]   Toggle TCP MSS Clamping"
     echo -e "    ${GREEN}domain-pool${NC} <d1,d2>       Set Multi-Domain SNI Pool"
@@ -21181,17 +21764,17 @@ show_cli_help() {
     echo -e "    ${GREEN}calendar${NC} [wp|hb|status]   Dynamic weekend free pass & holiday bonus scheduler"
     echo ""
     echo -e "  ${BOLD}Advanced Network Defense & Anti-DPI Suite:${NC}"
-    echo -e "    ${GREEN}geofence${NC} [allow|block]    Allow-only country whitelist & ASN kernel filtering"
-    echo -e "    ${GREEN}decoy${NC} [setup|status|off]  1-click embedded fake camouflage HTTP website"
-    echo -e "    ${GREEN}auto-sni${NC} [test|apply]     Smart SNI cover domain benchmarker & health rotation"
-    echo -e "    ${GREEN}dc-optimize${NC} [benchmark]   Telegram DC route latency benchmarker & TCP tuner"
+    echo -e "    ${GREEN}geofence${NC} [allow|block] <CC,..> Country filter: only these, or all but these (= geoblock)"
+    echo -e "    ${GREEN}decoy${NC}                       Show what scanners get as an answer (see cover-shield)"
+    echo -e "    ${GREEN}auto-sni${NC} [test|apply]     Measure cover domains and switch to the fastest"
+    echo -e "    ${GREEN}dc-optimize${NC} [benchmark]   Measure the latency to the Telegram datacenters"
     echo -e "    ${GREEN}ip-score${NC} [check|status]   IP reputation & censorship block probability index"
     echo ""
     echo -e "  ${BOLD}Enterprise DevOps & Autonomous Resilience Suite:${NC}"
     echo -e "    ${GREEN}webhook${NC} [add|remove|list] Discord, Slack & DingTalk real-time event dispatching"
-    echo -e "    ${GREEN}failover${NC} [on|off|status] Automatic upstream failover & DNS health checks"
-    echo -e "    ${GREEN}eco-mode${NC} [on|off|status] CPU & RAM throttling for 256MB micro-server conservation"
-    echo -e "    ${GREEN}chaos-test${NC} [drop|latency]  Sandboxed stress benchmarker & high load resilience testing"
+    echo -e "    ${GREEN}failover${NC} [on|off|status] Switch to a working upstream after 3 failed checks (every 5 min)"
+    echo -e "    ${GREEN}eco-mode${NC} [on|off|status] Smaller socket buffers for 256MB servers"
+    echo -e "    ${GREEN}chaos-test${NC} [drop|latency]  Simulate packet loss or latency on loopback"
     echo -e "    ${GREEN}evacuate${NC} [ip] [user]      1-click emergency server migration & data sanitization"
     echo ""
     echo -e "  ${BOLD}Operations, Briefings & Onboarding Suite:${NC}"
@@ -21206,8 +21789,8 @@ show_cli_help() {
     echo -e "    ${GREEN}tcp-clean${NC} [on|off|status] Activate aggressive keep-alive dead mobile socket reaper"
     echo -e "    ${GREEN}socket-boost${NC} [on|off]     Apply ultra-low latency kernel socket queue expansion"
     echo -e "    ${GREEN}tls-pad${NC} [auto|off|rotate] Dynamic FakeTLS certificate length jitter & randomization"
-    echo -e "    ${GREEN}honeypot${NC} [on|off|status]  Enable active probe decoy redirection & protection"
-    echo -e "    ${GREEN}leak-scan${NC} [thresh]        Detect multi-IP subscription sharing anomalies"
+    echo -e "    ${GREEN}honeypot${NC} [on|off|status]  Forward probes to the cover site (traffic masking)"
+    echo -e "    ${GREEN}leak-scan${NC} [thresh]        Show users connected from more than <thresh> IP addresses"
     echo -e "    ${GREEN}cert-check${NC} [domain]       Inspect cover domain SSL/TLS certificate health"
     echo -e "    ${GREEN}clone-link${NC} [--with-passwords] One line that installs a new server with these settings"
     echo -e "    ${GREEN}bootstrap${NC} <base64>        Take over the settings of a clone-link line"
@@ -21217,8 +21800,8 @@ show_cli_help() {
     echo -e "    ${GREEN}ram-tune${NC} [auto|off]        Auto-detect RAM & apply optimal TCP memory buffers"
     echo -e "    ${GREEN}port-hop${NC} [add|remove|list] Dynamic multi-port NAT range redirection"
     echo -e "    ${GREEN}cpu-tune${NC} [on|off|status]   Multi-core IRQ packet spreading (RPS/RFS)"
-    echo -e "    ${GREEN}bbr${NC} [on|off|status]        Activate TCP BBRv3 Congestion Control & ECN tuning"
-    echo -e "    ${GREEN}shield${NC} [on|off|status]     Activate Anti-DPI Packet Padding & TLS Fingerprint Shield"
+    echo -e "    ${GREEN}bbr${NC} [on|off|status]        Activate TCP BBR Congestion Control & ECN tuning"
+    echo -e "    ${GREEN}shield${NC} [on|off|status]     Anti-DPI Shield: smaller TCP packets (MSS 1360)"
     echo -e "    ${GREEN}cover-shield${NC} [on|off|url]  Activate Reverse-Proxy Cover Shield (Active Probe Defense)"
     echo ""
     echo -e "  ${BOLD}Enterprise Commercial & Shield Suite:${NC}"
@@ -22006,6 +22589,12 @@ cli_main() {
             fi
             check_root
             load_secrets
+            if [ "$_mh" = "default" ]; then
+                engine_settings_begin
+                MASKING_HOST="" MASKING_PORT="443" COVER_PREV_MASK=""
+                apply_engine_settings "Mask backend is the cover domain again" || return 1
+                return 0
+            fi
             # Support host:port format
             if [[ "$_mh" == *:* ]] && [ -z "$_mp" ]; then
                 _mp="${_mh##*:}"; _mh="${_mh%%:*}"
@@ -22013,6 +22602,7 @@ cli_main() {
             [ -n "$_mp" ] && { validate_port "$_mp" || { log_error "Invalid port"; return 1; }; }
             engine_settings_begin
             MASKING_HOST="$_mh"
+            COVER_PREV_MASK=""
             [ -n "$_mp" ] && MASKING_PORT="$_mp"
             COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
             if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
@@ -22126,66 +22716,7 @@ cli_main() {
             fi
             [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal >/dev/null 2>&1 || true
             [ "${TLS_PAD_ENABLED:-false}" = "true" ] && run_tls_pad randomize >/dev/null 2>&1 || true
-            if [ -f "${INSTALL_DIR}/failover.conf" ]; then
-                local fo_status="disabled" fo_mode="backend"
-                fo_status=$(grep -E '^fo_status=' "${INSTALL_DIR}/failover.conf" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                fo_mode=$(grep -E '^fo_mode=' "${INSTALL_DIR}/failover.conf" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "backend")
-                if [ "$fo_status" = "enabled" ]; then
-                    load_upstreams 2>/dev/null || true
-                    local active_up_idx=-1
-                    for ((u=0; u<${#UPSTREAM_NAMES[@]}; u++)); do
-                        if [ "${UPSTREAM_ENABLED[$u]}" = "true" ]; then
-                            active_up_idx=$u
-                            break
-                        fi
-                    done
-                    if [ "$active_up_idx" -ne -1 ]; then
-                        local up_name="${UPSTREAM_NAMES[$active_up_idx]}"
-                        if ! upstream_test "$up_name" >/dev/null 2>&1; then
-                            local fo_cnt_file="${INSTALL_DIR}/relay_stats/.failover_fails"
-                            local fo_fails=0
-                            [ -f "$fo_cnt_file" ] && fo_fails=$(cat "$fo_cnt_file" 2>/dev/null || echo 0)
-                            fo_fails=$((fo_fails + 1))
-                            mkdir -p "$(dirname "$fo_cnt_file")" 2>/dev/null || true
-                            echo "$fo_fails" > "$fo_cnt_file" 2>/dev/null || true
-                            if [ "$fo_fails" -ge 3 ]; then
-                                upstream_toggle "$up_name" "disable" >/dev/null 2>&1 || true
-                                rm -f "$fo_cnt_file" 2>/dev/null || true
-                                local _next_up_found="" _n
-                                load_upstreams 2>/dev/null || true
-                                for ((_n=0; _n<${#UPSTREAM_NAMES[@]}; _n++)); do
-                                    if [ "${UPSTREAM_ENABLED[$_n]}" != "true" ] && [ "${UPSTREAM_NAMES[$_n]}" != "$up_name" ]; then
-                                        if upstream_test "${UPSTREAM_NAMES[$_n]}" >/dev/null 2>&1; then
-                                            _next_up_found="${UPSTREAM_NAMES[$_n]}"
-                                            break
-                                        fi
-                                    fi
-                                done
-                                if [ -n "$_next_up_found" ]; then
-                                    upstream_toggle "$_next_up_found" "enable" >/dev/null 2>&1 || true
-                                    if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                                        tg_send "🔄 *Autonomous Upstream Failover Triggered*\n\nUpstream *$(_esc "$up_name")* failed 3 consecutive health pings and was automatically disabled.\n\n✅ Switched traffic to healthy standby upstream: *$(_esc "$_next_up_found")*."
-                                    fi
-                                else
-                                    if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                                        tg_send "🔄 *Autonomous Upstream Failover Triggered*\n\nUpstream *$(_esc "$up_name")* failed 3 consecutive health pings and was automatically disabled.\n\n⚠️ No healthy standby upstreams found. Routing traffic directly via host public IP."
-                                    fi
-                                fi
-                            fi
-                        else
-                            rm -f "${INSTALL_DIR}/relay_stats/.failover_fails" 2>/dev/null || true
-                        fi
-                    fi
-                fi
-            fi
-            if [ -f "${INSTALL_DIR}/eco_mode.conf" ]; then
-                local eco_status="disabled"
-                eco_status=$(grep -E '^eco_status=' "${INSTALL_DIR}/eco_mode.conf" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                if [ "$eco_status" = "enabled" ]; then
-                    sysctl -w net.core.rmem_max=131072 >/dev/null 2>&1 || true
-                    sysctl -w net.core.wmem_max=131072 >/dev/null 2>&1 || true
-                fi
-            fi
+            if _failover_enabled; then failover_check >/dev/null 2>&1 || true; fi
             if [ -s "${INSTALL_DIR}/pools.conf" ] && [ -f "$STATUS_JSON_FILE" ]; then
                 while IFS='|' read -r p_name p_limit p_members p_notes; do
                     [ -z "$p_name" ] || [ "$p_limit" -le 0 ] 2>/dev/null && continue
@@ -22622,59 +23153,10 @@ cli_main() {
         geoblock)
             load_settings
             case "$1" in
-                add)
-                    check_root
-                    local code=$(echo "$2" | tr '[:upper:]' '[:lower:]')
-                    if [[ "$code" =~ ^[a-z]{2}$ ]]; then
-                        if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${code}," >/dev/null; then
-                            log_info "Country '${code^^}' is already blocked"
-                        else
-                            _ensure_ipset && _download_country_cidrs "$code" && {
-                                [ -z "$BLOCKLIST_COUNTRIES" ] && BLOCKLIST_COUNTRIES="$code" || BLOCKLIST_COUNTRIES="${BLOCKLIST_COUNTRIES},${code}"
-                                save_settings
-                                _apply_country_rules "$code"
-                                _ensure_default_drop
-                            }
-                        fi
-                    else
-                        log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"
-                    fi
-                    ;;
-                remove)
-                    check_root
-                    local code=$(echo "$2" | tr '[:upper:]' '[:lower:]')
-                    if [[ "$code" =~ ^[a-z]{2}$ ]]; then
-                        if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${code}," >/dev/null; then
-                            BLOCKLIST_COUNTRIES=$(echo ",$BLOCKLIST_COUNTRIES," | sed "s/,${code},/,/g;s/^,//;s/,$//")
-                            save_settings
-                            _remove_country_rules "$code"
-                            rm -f "${GEOBLOCK_CACHE_DIR}/${code}.zone"
-                            [ -z "$BLOCKLIST_COUNTRIES" ] && _remove_default_drop
-                            log_success "Removed ${code^^} — rules and cache cleared"
-                        else
-                            log_info "Country '${code^^}' is not blocked"
-                        fi
-                    else
-                        log_error "Invalid country code (use 2-letter ISO code)"
-                    fi
-                    ;;
-                clear)
-                    check_root
-                    local code
-                    IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
-                    for code in "${codes[@]}"; do
-                        [ -z "$code" ] && continue
-                        _remove_country_rules "$code"
-                        rm -f "${GEOBLOCK_CACHE_DIR}/${code}.zone"
-                    done
-                    _remove_default_drop
-                    BLOCKLIST_COUNTRIES=""
-                    save_settings
-                    log_success "All geo-blocks cleared"
-                    ;;
-                list|"")
-                    echo -e "  ${BOLD}Blocked countries:${NC} ${BLOCKLIST_COUNTRIES:-${DIM}none${NC}}"
-                    ;;
+                add) check_root; geoblock_add "$2" || return 1 ;;
+                remove) check_root; geoblock_remove "$2" || return 1 ;;
+                clear) check_root; geoblock_clear || return 1 ;;
+                list|"") geoblock_show ;;
                 *)
                     log_error "Unknown: geoblock $1"; show_cli_help; return 1
                     ;;
@@ -23311,17 +23793,11 @@ cli_main() {
             case "$subcmd" in
                 enable|on)
                     check_root
-                    SCANNER_SHIELD_ENABLED="true"
-                    save_settings
-                    scanner_shield_on
-                    log_success "Scanner shield enabled"
+                    scanner_shield_on || return 1
                     ;;
                 disable|off)
                     check_root
-                    SCANNER_SHIELD_ENABLED="false"
-                    save_settings
-                    scanner_shield_off
-                    log_success "Scanner shield disabled"
+                    scanner_shield_off || return 1
                     ;;
                 update)
                     check_root
@@ -23329,10 +23805,7 @@ cli_main() {
                     ;;
                 status|"")
                     echo -e "  ${BOLD}Scanner Threat Shield:${NC} $([ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-                    if command -v ipset &>/dev/null && ipset list mtproxymax-scanners &>/dev/null; then
-                        local _cnt; _cnt=$(ipset list mtproxymax-scanners 2>/dev/null | grep -E '^[0-9]' | wc -l || echo 0)
-                        echo -e "  ${DIM}Blocked scanner IPs/Subnets in ipset:${NC} ${_cnt}"
-                    fi
+                    echo -e "  ${DIM}Scanner networks blocked right now:${NC} $(_scanner_shield_count)"
                     ;;
                 *) log_error "Usage: mtproxymax scanner-shield [enable|disable|update|status]"; return 1 ;;
             esac
@@ -23354,7 +23827,7 @@ cli_main() {
                 set) speed_limit_set "$@" ;;
                 remove|del|rm) speed_limit_remove "$@" ;;
                 apply) speed_limit_apply ;;
-                clear) speed_limit_clear ;;
+                clear) speed_limit_remove_all ;;
                 list|status|"") speed_limit_list ;;
                 *) log_error "Usage: mtproxymax speed-limit [set|remove|apply|clear|list|status]"; return 1 ;;
             esac
@@ -23445,7 +23918,7 @@ show_stealth_menu() {
         echo -e "  ${BOLD}Emergency Lockdown:${NC}    $([ "${LOCKDOWN_MODE:-false}" = "true" ] && echo "${RED}${BOLD}ACTIVE${NC}" || echo "${GREEN}INACTIVE${NC}")"
         echo -e "  ${BOLD}Secondary Port Pool:${NC}   ${CYAN}${PORT_POOL_PORTS:-none}${NC}"
         echo ""
-        echo -e "  ${DIM}[1]${NC} Toggle Kernel SYN Shield (>15 SYN/5s tarpit)"
+        echo -e "  ${DIM}[1]${NC} Toggle Kernel SYN Shield (more than 25 new connections/s per IP)"
         echo -e "  ${DIM}[2]${NC} Switch Stealth Preset (Normal vs Ultra anti-replay)"
         echo -e "  ${DIM}[3]${NC} Toggle TCP MSS Clamping (--clamp-mss-to-pmtu)"
         echo -e "  ${DIM}[4]${NC} Configure Multi-Domain SNI Pool"
@@ -23566,13 +24039,11 @@ show_speed_limit_menu() {
                 press_any_key
                 ;;
             3)
-                speed_limit_apply
-                log_success "Kernel QoS rules refreshed"
+                speed_limit_apply && log_success "Kernel QoS rules refreshed" || true
                 press_any_key
                 ;;
             4)
-                speed_limit_clear
-                log_success "All QoS rules cleared"
+                speed_limit_remove_all || true
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
@@ -23971,13 +24442,10 @@ show_scanner_shield_menu() {
         echo ""
         load_settings
         echo -e "  ${BOLD}Status:${NC} $([ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-        if command -v ipset &>/dev/null && ipset list "$SCANNER_SHIELD_SET" &>/dev/null; then
-            local _cnt; _cnt=$(ipset list "$SCANNER_SHIELD_SET" 2>/dev/null | grep -cE '^[0-9]' || true)
-            echo -e "  ${BOLD}Active Blocked Subnets/IPs:${NC} ${_cnt:-0}"
-        fi
+        echo -e "  ${BOLD}Networks blocked right now:${NC} $(_scanner_shield_count)"
         echo ""
         echo -e "  ${DIM}[1]${NC} Toggle Scanner Shield On/Off"
-        echo -e "  ${DIM}[2]${NC} Force Update Shodan/Censys Threat Feed Now"
+        echo -e "  ${DIM}[2]${NC} Load the Shodan/Censys block list again"
         echo -e "  ${DIM}[0]${NC} Back"
         echo ""
         local choice
@@ -23986,20 +24454,15 @@ show_scanner_shield_menu() {
             1)
                 check_root
                 if [ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ]; then
-                    SCANNER_SHIELD_ENABLED="false"
-                    save_settings
-                    scanner_shield_off
+                    scanner_shield_off || true
                 else
-                    SCANNER_SHIELD_ENABLED="true"
-                    save_settings
-                    scanner_shield_on
+                    scanner_shield_on || true
                 fi
                 press_any_key
                 ;;
             2)
                 check_root
-                scanner_shield_update
-                log_success "Shodan/Censys threat feed updated"
+                scanner_shield_update || true
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
@@ -25937,6 +26400,7 @@ show_settings_menu() {
                     fi
                     engine_settings_begin
                     MASKING_HOST="$_new_mask_host"
+                    COVER_PREV_MASK=""
                     MASKING_PORT="$_new_mask_port"
                     COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
                     if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
@@ -27109,7 +27573,7 @@ show_performance_menu() {
         echo -e "  ${BOLD}7. Dynamic RAM Auto-Tune:${NC} $([ "${RAM_TUNE_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}8. Port Range Shadowing:${NC} ${CYAN}${PORT_HOP_RANGES:-none}${NC}"
         echo -e "  ${BOLD}9. Multi-Core IRQ Spread:${NC} $([ "${CPU_TUNE_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-        echo -e "  ${BOLD}a. BBRv3 & ECN Tuning:${NC}    $([ "${BBR_ECN_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
+        echo -e "  ${BOLD}a. BBR & ECN Tuning:${NC}    $([ "${BBR_ECN_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}b. Anti-DPI Shield:${NC}       $([ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}c. Cover Probe Shield:${NC}    $([ "${COVER_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}h. Background Auto-Heal:${NC} $([ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
@@ -27118,13 +27582,13 @@ show_performance_menu() {
         echo -e "  ${DIM}[2]${NC} Toggle Dead Mobile Socket Reaper (45s timeout)"
         echo -e "  ${DIM}[3]${NC} Toggle Ultra-Low Latency Kernel Socket Booster"
         echo -e "  ${DIM}[4]${NC} Toggle Dynamic FakeTLS Record Padding Rotation"
-        echo -e "  ${DIM}[5]${NC} Toggle Active Probe Honeypot Redirection"
+        echo -e "  ${DIM}[5]${NC} Toggle Active Probe Honeypot (traffic masking)"
         echo -e "  ${DIM}[6]${NC} Toggle TCP Fast-Path Window Scaling & MTU Probing"
         echo -e "  ${DIM}[7]${NC} Toggle Dynamic RAM Auto-Tuning Profile"
         echo -e "  ${DIM}[8]${NC} Manage Dynamic Multi-Port Range Shadowing"
         echo -e "  ${DIM}[9]${NC} Toggle Multi-Core IRQ Packet Spreading (RPS/RFS)"
-        echo -e "  ${DIM}[a]${NC} Toggle Suite 1: BBRv3 Congestion Control & ECN Auto-Tuning"
-        echo -e "  ${DIM}[b]${NC} Toggle Suite 2: Anti-DPI Packet Padding & TLS Fingerprint Shield"
+        echo -e "  ${DIM}[a]${NC} Toggle Suite 1: BBR Congestion Control & ECN Auto-Tuning"
+        echo -e "  ${DIM}[b]${NC} Toggle Suite 2: Anti-DPI Shield (smaller TCP packets)"
         echo -e "  ${DIM}[c]${NC} Toggle Suite 3: Reverse-Proxy Cover Shield & Active Probe Defense"
         echo -e "  ${DIM}[h]${NC} Toggle Background RAM & Socket Auto-Healer"
         echo -e "  ${DIM}[e]${NC} Execute Emergency One-Click Immediate Heal Now"
@@ -27309,6 +27773,8 @@ _post_update_migrate() {
     fi
     (
         load_settings || exit 1
+        # Some old values are converted when they are loaded; the bot reads the file itself
+        save_settings || exit 1
         [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
         # Units of old versions did not come back after Docker was stopped and started
         if systemctl is-enabled --quiet mtproxymax.service; then
