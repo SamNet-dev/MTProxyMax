@@ -338,7 +338,9 @@ draw_status() {
 
 
 
-# Prompt for menu choice with retro styling
+# Prompt for menu choice with retro styling. At the end of the input (Ctrl-D, a lost
+# connection) nobody chose the default: this returns 1 and prints nothing, except for the
+# default 0, which is the way back in every menu.
 read_choice() {
     local prompt="${1:-choice}"
     local default="${2:-}"
@@ -348,7 +350,11 @@ read_choice() {
     [ -n "$default" ] && echo -en " [${default}]" >&2
     echo -en ": " >&2
     local choice
-    read -r choice || choice=""
+    if ! read -r choice; then
+        echo "" >&2
+        [ "$default" = 0 ] || return 1
+        choice=0
+    fi
     [ -z "$choice" ] && choice="$default"
     echo "$choice"
 }
@@ -359,10 +365,17 @@ read_choice() {
 press_any_key() {
     echo ""
     echo -en "  ${DIM}Press any key to continue...${NC}"
-    read -rsn1
+    read -rsn1 || true
     # Drain leftover bytes from multi-byte keys (arrow/function keys send escape sequences)
     read -rn 256 -t 0.05 _ 2>/dev/null || true
     echo ""
+}
+
+# For a prompt of a menu that got no answer, like: read -r x || { _prompt_cancelled; continue; }
+_prompt_cancelled() {
+    echo ""
+    log_info "${1:-Cancelled. Nothing was changed.}"
+    press_any_key
 }
 
 # Clear screen and show mini header
@@ -4247,8 +4260,10 @@ secret_edit_note() {
     # Interactive prompt if no note provided
     if [ -z "$note" ]; then
         echo -e "  ${DIM}Current note: ${SECRETS_NOTES[$idx]:-${DIM}(none)${NC}}${NC}"
-        echo -en "  ${BOLD}New note (empty to clear):${NC} "
-        read -r note
+        echo -en "  ${BOLD}New note (Enter = no change, 'clear' = delete it):${NC} "
+        read -r note || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
+        [ -n "$note" ] || { log_info "Note not changed"; return 0; }
+        [ "$note" != clear ] || note="-"
     fi
 
     [ "$note" = "-" ] && note=""
@@ -4273,10 +4288,10 @@ secret_edit_note() {
 secret_set_adtag() {
     check_root
     local label="$1" ad_tag="$2" no_restart="${3:-false}"
-    [ -z "$label" ] && { log_error "Usage: mtproxymax secret adtag <label> [32-hex-tag|clear]"; return 1; }
+    [ -n "$label" ] && [ -n "$ad_tag" ] || { log_error "Usage: mtproxymax secret adtag <label> <32-hex-tag|clear>"; return 1; }
 
     ad_tag=$(echo "${ad_tag:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    if [[ "$ad_tag" =~ ^(clear|remove|off|delete)$ ]] || [ -z "$ad_tag" ]; then
+    if [[ "$ad_tag" =~ ^(clear|remove|off|delete)$ ]]; then
         secret_clear_adtag "$label" "$no_restart"
         return $?
     fi
@@ -4343,7 +4358,7 @@ secret_reenable() {
     # Offer quota reset
     if [ "$_quota" -gt 0 ] 2>/dev/null && [ -t 0 ]; then
         echo -en "  ${BOLD}Reset traffic counter for quota? [y/N]:${NC} "
-        local _ans=""; read -r _ans || true
+        local _ans=""; read -r _ans || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
         if [[ "$_ans" =~ ^[yY] ]]; then
             if secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1; then
                 log_success "Traffic counter reset for '${label}'"
@@ -5133,6 +5148,12 @@ run_doctor() {
         echo -e "  ${DIM}—${NC}  Port ${PROXY_PORT} (engine stopped)"
     fi
 
+    local _maint
+    if _maint=$(_maintenance_note); then
+        echo -e "  ${YELLOW}!${NC}  Maintenance mode: ${_maint}"
+        issues=$((issues + 1))
+    fi
+
     # Metrics endpoint
     if curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" &>/dev/null; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Metrics endpoint responding"
@@ -5376,6 +5397,7 @@ secret_info() {
 secret_generate_links() {
     local fmt="${1#--}"
     fmt="${fmt:-txt}"
+    case "$fmt" in txt|html) ;; *) log_error "Usage: mtproxymax secret generate-links [txt|html] [output file]"; return 1 ;; esac
     local outfile="${2:-}"
     local server_ip; server_ip=$(get_public_ip) || server_ip=""
     [ -z "$server_ip" ] && { _no_address_hint; return 1; }
@@ -5579,7 +5601,7 @@ secret_top() {
     case "$field" in
         traffic | t) ;;
         conns | c) _fetch_metrics >/dev/null 2>&1 || { log_error "Metrics unavailable"; return 1; } ;;
-        *) log_error "Unknown field '${field}' (use traffic or conns)"; return 1 ;;
+        *) log_error "Unknown field '${field}'. Usage: mtproxymax secret top [traffic|conns] [N]"; return 1 ;;
     esac
     _load_all_cumulative_user_stats 2>/dev/null || true
     # The totals of an archived user are kept, but only users belong in this list
@@ -6051,6 +6073,16 @@ maintenance_off() {
     log_success "Maintenance mode OFF — accepting new connections"
 }
 
+# One line for the overviews. Returns 1, and prints nothing, when maintenance mode is off.
+_maintenance_note() {
+    [ -f "$MAINTENANCE_FILE" ] || return 1
+    if _firewall_rule_live mtproxymax-maintenance || [ "$(id -u)" -ne 0 ]; then
+        echo "new connections are rejected. Turn it off with: mtproxymax maintenance off"
+    else
+        echo "on, but its firewall rule is missing. Load it again with: mtproxymax maintenance on"
+    fi
+}
+
 maintenance_status() {
     if [ ! -f "$MAINTENANCE_FILE" ]; then
         echo -e "  Maintenance: ${GREEN}OFF${NC}"
@@ -6328,6 +6360,18 @@ _install_state_files() {
     return "$_rc"
 }
 
+# Users, settings and WEB files, unchecked, as archive $1
+_copy_state_files() (
+    umask 077
+    local _f _tmp
+    _tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$_tmp"' EXIT
+    for _f in "${MIGRATION_FILES[@]}" "$SECRETS_FILE" "${CONFIG_DIR}/.web-import.json" "${CONFIG_DIR}/config.toml"; do
+        [ ! -f "$_f" ] || cp -p "$_f" "$_tmp/" || return 1
+    done
+    tar -czf "$1" -C "$_tmp" . || { rm -f "$1"; return 1; }
+)
+
 # Save the current state before something replaces it. $1: a word for the file name. $2:
 # true or false for a command with --force, "keep" when nothing will be deleted. Sets
 # _SAFETY_BACKUP, empty when there was nothing to save. Returns 1 when it did not work;
@@ -6343,6 +6387,12 @@ _safety_backup() {
     if migrate_export "$_file" >/dev/null && [ -s "$_file" ]; then
         _SAFETY_BACKUP="$_file"
         log_info "Current state backed up to: ${_file}"
+        return 0
+    fi
+    # A damaged WEB configuration cannot be exported, and it is a reason to restore
+    if [ -e "${CONFIG_DIR}/.web-import.json" ] && _copy_state_files "$_file" 2>/dev/null; then
+        _SAFETY_BACKUP="$_file"
+        log_warn "The current WEB configuration is damaged. Its files, users and settings are kept as they are in: ${_file}"
         return 0
     fi
     case "${2:-}" in
@@ -6617,7 +6667,7 @@ _apply_web_archive() (
     local merge_dirs=false was_running=false activating=false failed=false recovered=true
     [ "$mode" != restore ] || merge_dirs=true
     [ "$mode" != migrate ] || _keep_local_replication "$stage/$(basename "$SETTINGS_FILE")" || return 1
-    mkdir -p -- "$CONFIG_DIR" "$BACKUP_DIR" || return 1
+    mkdir -p -- "$CONFIG_DIR" || return 1
     _take_file_lock "${INSTALL_DIR}/.secrets.lock" || { log_error "The user list is in use by another command. Try again."; return 1; }
     exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
     _lock_fd 7 20 || { log_error "Telemt configuration is in use. Try again."; return 1; }
@@ -6643,7 +6693,9 @@ _apply_web_archive() (
     targets+=("$SECRETS_FILE" "${CONFIG_DIR}/.web-import.json" "${CONFIG_DIR}/config.toml")
     sources+=("$stage/$(basename "$SECRETS_FILE")" "$stage/web_state/.web-import.json" "$stage/web_state/config.toml")
 
-    recovery=$(mktemp -d "${BACKUP_DIR}/.web-restore.XXXXXX") || return 1
+    # Only for a rollback, and deleted on success. With --force the backup folder can be unusable
+    recovery=$(mktemp -d "${BACKUP_DIR}/.web-restore.XXXXXX" 2>/dev/null) ||
+        recovery=$(mktemp -d "${INSTALL_DIR}/.web-restore.XXXXXX") || return 1
     for i in "${!targets[@]}"; do
         target="${targets[i]}"
         source="${sources[i]}"
@@ -6663,7 +6715,6 @@ _apply_web_archive() (
         fi
     done
 
-    log_info "Current configuration saved in $recovery for rollback."
     if [ "$mode" = migrate ] && is_proxy_running; then
         was_running=true
     fi
@@ -6722,7 +6773,7 @@ _apply_web_archive() (
 _restore_archived_web() (
     umask 077
     set -o pipefail
-    local file="$1" mode="$2" has_web tmp secret_name staged_secrets
+    local file="$1" mode="$2" force="${3:-false}" has_web tmp secret_name staged_secrets
     has_web=$(tar -tzf "$file" | awk '{
         path = $0
         while (sub(/^[.]\/+/, "", path)) {}
@@ -6752,6 +6803,7 @@ _restore_archived_web() (
     fi
     _telemt_web_config check-native "$staged_secrets" "$tmp/archive/web_state/.web-import.json" \
         "$tmp/archive/web_state/config.toml" || return 1
+    _safety_backup "$mode" "$force" || return 1
     # Before the engine starts with these settings: then the lists have to be there
     if [ -f "$tmp/archive/$(basename "$SETTINGS_FILE")" ]; then
         ( SETTINGS_FILE="$tmp/archive/$(basename "$SETTINGS_FILE")"; load_settings && _fetch_missing_geo_lists ) || true
@@ -6777,7 +6829,7 @@ migrate_import() {
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
 
     local web_rc=0
-    _restore_archived_web "$file" migrate || web_rc=$?
+    _restore_archived_web "$file" migrate "$_force" || web_rc=$?
     if [ "$web_rc" -eq 0 ]; then
         load_settings || return 1
         _host_tuning on
@@ -6829,9 +6881,9 @@ backup_create_encrypted() {
 
     local pw1 pw2
     echo -en "  ${BOLD}Encryption password:${NC} "
-    read -rs pw1; echo ""
+    read -rs pw1 || { echo ""; log_info "Cancelled"; return 1; }; echo ""
     echo -en "  ${BOLD}Confirm password:${NC} "
-    read -rs pw2; echo ""
+    read -rs pw2 || { echo ""; log_info "Cancelled"; return 1; }; echo ""
     if [ "$pw1" != "$pw2" ]; then
         log_error "Passwords don't match"
         unset pw1 pw2
@@ -6876,7 +6928,7 @@ backup_restore_encrypted() {
 
     local pw
     echo -en "  ${BOLD}Decryption password:${NC} "
-    read -rs pw; echo ""
+    read -rs pw || { echo ""; log_info "Cancelled"; return 1; }; echo ""
     mkdir -p "$BACKUP_DIR"
     local plain; plain=$(_mktemp "${BACKUP_DIR}") || return 1
     local _rc=0
@@ -6984,7 +7036,7 @@ show_server_info() {
     echo -e "    SNI policy:   ${UNKNOWN_SNI_ACTION:-mask}"
     local geo_count=0
     [ -n "$BLOCKLIST_COUNTRIES" ] && geo_count=$(echo "$BLOCKLIST_COUNTRIES" | tr ',' '\n' | wc -l | tr -d ' ')
-    echo -e "    Geo-block:    ${GEOBLOCK_MODE:-blacklist} (${geo_count} countries)"
+    echo -e "    Geo-block:    $([ "$geo_count" -gt 0 ] && echo "${GEOBLOCK_MODE:-blacklist} (${geo_count} countries)" || echo off)"
     echo ""
 
     # Disk
@@ -7589,6 +7641,8 @@ run_verify() {
     fi
 
     unset -f _check
+    local _maint
+    ! _maint=$(_maintenance_note) || echo -e "  ${YELLOW}!${NC}  Maintenance mode: ${_maint}"
     echo ""
     if [ "${fail:--1}" -eq 0 ]; then
         echo -e "  ${BRIGHT_GREEN}${BOLD}All ${pass} checks passed${NC}"
@@ -7917,8 +7971,8 @@ run_digest() {
     _pstatus=$(proxy_state)
     if [ "$_pstatus" != stopped ]; then
         uptime_str=$(format_duration "$(get_proxy_uptime)")
-        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
     fi
+    read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
 
     local active=0 disabled=0
     for i in "${!SECRETS_ENABLED[@]}"; do
@@ -7933,7 +7987,9 @@ run_digest() {
     echo -e "  ${BOLD}Config Users:${NC}   ${active} active / ${disabled} disabled"
     echo -e "  ${BOLD}Total Traffic:${NC}  ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")"
     echo -e "  ${BOLD}Telegram Bot:${NC}   ${bot_str}"
-    echo -e "  ${BOLD}Geo-Blocking:${NC}   ${GEOBLOCK_MODE:-off}"
+    echo -e "  ${BOLD}Geo-Blocking:${NC}   $([ -n "$BLOCKLIST_COUNTRIES" ] && echo "${GEOBLOCK_MODE} (${BLOCKLIST_COUNTRIES})" || echo off)"
+    local _maint
+    ! _maint=$(_maintenance_note) || echo -e "  ${YELLOW}${BOLD}MAINTENANCE:${NC}    ${_maint}"
     echo ""
 }
 
@@ -8968,6 +9024,10 @@ run_happy_hours() {
                 log_error "Invalid time window format or out-of-range time. Use HH:MM-HH:MM (24h format, 00:00-23:59, e.g. 02:00-08:00)"
                 return 1
             fi
+            if [ "${win%-*}" = "${win#*-}" ]; then
+                log_error "Start and end are the same, so this window would never be active. For a full day use 00:00-23:59 (all but the last minute)."
+                return 1
+            fi
             load_settings
             HAPPY_HOURS_WINDOW="$win"
             save_settings || return 1
@@ -9563,7 +9623,7 @@ run_tag() {
     load_settings
     load_secrets
     if [ "$tag_str" = "clear" ] || [ "$tag_str" = "remove" ]; then
-        secret_edit_note "$label" ""
+        secret_edit_note "$label" "-"
     else
         secret_edit_note "$label" "$tag_str"
     fi
@@ -9572,6 +9632,7 @@ run_tag() {
 run_export_client() {
     local target="${1:-all}"
     local format="${2:-clash}"
+    case "${format,,}" in clash|singbox|sing-box|tg) ;; *) log_error "Usage: mtproxymax export-client [label|all] [clash|singbox|tg]"; return 1 ;; esac
     load_settings
     load_secrets
     
@@ -10202,8 +10263,8 @@ run_calendar() {
         weekend-pass|wp)
             check_root
             ! _refuse_on_slave calendar.conf || return 1
-            local val="${2:-on}"
-            case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
+            local val="${2:-}"
+            case "$val" in on | off | true | false) ;; *) log_error "Usage: mtproxymax calendar ${action,,} <on|off>"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
             grep -v "^wp=" "$cal_file" > "${cal_file}.tmp" 2>/dev/null || true
             echo "wp=\"$st\"" >> "${cal_file}.tmp"
@@ -10213,8 +10274,8 @@ run_calendar() {
         holiday-bonus|hb)
             check_root
             ! _refuse_on_slave calendar.conf || return 1
-            local val="${2:-on}"
-            case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
+            local val="${2:-}"
+            case "$val" in on | off | true | false) ;; *) log_error "Usage: mtproxymax calendar ${action,,} <on|off>"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
             grep -v "^hb=" "$cal_file" > "${cal_file}.tmp" 2>/dev/null || true
             echo "hb=\"$st\"" >> "${cal_file}.tmp"
@@ -11256,13 +11317,13 @@ run_onboard_wizard() {
     local label="$1"
     echo -e "\n  🧙 ${BOLD}Smart User Onboarding Wizard${NC}\n"
     if [ -z "$label" ]; then
-        read -rp "  Enter User Label (e.g. VIP_Alice): " label
+        read -rp "  Enter User Label (e.g. VIP_Alice): " label || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
     fi
     if [ -z "$label" ]; then log_error "User label cannot be empty."; return 1; fi
     [ "$(_get_secret_idx "$label")" = "-1" ] || { log_error "Secret '${label}' already exists"; return 1; }
 
     local dev_choice conns=15
-    read -rp "  Device Tier [1=1 phone (9 conns), 2=2 phones (15 conns), 3=Family (30 conns)] (default: 2): " dev_choice
+    read -rp "  Device Tier [1=1 phone (9 conns), 2=2 phones (15 conns), 3=Family (30 conns)] (default: 2): " dev_choice || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
     case "${dev_choice:-2}" in
         1) conns=9 ;;
         3) conns=30 ;;
@@ -11270,11 +11331,11 @@ run_onboard_wizard() {
     esac
 
     local quota
-    read -rp "  Data Quota [e.g. 50G, 100G, 0=unlimited] (default: 50G): " quota
+    read -rp "  Data Quota [e.g. 50G, 100G, 0=unlimited] (default: 50G): " quota || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
     quota="${quota:-50G}"
 
     local days
-    read -rp "  Subscription Duration in days [e.g. 30, 90, 0=never expire] (default: 30): " days
+    read -rp "  Subscription Duration in days [e.g. 30, 90, 0=never expire] (default: 30): " days || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
     days="${days:-30}"
 
     local expires=""
@@ -12794,9 +12855,9 @@ _parse_cover_target() {
 
 # Make $1 the cover site, and remember what probes got before, for cover-shield off
 _use_cover_target() {
-    local _target="${1//[\' ]/}"
+    local _target="${1//\'/}"
     [[ "$_target" =~ ^https?:// ]] || _target="https://${_target}"
-    if ! _parse_cover_target "$_target"; then
+    if [[ "$_target" == *[[:space:]]* ]] || ! _parse_cover_target "$_target"; then
         log_error "'${1}' is not a usable site. Examples: https://example.com, https://example.com:8443, https://[2001:db8::1]:443. Nothing was changed."
         return 1
     fi
@@ -14745,7 +14806,7 @@ show_geoblock_menu() {
                 echo ""
                 echo -en "  ${BOLD}Enter country code (2 letters):${NC} "
                 local code
-                read -r code
+                read -r code || { _prompt_cancelled; continue; }
                 code=$(echo "$code" | tr '[:upper:]' '[:lower:]')
                 geoblock_add "$code" || true
                 press_any_key
@@ -14753,7 +14814,7 @@ show_geoblock_menu() {
             2)
                 echo -en "  ${BOLD}Country code to remove:${NC} "
                 local rm_code
-                read -r rm_code
+                read -r rm_code || { _prompt_cancelled; continue; }
                 rm_code=$(echo "$rm_code" | tr '[:upper:]' '[:lower:]')
                 geoblock_remove "$rm_code" || true
                 press_any_key
@@ -14816,6 +14877,8 @@ health_check() {
     done
     # Can be on purpose, so it does not make the check fail
     _warn_normal_port_closed 2>&1
+    local _maint
+    ! _maint=$(_maintenance_note) || echo -e "  Maintenance: $(draw_status warning "Warning: ${_maint}")"
 
     # Extra ports
     local _i
@@ -17002,7 +17065,7 @@ show_webui_menu() {
             3)
                 check_root
                 echo -en "  ${BOLD}Enter new Admin WebUI port (e.g. 8440):${NC} "
-                local wp; read -r wp
+                local wp; read -r wp || { _prompt_cancelled; continue; }
                 if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
                     if webui_is_running; then
                         webui_start --port "$wp" --bind "${WEBUI_BIND:-127.0.0.1}" || true
@@ -17353,7 +17416,7 @@ _speed_limit_remove_locked() {
             new_e+=("${SPEED_LIMIT_ENABLED[$i]}")
         fi
     done
-    $found || { log_warn "Target '${target}' not found in speed limits"; return 0; }
+    $found || { log_error "Target '${target}' not found in speed limits"; return 1; }
     SPEED_LIMIT_TARGETS=("${new_t[@]}")
     SPEED_LIMIT_TYPES=("${new_ty[@]}")
     SPEED_LIMIT_DOWN=("${new_d[@]}")
@@ -18053,7 +18116,8 @@ telegram_history_cmd() {
             echo -e "  ${GREEN}✓${NC} History cleared."
             ;;
         *)
-            echo -e "  Usage: mtproxymax telegram history [status|prune|reset]"
+            log_error "Usage: mtproxymax telegram history [status|prune|reset]"
+            return 1
             ;;
     esac
 }
@@ -18198,7 +18262,7 @@ telegram_setup_wizard() {
 
     echo -en "  ${BOLD}Paste your bot token:${NC} "
     local token
-    read -r token
+    read -r token || { _prompt_cancelled; return 1; }
 
     # Validate token format
     if ! [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
@@ -18243,7 +18307,7 @@ telegram_setup_wizard() {
     echo -e "  ${DIM}The code makes sure that nobody else becomes the administrator.${NC}"
     echo ""
     echo -en "  ${DIM}Press Enter when you've sent it...${NC}"
-    read -r || true
+    read -r || { rm -f "$_mark"; load_settings; _prompt_cancelled; return 1; }
 
     for _try in 1 2 3 4; do
         date +%s > "$_mark"
@@ -18265,7 +18329,7 @@ telegram_setup_wizard() {
         echo -e "  ${YELLOW}Could not auto-detect Chat ID.${NC}"
         echo -en "  ${BOLD}Enter Chat ID manually:${NC} "
         local manual_id
-        read -r manual_id
+        read -r manual_id || { load_settings; _prompt_cancelled; return 1; }
         if [[ "$manual_id" =~ ^-?[0-9]+$ ]]; then
             TELEGRAM_CHAT_ID="$manual_id"
         else
@@ -18281,7 +18345,7 @@ telegram_setup_wizard() {
     echo -e "  ${BOLD}Step 3: Notification interval${NC}"
     echo -en "  ${DIM}Send status reports every N hours [6]:${NC} "
     local interval
-    read -r interval
+    read -r interval || { load_settings; _prompt_cancelled; return 1; }
     if _valid_uint_limit "$interval" 168 && [ "$_VALID_VALUE" != 0 ]; then
         TELEGRAM_INTERVAL="$_VALID_VALUE"
     elif [ -n "$interval" ]; then
@@ -18292,7 +18356,7 @@ telegram_setup_wizard() {
     echo -e "  ${BOLD}Step 4: Server label${NC}"
     echo -en "  ${DIM}Label for this server [MTProxyMax]:${NC} "
     local label
-    read -r label
+    read -r label || { load_settings; _prompt_cancelled; return 1; }
     if [ -n "$label" ]; then
         if [[ "$label" =~ ^[a-zA-Z0-9_.\ -]+$ ]] && [ ${#label} -le 32 ]; then
             TELEGRAM_SERVER_LABEL="$label"
@@ -18619,9 +18683,11 @@ _send_qr() {
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
 }
 
-# For messages with a link: a warning when nobody can use normal links, or nothing
+# For messages with a link or the state: a warning when nobody can connect with normal
+# links, or in maintenance mode. Or nothing.
 _port_note() {
-    grep -cE 'transport *= *"web"' "${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}/config.toml" >/dev/null 2>&1 || return 0
+    [ -f "${INSTALL_DIR}/.maintenance" ] ||
+        grep -cE 'transport *= *"web"' "${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}/config.toml" >/dev/null 2>&1 || return 0
     "${INSTALL_DIR}/mtproxymax" _internal-port-note 2>/dev/null </dev/null || true
 }
 
@@ -23737,8 +23803,9 @@ replication_setup_wizard() {
     echo -e "  [2] ${BRIGHT_CYAN}Slave${NC}      — Receive config from master"
     echo -e "  [3] ${DIM}Standalone${NC} — Disable replication"
     echo ""
-    local role_choice
-    role_choice=$(read_choice "choice" "1")
+    local role_choice _role_now=3 _cancel_note="Cancelled. The role of this server was not changed."
+    case "$REPLICATION_ROLE" in master) _role_now=1 ;; slave) _role_now=2 ;; esac
+    role_choice=$(read_choice "choice" "$_role_now") || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
 
     case "$role_choice" in
         1) ;;
@@ -23790,7 +23857,7 @@ replication_setup_wizard() {
     if [ -f "${key_path}" ]; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Key exists: ${DIM}${key_path}${NC}"
         echo -en "  Regenerate? [y/N]: "
-        local regen; read -r regen || regen=""
+        local regen; read -r regen || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
         [[ "$regen" =~ ^[Yy]$ ]] && rm -f "${key_path}" "${key_path}.pub"
     fi
 
@@ -23814,7 +23881,7 @@ replication_setup_wizard() {
     echo ""
     echo -e "  ${DIM}User account on slave servers for SSH/rsync (default: root)${NC}"
     echo -en "  SSH user [${REPLICATION_SSH_USER:-root}]: "
-    local ssh_user_input; read -r ssh_user_input
+    local ssh_user_input; read -r ssh_user_input || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
     if [ -n "$ssh_user_input" ]; then
         if [[ "$ssh_user_input" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
             REPLICATION_SSH_USER="$ssh_user_input"
@@ -23832,13 +23899,13 @@ replication_setup_wizard() {
     local add_more="y"
     while [[ "$add_more" =~ ^[Yy]$ ]]; do
         echo -en "  Slave host (IP or domain): "
-        local slave_host; read -r slave_host
+        local slave_host; read -r slave_host || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
         [ -z "$slave_host" ] && break
 
         local slave_port
-        slave_port=$(read_choice "SSH port" "22")
+        slave_port=$(read_choice "SSH port" "22") || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
         local slave_label
-        slave_label=$(read_choice "label" "$slave_host")
+        slave_label=$(read_choice "label" "$slave_host") || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
 
         if [[ ! "$slave_host" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$slave_host" == -* ]] || [[ "$slave_host" == *..* ]]; then
             log_error "Invalid slave host '${slave_host}'"
@@ -23884,13 +23951,13 @@ replication_setup_wizard() {
 
         echo ""
         echo -en "  Add another slave? [y/N]: "
-        read -r add_more
+        read -r add_more || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
     done
 
     echo ""
     echo -e "  ${BOLD}Step 4: Sync Interval${NC}"
     local interval
-    interval=$(read_choice "sync interval in seconds" "${REPLICATION_SYNC_INTERVAL}")
+    interval=$(read_choice "sync interval in seconds" "${REPLICATION_SYNC_INTERVAL}") || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
     if [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -ge 10 ]; then
         REPLICATION_SYNC_INTERVAL="$interval"
     fi
@@ -24238,7 +24305,8 @@ run_installer() {
         echo -e "  ${DIM}[1]${NC} Keep users and settings ${DIM}(recommended, all links keep working)${NC}"
         echo -e "  ${DIM}[2]${NC} Delete everything and set up from scratch"
         echo -e "  ${DIM}[0]${NC} Exit"
-        case "$(read_choice "Choice" "1")" in
+        # Also without input (cloud-init): keeping is the safe answer
+        case "$(read_choice "Choice" "1" || echo 1)" in
             1) _existing=keep; _safety_backup reinstall keep ;;
             2)
                 echo ""
@@ -24300,7 +24368,7 @@ run_installer() {
     local ip_input
     read -r ip_input
     if [ -n "$ip_input" ]; then
-        if [[ "$ip_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip_input" =~ ^[0-9a-fA-F:]+$ ]] || [[ "$ip_input" =~ ^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$ ]]; then
+        if _valid_link_address "$ip_input"; then
             CUSTOM_IP="$ip_input"
         else
             log_warn "Invalid IP/domain, using auto-detected"
@@ -25083,7 +25151,7 @@ restore_backup() {
     [[ "$confirm" =~ ^[yY] ]] || { log_info "Restore cancelled"; return 0; }
 
     local web_rc=0
-    _restore_archived_web "$backup_file" restore || web_rc=$?
+    _restore_archived_web "$backup_file" restore "$_force" || web_rc=$?
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
     # Extract safely into staging directory first
@@ -25207,8 +25275,8 @@ show_cli_help() {
     echo -e "    ${GREEN}secret rotate --all${NC}          Rotate ALL secrets (--dry-run to preview)"
     echo -e "    ${GREEN}secret quota-reset${NC} <label> <day|off>  Monthly quota reset on day N"
     echo -e "    ${GREEN}secret add --template${NC} <name> <label>  Add secret using a template"
-    echo -e "    ${GREEN}secret note${NC} <label> [text]   Set or clear the note of a secret"
-    echo -e "    ${GREEN}secret adtag${NC} <label> [32-hex|clear]  Ad-tag for one user"
+    echo -e "    ${GREEN}secret note${NC} <label> [text]   Set the note of a secret (- deletes it)"
+    echo -e "    ${GREEN}secret adtag${NC} <label> <32-hex|clear>  Ad-tag for one user"
     echo -e "    ${GREEN}secret reenable${NC} <label>      Enable a user again after quota or expiry"
     echo -e "    ${GREEN}secret reset-traffic${NC} <label|all>  Reset traffic counters"
     echo -e "    ${GREEN}secret purge-disabled${NC}        Delete all disabled secrets"
@@ -25463,6 +25531,7 @@ show_status_json() {
     printf '  "status": "%s",\n' "$(_json_escape "$status")"
     printf '  "port": %d,\n' "$_jport"
     printf '  "web_only": %s,\n' "$(if _normal_port_closed; then echo true; else echo false; fi)"
+    printf '  "maintenance": %s,\n' "$(if [ -f "$MAINTENANCE_FILE" ]; then echo true; else echo false; fi)"
     printf '  "domain": "%s",\n' "$(_json_escape "${PROXY_DOMAIN:-cloudflare.com}")"
     printf '  "uptime_seconds": %d,\n' "$uptime_secs"
     printf '  "connections": %d,\n' "$connections"
@@ -25656,15 +25725,11 @@ show_status() {
         local up_secs
         up_secs=$(get_proxy_uptime)
         uptime_str=$(format_duration "$up_secs")
-
-        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
     else
         status_str=$(draw_status stopped)
         uptime_str="—"
-        traffic_in=0
-        traffic_out=0
-        connections=0
     fi
+    read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
 
     draw_box_line "  ${BOLD}Engine:${NC} telemt v$(get_telemt_version)  ${BOLD}Status:${NC} ${status_str}" "$w"
     draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}${port_note}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
@@ -25699,6 +25764,8 @@ show_status() {
         echo -e "  ${RED}The engine keeps crashing; nobody can connect.${NC}${_err:+ ${DIM}${_err}${NC}}"
     fi
     _warn_normal_port_closed 2>&1
+    local _maint
+    ! _maint=$(_maintenance_note) || echo -e "  ${YELLOW}${BOLD}MAINTENANCE:${NC} ${_maint}"
     if [ "$state" != stopped ] && _engine_restart_pending; then
         echo -e "  ${YELLOW}Some engine settings wait for a restart:${NC} mtproxymax restart"
     fi
@@ -25753,6 +25820,17 @@ show_command_help() {
     echo -e "  ${BOLD}mtproxymax ${_cmd}${NC}"
     echo "$_out"
     echo ""
+}
+
+# Can $1 stand in a link: an IPv4 or IPv6 address, or a host name?
+_valid_link_address() {
+    local _part
+    case "$1" in
+        *:*) [ "$1" != :: ] && [[ "$1" != */* ]] && _canonical_cidr "$1" >/dev/null 2>&1; return ;;
+        *[!0-9.]*) [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$ ]] && [[ "$1" != *..* ]]; return ;;
+    esac
+    [[ "$1" =~ ^([1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    for _part in "${BASH_REMATCH[@]:1}"; do [ "$_part" -le 255 ] || return 1; done
 }
 
 cli_main() {
@@ -25890,15 +25968,20 @@ cli_main() {
                     ;;
                 remove)
                     check_root
-                    local _no_restart="false" _rm_label="" _dry=""
+                    local _no_restart="false" _rm_label="" _rm_extra="" _dry=""
                     while [ $# -gt 0 ]; do
                         case "${_literal}${1}" in
                             --no-restart) _no_restart="true" ;;
                             --dry-run)    _dry="true" ;;
-                            *) [ -z "$_rm_label" ] && _rm_label="$1" ;;
+                            *) [ -z "$_rm_label" ] && _rm_label="$1" || _rm_extra="$1" ;;
                         esac; shift
                     done
+                    if [ -z "$_rm_label" ] || [ -n "$_rm_extra" ]; then
+                        log_error "Usage: mtproxymax secret remove <label> [--dry-run] [--no-restart]${_rm_extra:+ (not known: ${_rm_extra})}"
+                        return 1
+                    fi
                     if [ "$_dry" = "true" ]; then
+                        [ "$(_get_secret_idx "$_rm_label")" != "-1" ] || { log_error "Secret '${_rm_label}' not found"; return 1; }
                         log_info "DRY RUN — would remove secret '${_rm_label}' (no changes made)"
                     else
                         secret_remove "$_rm_label" "false" "$_no_restart" || return 1
@@ -25912,8 +25995,8 @@ cli_main() {
                     secret_remove_batch "false" "$_no_restart" "${_args[@]}"
                     ;;
                 list)
-                    if [ "${1:-}" = "--tag" ] && [ -n "${2:-}" ]; then
-                        secret_list_by_tag "$2"
+                    if [ "${1:-}" = "--tag" ]; then
+                        secret_list_by_tag "${2:-}"
                     elif [ "${1:-}" = "--csv" ]; then
                         secret_list_csv
                     else
@@ -25924,11 +26007,16 @@ cli_main() {
                     check_root
                     if [ "${_literal}${1:-}" = "--all" ]; then
                         local _dry="false"
-                        [ "${2:-}" = "--dry-run" ] && _dry="true"
+                        case "${2:-}" in
+                            "") ;;
+                            --dry-run) _dry="true" ;;
+                            *) log_error "Usage: mtproxymax secret rotate --all [--dry-run]"; return 1 ;;
+                        esac
                         secret_rotate_all "$_dry"
                     elif [ "${_literal}${1:-}" = "--dry-run" ]; then
                         secret_rotate_all "true"
                     else
+                        [ "${2:-}" != "--dry-run" ] || { log_error "--dry-run works only with --all: mtproxymax secret rotate --all --dry-run"; return 1; }
                         secret_rotate "$1"
                     fi
                     ;;
@@ -26010,8 +26098,8 @@ cli_main() {
                     set -- "${_args[@]}"
                     local label="$1"; shift 2>/dev/null || true
                     local at="$1"
-                    if [ -z "$label" ]; then
-                        log_error "Usage: mtproxymax secret adtag <label> [32-hex-tag|clear] [--no-restart]"
+                    if [ -z "$label" ] || [ -z "$at" ]; then
+                        log_error "Usage: mtproxymax secret adtag <label> <32-hex-tag|clear> [--no-restart]"
                         return 1
                     fi
                     secret_set_adtag "$label" "$at" "$_no_restart"
@@ -26041,6 +26129,10 @@ cli_main() {
                     ;;
                 purge-disabled)
                     check_root
+                    case "${1:-}" in
+                        ""|--force|-y) ;;
+                        *) log_error "Usage: mtproxymax secret purge-disabled [--force]"; return 1 ;;
+                    esac
                     secret_purge_disabled "$1"
                     ;;
                 sub)
@@ -26209,7 +26301,7 @@ cli_main() {
                     ;;
                 *)
                     check_root
-                    if [[ "$ip_arg" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip_arg" =~ ^[0-9a-fA-F:]+$ ]] || [[ "$ip_arg" =~ ^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$ ]]; then
+                    if _valid_link_address "$ip_arg"; then
                         CUSTOM_IP="$ip_arg"
                         save_settings
                         log_success "IP/domain set to ${ip_arg}"
@@ -26244,7 +26336,7 @@ cli_main() {
                         local _rot="n"
                         if [ -t 0 ]; then
                             echo -en "  ${BOLD}Rotate all secrets for new domain? [y/N]:${NC} "
-                            read -r _rot || _rot="n"
+                            read -r _rot || { echo ""; log_info "Cancelled. Nothing was changed."; return 1; }
                         elif [ "${2:-}" = "--rotate" ] || [ "${2:-}" = "-r" ]; then
                             _rot="y"
                             log_info "Rotating secrets per --rotate flag"
@@ -26999,7 +27091,8 @@ cli_main() {
                 restore-encrypted) backup_restore_encrypted "$2" "$3" ;;
                 autoclean)         backup_autoclean "${2:-${BACKUP_RETENTION_DAYS:-30}}" ;;
                 send-tg)           run_backup_send_tg "$2" ;;
-                *) create_backup ;;
+                ""|create) create_backup ;;
+                *) log_error "Usage: mtproxymax backup [--encrypt | restore-encrypted <file> | autoclean [days] | send-tg [file]]"; return 1 ;;
             esac
             ;;
 
@@ -27400,6 +27493,7 @@ cli_main() {
         _internal-port-note)
             load_settings
             ! _normal_port_closed || printf '\n\n⚠️ Port %s is closed: the engine has only a WEB endpoint, so normal links do not work. Run on the server: `%s`' "$PROXY_PORT" "$(_open_port_command)"
+            [ ! -f "$MAINTENANCE_FILE" ] || printf '\n\n⚠️ Maintenance mode is on: new connections are rejected. Turn it off on the server: `mtproxymax maintenance off`'
             ;;
 
         webui)
@@ -27609,7 +27703,7 @@ show_stealth_menu() {
                 ;;
             4)
                 echo -en "  ${BOLD}Enter cover domain pool (comma-separated):${NC} "
-                local dp; read -r dp
+                local dp; read -r dp || { _prompt_cancelled; continue; }
                 [ -n "$dp" ] && { run_domain_pool "$dp"; press_any_key; }
                 ;;
             5)
@@ -27630,9 +27724,10 @@ show_stealth_menu() {
                 ;;
             8)
                 echo -e "\n  ${BOLD}[1] Add port to pool   [2] Remove port from pool${NC}"
-                local _pchoice=$(read_choice "Action" "1")
+                local _pchoice
+                _pchoice=$(read_choice "Action" "1") || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Enter port number:${NC} "
-                local _pport; read -r _pport
+                local _pport; read -r _pport || { _prompt_cancelled; continue; }
                 if [ "$_pchoice" = "1" ]; then
                     run_port_pool add "$_pport"
                 elif [ "$_pchoice" = "2" ]; then
@@ -27675,17 +27770,17 @@ show_speed_limit_menu() {
         case "$choice" in
             1)
                 echo -en "  ${BOLD}Target (global or port number):${NC} "
-                local target; read -r target
+                local target; read -r target || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Download rate (kbps):${NC} "
-                local down; read -r down
+                local down; read -r down || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Upload rate (kbps, optional):${NC} "
-                local up; read -r up
+                local up; read -r up || { _prompt_cancelled; continue; }
                 speed_limit_set "$target" "$down" "$up"
                 press_any_key
                 ;;
             2)
                 echo -en "  ${BOLD}Target to remove (global or port number):${NC} "
-                local target; read -r target
+                local target; read -r target || { _prompt_cancelled; continue; }
                 speed_limit_remove "$target"
                 press_any_key
                 ;;
@@ -27730,7 +27825,7 @@ show_qos_menu() {
             1)
                 echo ""
                 echo -en "  ${BOLD}Enter Per-IP Speed Limit in Mbps (0 to disable):${NC} "
-                local sp; read -r sp
+                local sp; read -r sp || { _prompt_cancelled; continue; }
                 if [ "$sp" = "0" ]; then
                     run_qos off
                 elif [ -n "$sp" ]; then
@@ -27741,7 +27836,7 @@ show_qos_menu() {
             2)
                 echo ""
                 echo -en "  ${BOLD}Enter Happy Hours window (e.g. 02:00-08:00 or 'off'):${NC} "
-                local hw; read -r hw
+                local hw; read -r hw || { _prompt_cancelled; continue; }
                 if [ "$hw" = "off" ] || [ "$hw" = "0" ]; then
                     run_happy_hours off
                 elif [ -n "$hw" ]; then
@@ -27833,12 +27928,12 @@ show_security_menu() {
                 case "$bc" in
                     1)
                         echo -en "  ${BOLD}IP or CIDR to ban:${NC} "
-                        local bi; read -r bi
+                        local bi; read -r bi || { _prompt_cancelled; continue; }
                         [ -n "$bi" ] && { ban_ip "$bi" || true; }
                         ;;
                     2)
                         echo -en "  ${BOLD}IP or CIDR to unban:${NC} "
-                        local bi; read -r bi
+                        local bi; read -r bi || { _prompt_cancelled; continue; }
                         [ -n "$bi" ] && { unban_ip "$bi" || true; }
                         ;;
                 esac
@@ -27873,14 +27968,14 @@ show_upstream_menu() {
             1)
                 echo ""
                 echo -en "  ${BOLD}Name:${NC} "
-                local name; read -r name
+                local name; read -r name || { _prompt_cancelled; continue; }
                 [ -z "$name" ] && { press_any_key; continue; }
 
                 echo -e "  ${BOLD}Type:${NC}"
                 echo -e "    ${DIM}[1]${NC} SOCKS5"
                 echo -e "    ${DIM}[2]${NC} SOCKS4"
                 echo -e "    ${DIM}[3]${NC} Direct"
-                local type_choice; read -rp "    > " type_choice
+                local type_choice; read -rp "    > " type_choice || { _prompt_cancelled; continue; }
                 local type
                 case "$type_choice" in
                     1) type="socks5" ;;
@@ -27892,39 +27987,39 @@ show_upstream_menu() {
                 local addr="" user="" pass=""
                 if [ "$type" != "direct" ]; then
                     echo -en "  ${BOLD}Address (host:port):${NC} "
-                    read -r addr
+                    read -r addr || { _prompt_cancelled; continue; }
                     [ -z "$addr" ] && { log_error "Address required"; press_any_key; continue; }
                     echo -en "  ${BOLD}Username (optional):${NC} "
-                    read -r user
+                    read -r user || { _prompt_cancelled; continue; }
                     echo -en "  ${BOLD}Password (optional):${NC} "
-                    read -r pass
+                    read -r pass || { _prompt_cancelled; continue; }
                 fi
 
                 echo -en "  ${BOLD}Weight (1-100, default 10):${NC} "
-                local weight; read -r weight
+                local weight; read -r weight || { _prompt_cancelled; continue; }
                 [ -z "$weight" ] && weight=10
 
                 echo -en "  ${BOLD}Bind to IP (optional, blank=auto):${NC} "
-                local iface; read -r iface
+                local iface; read -r iface || { _prompt_cancelled; continue; }
 
                 upstream_add "$name" "$type" "$addr" "$user" "$pass" "$weight" "$iface" || true
                 press_any_key
                 ;;
             2)
                 echo -en "  ${BOLD}Name to remove:${NC} "
-                local name; read -r name
+                local name; read -r name || { _prompt_cancelled; continue; }
                 [ -n "$name" ] && { upstream_remove "$name" || true; }
                 press_any_key
                 ;;
             3)
                 echo -en "  ${BOLD}Name to toggle:${NC} "
-                local name; read -r name
+                local name; read -r name || { _prompt_cancelled; continue; }
                 [ -n "$name" ] && { upstream_toggle "$name" || true; }
                 press_any_key
                 ;;
             4)
                 echo -en "  ${BOLD}Name to test:${NC} "
-                local name; read -r name
+                local name; read -r name || { _prompt_cancelled; continue; }
                 [ -n "$name" ] && { upstream_test "$name" || true; }
                 press_any_key
                 ;;
@@ -27952,11 +28047,11 @@ show_voucher_menu() {
         case "$choice" in
             1)
                 echo -en "  ${BOLD}Number of vouchers to generate (default 1):${NC} "
-                local cnt; read -r cnt; cnt="${cnt:-1}"
+                local cnt; read -r cnt || { _prompt_cancelled; continue; }; cnt="${cnt:-1}"
                 echo -en "  ${BOLD}Quota per voucher (e.g. 10G, 50G, 0=unlim):${NC} "
-                local qta; read -r qta; qta="${qta:-10G}"
+                local qta; read -r qta || { _prompt_cancelled; continue; }; qta="${qta:-10G}"
                 echo -en "  ${BOLD}Validity duration in days (default 30):${NC} "
-                local dys; read -r dys; dys="${dys:-30}"
+                local dys; read -r dys || { _prompt_cancelled; continue; }; dys="${dys:-30}"
                 voucher_create "$cnt" "$qta" "$dys"
                 press_any_key
                 ;;
@@ -27968,15 +28063,15 @@ show_voucher_menu() {
                 ;;
             3)
                 echo -en "  ${BOLD}Enter voucher code to revoke:${NC} "
-                local code; read -r code
+                local code; read -r code || { _prompt_cancelled; continue; }
                 [ -n "$code" ] && voucher_revoke "$code"
                 press_any_key
                 ;;
             4)
                 echo -en "  ${BOLD}Enter voucher code to redeem:${NC} "
-                local code; read -r code
+                local code; read -r code || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Enter account label for new secret:${NC} "
-                local lbl; read -r lbl
+                local lbl; read -r lbl || { _prompt_cancelled; continue; }
                 [ -n "$code" ] && voucher_redeem "$code" "$lbl"
                 press_any_key
                 ;;
@@ -28002,15 +28097,15 @@ show_rbac_menu() {
         case "$choice" in
             1)
                 echo -en "  ${BOLD}Enter Telegram Chat ID:${NC} "
-                local cid; read -r cid
+                local cid; read -r cid || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Enter Role (superadmin/reseller):${NC} "
-                local rl; read -r rl; rl="${rl:-reseller}"
+                local rl; read -r rl || { _prompt_cancelled; continue; }; rl="${rl:-reseller}"
                 [ -n "$cid" ] && admin_add "$cid" "$rl"
                 press_any_key
                 ;;
             2)
                 echo -en "  ${BOLD}Enter Telegram Chat ID to remove:${NC} "
-                local cid; read -r cid
+                local cid; read -r cid || { _prompt_cancelled; continue; }
                 [ -n "$cid" ] && admin_remove "$cid"
                 press_any_key
                 ;;
@@ -28051,7 +28146,7 @@ show_portal_menu() {
                 ;;
             2)
                 echo -en "  ${BOLD}Enter new portal port (e.g. 8080):${NC} "
-                local pt; read -r pt
+                local pt; read -r pt || { _prompt_cancelled; continue; }
                 if [[ "$pt" =~ ^[0-9]+$ ]] && [ "$pt" -ge 1 ] && [ "$pt" -le 65535 ]; then
                     portal_set_port "$pt" || true
                 else
@@ -28152,9 +28247,9 @@ show_ssl_menu() {
         case "$choice" in
             1)
                 echo -en "  ${BOLD}Enter Domain Name (e.g. proxy.example.com):${NC} "
-                local dom; read -r dom
+                local dom; read -r dom || { _prompt_cancelled; continue; }
                 echo -en "  ${BOLD}Enter Admin Email (shown in the certificate):${NC} "
-                local em; read -r em
+                local em; read -r em || { _prompt_cancelled; continue; }
                 ssl_issue "$dom" "$em" || true
                 press_any_key
                 ;;
@@ -28185,12 +28280,12 @@ show_backup_cloud_menu() {
             1)
                 check_root
                 echo -en "  ${BOLD}Select mode [telegram|rclone|s3|off]:${NC} "
-                local bmode; read -r bmode
+                local bmode; read -r bmode || { _prompt_cancelled; continue; }
                 [ -z "$bmode" ] && { log_error "Mode cannot be empty."; press_any_key; continue; }
                 local btarget=""
                 if [ "$bmode" = "rclone" ] || [ "$bmode" = "s3" ]; then
                     echo -en "  ${BOLD}Enter target path/bucket (e.g. myremote:backups or s3://bucket/path):${NC} "
-                    read -r btarget
+                    read -r btarget || { _prompt_cancelled; continue; }
                 fi
                 backup_cloud_toggle "$bmode" "$btarget" || true
                 press_any_key
@@ -28251,7 +28346,7 @@ show_enterprise_menu() {
 show_main_menu() {
     set +eo pipefail
     local _IN_MENU=true
-    local _cached_telemt_ver _cached_start_epoch=""
+    local _cached_telemt_ver
     _cached_telemt_ver=$(get_telemt_version)
 
     while true; do
@@ -28274,22 +28369,12 @@ show_main_menu() {
         local status_str uptime_str traffic_in traffic_out connections
         if [ "$_running" = "true" ]; then
             status_str=$(draw_status "$_state")
-            # Cache docker inspect — skip on subsequent renders unless container restarted
-            if [ -z "$_cached_start_epoch" ]; then
-                local started_at
-                started_at=$(docker inspect --format '{{.State.StartedAt}}' "$CONTAINER_NAME" 2>/dev/null)
-                _cached_start_epoch=$(_iso_to_epoch "$started_at")
-            fi
-            local up_secs=$(( $(date +%s) - _cached_start_epoch ))
-            uptime_str=$(format_duration "$up_secs")
-            # Parse all stats fields in a single read (no awk subprocesses)
-            read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
+            uptime_str=$(format_duration "$(get_proxy_uptime)")
         else
             status_str=$(draw_status stopped)
             uptime_str="—"
-            traffic_in=0; traffic_out=0; connections=0
-            _cached_start_epoch=""  # Reset so it re-fetches when container comes back up
         fi
+        read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
 
         local active=0 disabled=0
         for i in "${!SECRETS_ENABLED[@]}"; do
@@ -28301,6 +28386,8 @@ show_main_menu() {
         draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
         draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")  ${BOLD}Conns:${NC} ${connections}" "$w"
         draw_box_line "  ${BOLD}Secrets:${NC} ${active} active / ${disabled} disabled" "$w"
+        [ ! -f "$MAINTENANCE_FILE" ] ||
+            draw_box_line "  ${YELLOW}${BOLD}MAINTENANCE: new connections are rejected ([1], then [m])${NC}" "$w"
 
         draw_box_sep "$w"
         if [ -f "$_UPDATE_BADGE" ]; then
@@ -28367,16 +28454,16 @@ show_web_menu() {
             3)
                 check_root
                 local host public_ip bind_ip proxy_ip decoy user carrier port base_path
-                host=$(read_choice "Public WEB domain" "")
+                host=$(read_choice "Public WEB domain" "") || { _prompt_cancelled; continue; }
                 [ -n "$host" ] || continue
-                public_ip=$(read_choice "Public IP of the domain" "")
-                bind_ip=$(read_choice "Private Telemt listener IP" "127.0.0.1")
-                proxy_ip=$(read_choice "TLS frontend IP as seen by Telemt" "127.0.0.1")
-                decoy=$(read_choice "Private HTTP decoy URL (IP and port)" "")
-                user=$(read_choice "Separate WEB username" "web-user")
-                carrier=$(read_choice "Carrier" "https")
-                port=$(read_choice "Private listener port" "18080")
-                base_path=$(read_choice "WEB path (/ for domain root)" "/")
+                public_ip=$(read_choice "Public IP of the domain" "") || { _prompt_cancelled; continue; }
+                bind_ip=$(read_choice "Private Telemt listener IP" "127.0.0.1") || { _prompt_cancelled; continue; }
+                proxy_ip=$(read_choice "TLS frontend IP as seen by Telemt" "127.0.0.1") || { _prompt_cancelled; continue; }
+                decoy=$(read_choice "Private HTTP decoy URL (IP and port)" "") || { _prompt_cancelled; continue; }
+                user=$(read_choice "Separate WEB username" "web-user") || { _prompt_cancelled; continue; }
+                carrier=$(read_choice "Carrier" "https") || { _prompt_cancelled; continue; }
+                port=$(read_choice "Private listener port" "18080") || { _prompt_cancelled; continue; }
+                base_path=$(read_choice "WEB path (/ for domain root)" "/") || { _prompt_cancelled; continue; }
                 prepare_web_config --carrier "$carrier" --port "$port" --base-path "$base_path" \
                     -- "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" || true
                 press_any_key
@@ -28385,7 +28472,7 @@ show_web_menu() {
                 check_root
                 local wdir
                 wdir=$(ls -dt "${CONFIG_DIR}"/.web-prepare-* 2>/dev/null | head -n 1) || true
-                wdir=$(read_choice "Folder of the prepared endpoint" "$wdir")
+                wdir=$(read_choice "Folder of the prepared endpoint" "$wdir") || { _prompt_cancelled; continue; }
                 [ -n "$wdir" ] || continue
                 apply_web_config "$wdir" || true
                 press_any_key
@@ -28394,9 +28481,9 @@ show_web_menu() {
             5)
                 check_root
                 local wuser wdom
-                wuser=$(read_choice "New WEB username" "")
+                wuser=$(read_choice "New WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
-                wdom=$(read_choice "Target domain (optional if only one)" "")
+                wdom=$(read_choice "Target domain (optional if only one)" "") || { _prompt_cancelled; continue; }
                 if [ -n "$wdom" ]; then
                     change_web_access add "$wuser" "$wdom" || true
                 else
@@ -28406,7 +28493,7 @@ show_web_menu() {
                 ;;
             6)
                 local wuser
-                wuser=$(read_choice "WEB username" "")
+                wuser=$(read_choice "WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
                 _telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
                 _telemt_web_config link "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
@@ -28415,10 +28502,10 @@ show_web_menu() {
             7)
                 check_root
                 local wuser wfield wval
-                wuser=$(read_choice "WEB username" "")
+                wuser=$(read_choice "WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
-                wfield=$(read_choice "Limit field (quota, ips, expires)" "quota")
-                wval=$(read_choice "Limit value (e.g. 10G, 3, 30, YYYY-MM-DD, 0)" "")
+                wfield=$(read_choice "Limit field (quota, ips, expires)" "quota") || { _prompt_cancelled; continue; }
+                wval=$(read_choice "Limit value (e.g. 10G, 3, 30, YYYY-MM-DD, 0)" "") || { _prompt_cancelled; continue; }
                 [ -n "$wval" ] || continue
                 change_web_access setlimit "$wuser" "$wfield" "$wval" || true
                 press_any_key
@@ -28426,9 +28513,10 @@ show_web_menu() {
             8)
                 check_root
                 local wuser wact
-                wuser=$(read_choice "WEB username" "")
+                wuser=$(read_choice "WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
-                wact=$(read_choice "Action (enable/disable)" "disable")
+                wact=$(read_choice "Action (enable/disable)" "") || { _prompt_cancelled; continue; }
+                [ -n "$wact" ] || continue
                 case "$wact" in
                     enable|disable) change_web_access "$wact" "$wuser" || true ;;
                     *) log_error "Choose enable or disable." ;;
@@ -28438,7 +28526,7 @@ show_web_menu() {
             9)
                 check_root
                 local wuser
-                wuser=$(read_choice "WEB username" "")
+                wuser=$(read_choice "WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
                 change_web_access rotate "$wuser" || true
                 press_any_key
@@ -28446,9 +28534,9 @@ show_web_menu() {
             d|D)
                 check_root
                 local wuser wconf
-                wuser=$(read_choice "WEB username to remove" "")
+                wuser=$(read_choice "WEB username to remove" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
-                wconf=$(read_choice "Type yes to confirm removal of $wuser" "no")
+                wconf=$(read_choice "Type yes to confirm removal of $wuser" "no") || { _prompt_cancelled; continue; }
                 if [ "$wconf" = "yes" ]; then
                     change_web_access remove "$wuser" || true
                 else
@@ -29486,14 +29574,14 @@ show_secrets_menu() {
             1)
                 echo -en "  ${BOLD}Label:${NC} "
                 local label
-                read -r label
+                read -r label || { _prompt_cancelled; continue; }
                 [ -n "$label" ] && { secret_add "$label" || true; }
                 press_any_key
                 ;;
             2)
                 echo -en "  ${BOLD}Label or # to remove:${NC} "
                 local label
-                read -r label
+                read -r label || { _prompt_cancelled; continue; }
                 _row_to_label label
                 [ -n "$label" ] && { secret_remove "$label" || true; }
                 press_any_key
@@ -29501,7 +29589,7 @@ show_secrets_menu() {
             3)
                 echo -en "  ${BOLD}Label or # to rotate:${NC} "
                 local label
-                read -r label
+                read -r label || { _prompt_cancelled; continue; }
                 _row_to_label label
                 [ -n "$label" ] && { secret_rotate "$label" || true; }
                 press_any_key
@@ -29509,7 +29597,7 @@ show_secrets_menu() {
             4)
                 echo -en "  ${BOLD}Label or # to toggle:${NC} "
                 local label
-                read -r label
+                read -r label || { _prompt_cancelled; continue; }
                 _row_to_label label
                 [ -n "$label" ] && { secret_toggle "$label" || true; }
                 press_any_key
@@ -29519,18 +29607,18 @@ show_secrets_menu() {
                 echo ""
                 echo -en "  ${BOLD}Label or # to set limits:${NC} "
                 local label
-                read -r label
+                read -r label || { _prompt_cancelled; continue; }
                 _row_to_label label
                 if [ -n "$label" ]; then
                     echo -e "  ${DIM}Enter = no change${NC}"
                     echo -en "  ${BOLD}Max TCP connections (0=unlimited):${NC} "
-                    local mc; read -r mc
+                    local mc; read -r mc || { _prompt_cancelled; continue; }
                     echo -en "  ${BOLD}Max unique IPs (0=unlimited):${NC} "
-                    local mi; read -r mi
+                    local mi; read -r mi || { _prompt_cancelled; continue; }
                     echo -en "  ${BOLD}Data quota (e.g. 5G, 500M, 0=unlimited):${NC} "
-                    local dq; read -r dq
+                    local dq; read -r dq || { _prompt_cancelled; continue; }
                     echo -en "  ${BOLD}Expiry date (YYYY-MM-DD, 0=never):${NC} "
-                    local ex; read -r ex
+                    local ex; read -r ex || { _prompt_cancelled; continue; }
                     if [ -n "${mc}${mi}${dq}${ex}" ]; then
                         secret_set_limits "$label" "$mc" "$mi" "$dq" "$ex" || true
                     else
@@ -29543,7 +29631,7 @@ show_secrets_menu() {
                 echo -e "  ${DIM}Enter labels separated by spaces${NC}"
                 echo -en "  ${BOLD}Labels:${NC} "
                 local batch_labels
-                read -r batch_labels
+                read -r batch_labels || { _prompt_cancelled; continue; }
                 if [ -n "$batch_labels" ]; then
                     local -a _add_lbls=()
                     read -r -a _add_lbls <<< "$batch_labels"
@@ -29555,7 +29643,7 @@ show_secrets_menu() {
                 echo -e "  ${DIM}Enter labels separated by spaces${NC}"
                 echo -en "  ${BOLD}Labels to remove:${NC} "
                 local batch_labels
-                read -r batch_labels
+                read -r batch_labels || { _prompt_cancelled; continue; }
                 if [ -n "$batch_labels" ]; then
                     local -a _rm_lbls=()
                     read -r -a _rm_lbls <<< "$batch_labels"
@@ -29566,7 +29654,7 @@ show_secrets_menu() {
             8)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local note_label
-                read -r note_label
+                read -r note_label || { _prompt_cancelled; continue; }
                 _row_to_label note_label
                 if [ -n "$note_label" ]; then
                     secret_edit_note "$note_label" || true
@@ -29579,20 +29667,20 @@ show_secrets_menu() {
                 case "$rc" in
                     1)
                         echo -en "  ${BOLD}Label or # to rename:${NC} "
-                        local old_label; read -r old_label
+                        local old_label; read -r old_label || { _prompt_cancelled; continue; }
                         _row_to_label old_label
                         if [ -n "$old_label" ]; then
                             echo -en "  ${BOLD}New label:${NC} "
-                            local new_label; read -r new_label
+                            local new_label; read -r new_label || { _prompt_cancelled; continue; }
                             [ -n "$new_label" ] && { secret_rename "$old_label" "$new_label" || true; }
                         fi
                         ;;
                     2)
                         echo -en "  ${BOLD}Old prefix to match:${NC} "
-                        local old_p; read -r old_p
+                        local old_p; read -r old_p || { _prompt_cancelled; continue; }
                         if [ -n "$old_p" ]; then
                             echo -en "  ${BOLD}New prefix:${NC} "
-                            local new_p; read -r new_p
+                            local new_p; read -r new_p || { _prompt_cancelled; continue; }
                             [ -n "$new_p" ] && { secret_rename_prefix "$old_p" "$new_p" || true; }
                         fi
                         ;;
@@ -29601,35 +29689,35 @@ show_secrets_menu() {
                 ;;
             c|C)
                 echo -en "  ${BOLD}Source label or #:${NC} "
-                local src_label; read -r src_label
+                local src_label; read -r src_label || { _prompt_cancelled; continue; }
                 _row_to_label src_label
                 if [ -n "$src_label" ]; then
                     echo -en "  ${BOLD}New label:${NC} "
-                    local clone_label; read -r clone_label
+                    local clone_label; read -r clone_label || { _prompt_cancelled; continue; }
                     [ -n "$clone_label" ] && { secret_clone "$src_label" "$clone_label" || true; }
                 fi
                 press_any_key
                 ;;
             e|E)
                 echo -en "  ${BOLD}Extend all by how many days?${NC} "
-                local ext_days; read -r ext_days
+                local ext_days; read -r ext_days || { _prompt_cancelled; continue; }
                 [ -n "$ext_days" ] && { secret_bulk_extend "$ext_days" || true; }
                 press_any_key
                 ;;
             x|X)
                 echo -en "  ${BOLD}Label or #:${NC} "
-                local ext_label; read -r ext_label
+                local ext_label; read -r ext_label || { _prompt_cancelled; continue; }
                 _row_to_label ext_label
                 if [ -n "$ext_label" ]; then
                     echo -en "  ${BOLD}Extend by how many days?${NC} "
-                    local ext_d; read -r ext_d
+                    local ext_d; read -r ext_d || { _prompt_cancelled; continue; }
                     [ -n "$ext_d" ] && { secret_extend "$ext_label" "$ext_d" || true; }
                 fi
                 press_any_key
                 ;;
             d|D)
                 echo -e "  ${DIM}[1] Disable expired  [2] Permanently PURGE disabled/expired${NC}"
-                local dc; dc=$(read_choice "Choice" "1")
+                local dc; dc=$(read_choice "Choice" "0")
                 case "$dc" in
                     1) secret_disable_expired ;;
                     2) secret_purge_disabled ;;
@@ -29639,7 +29727,7 @@ show_secrets_menu() {
             s|S) secret_stats; press_any_key ;;
             t|T)
                 echo -e "  ${DIM}[1] By traffic  [2] By connections  [3] By date  [4] By name${NC}"
-                local sort_choice; sort_choice=$(read_choice "Choice" "1")
+                local sort_choice; sort_choice=$(read_choice "Choice" "0")
                 case "$sort_choice" in
                     1) secret_sort traffic ;;
                     2) secret_sort conns ;;
@@ -29660,7 +29748,7 @@ show_secrets_menu() {
                         ;;
                     2)
                         echo -en "  ${BOLD}File path:${NC} "
-                        local imp_file; read -r imp_file
+                        local imp_file; read -r imp_file || { _prompt_cancelled; continue; }
                         [ -n "$imp_file" ] && { secret_import "$imp_file" || true; }
                         ;;
                     3)
@@ -29674,14 +29762,14 @@ show_secrets_menu() {
                 ;;
             f|F)
                 echo -en "  ${BOLD}Label or #:${NC} "
-                local info_label; read -r info_label
+                local info_label; read -r info_label || { _prompt_cancelled; continue; }
                 _row_to_label info_label
                 [ -n "$info_label" ] && { secret_info "$info_label" || true; }
                 press_any_key
                 ;;
             /)
                 echo -en "  ${BOLD}Search:${NC} "
-                local sq; read -r sq
+                local sq; read -r sq || { _prompt_cancelled; continue; }
                 [ -n "$sq" ] && { secret_search "$sq" || true; }
                 press_any_key
                 ;;
@@ -29709,14 +29797,14 @@ show_secrets_menu() {
                 case "$ac" in
                     1)
                         echo -en "  ${BOLD}Label or # to archive:${NC} "
-                        local al; read -r al
+                        local al; read -r al || { _prompt_cancelled; continue; }
                         _row_to_label al
                         [ -n "$al" ] && { secret_archive "$al" || true; }
                         ;;
                     2)
                         secret_archive_list
                         echo -en "  ${BOLD}Label to restore:${NC} "
-                        local ul; read -r ul
+                        local ul; read -r ul || { _prompt_cancelled; continue; }
                         [ -n "$ul" ] && { secret_unarchive "$ul" || true; }
                         ;;
                     3) secret_archive_list ;;
@@ -29729,23 +29817,23 @@ show_secrets_menu() {
                 case "$tc" in
                     1)
                         echo -en "  ${BOLD}Label or #:${NC} "
-                        local tl; read -r tl
+                        local tl; read -r tl || { _prompt_cancelled; continue; }
                         _row_to_label tl
                         if [ -n "$tl" ]; then
                             echo -en "  ${BOLD}Tags (comma-separated):${NC} "
-                            local tv; read -r tv
+                            local tv; read -r tv || { _prompt_cancelled; continue; }
                             [ -n "$tv" ] && { secret_tag "$tl" "$tv" || true; }
                         fi
                         ;;
                     2)
                         echo -en "  ${BOLD}Label or #:${NC} "
-                        local tl; read -r tl
+                        local tl; read -r tl || { _prompt_cancelled; continue; }
                         _row_to_label tl
                         [ -n "$tl" ] && { secret_untag "$tl" || true; }
                         ;;
                     3)
                         echo -en "  ${BOLD}Tag to filter:${NC} "
-                        local tf; read -r tf
+                        local tf; read -r tf || { _prompt_cancelled; continue; }
                         [ -n "$tf" ] && secret_list_by_tag "$tf"
                         ;;
                     4)
@@ -29766,20 +29854,20 @@ show_secrets_menu() {
                 ;;
             l|L)
                 echo -en "  ${BOLD}Label or #:${NC} "
-                local ll; read -r ll
+                local ll; read -r ll || { _prompt_cancelled; continue; }
                 _row_to_label ll
                 [ -n "$ll" ] && secret_logs "$ll"
                 press_any_key
                 ;;
             q|Q)
                 echo -en "  ${BOLD}Label or #:${NC} "
-                local ql; read -r ql
+                local ql; read -r ql || { _prompt_cancelled; continue; }
                 _row_to_label ql
                 if [ -n "$ql" ]; then
                     local _cur_day; _cur_day=$(secret_get_quota_reset_day "$ql")
                     echo -e "  ${DIM}Current: ${_cur_day:-not set}${NC}"
                     echo -en "  ${BOLD}Day of month (1-31, or 'off'):${NC} "
-                    local qd; read -r qd
+                    local qd; read -r qd || { _prompt_cancelled; continue; }
                     [ -n "$qd" ] && { secret_set_quota_reset_day "$ql" "$qd" || true; }
                 fi
                 press_any_key
@@ -29799,23 +29887,23 @@ show_secrets_menu() {
                 local tc; tc=$(read_choice "Choice" "0")
                 case "$tc" in
                     1)
-                        echo -en "  ${BOLD}Name:${NC} "; local tn; read -r tn
+                        echo -en "  ${BOLD}Name:${NC} "; local tn; read -r tn || { _prompt_cancelled; continue; }
                         [ -z "$tn" ] && { press_any_key; continue; }
-                        echo -en "  ${BOLD}Conns (0=unlimited):${NC} "; local tc2; read -r tc2
-                        echo -en "  ${BOLD}IPs (0=unlimited):${NC} "; local ti; read -r ti
-                        echo -en "  ${BOLD}Quota (e.g. 10G, 0=unlimited):${NC} "; local tq; read -r tq
-                        echo -en "  ${BOLD}Expires (days, e.g. 30, or a date YYYY-MM-DD, or empty):${NC} "; local te; read -r te
-                        echo -en "  ${BOLD}Notes (optional):${NC} "; local tno; read -r tno
+                        echo -en "  ${BOLD}Conns (0=unlimited):${NC} "; local tc2; read -r tc2 || { _prompt_cancelled; continue; }
+                        echo -en "  ${BOLD}IPs (0=unlimited):${NC} "; local ti; read -r ti || { _prompt_cancelled; continue; }
+                        echo -en "  ${BOLD}Quota (e.g. 10G, 0=unlimited):${NC} "; local tq; read -r tq || { _prompt_cancelled; continue; }
+                        echo -en "  ${BOLD}Expires (days, e.g. 30, or a date YYYY-MM-DD, or empty):${NC} "; local te; read -r te || { _prompt_cancelled; continue; }
+                        echo -en "  ${BOLD}Notes (optional):${NC} "; local tno; read -r tno || { _prompt_cancelled; continue; }
                         template_save "$tn" "${tc2:-0}" "${ti:-0}" "${tq:-0}" "${te:-0}" "$tno" || true
                         ;;
                     2)
-                        echo -en "  ${BOLD}Template name:${NC} "; local tn; read -r tn
-                        echo -en "  ${BOLD}Label or # to apply to:${NC} "; local tl; read -r tl
+                        echo -en "  ${BOLD}Template name:${NC} "; local tn; read -r tn || { _prompt_cancelled; continue; }
+                        echo -en "  ${BOLD}Label or # to apply to:${NC} "; local tl; read -r tl || { _prompt_cancelled; continue; }
                         _row_to_label tl
                         [ -n "$tn" ] && [ -n "$tl" ] && { template_apply "$tn" "$tl" || true; }
                         ;;
                     3)
-                        echo -en "  ${BOLD}Name to delete:${NC} "; local tn; read -r tn
+                        echo -en "  ${BOLD}Name to delete:${NC} "; local tn; read -r tn || { _prompt_cancelled; continue; }
                         [ -n "$tn" ] && { template_delete "$tn" || true; }
                         ;;
                 esac
@@ -29823,11 +29911,11 @@ show_secrets_menu() {
                 ;;
             b|B)
                 echo -en "  ${BOLD}Label or #:${NC} "
-                local bl; read -r bl
+                local bl; read -r bl || { _prompt_cancelled; continue; }
                 _row_to_label bl
                 if [ -n "$bl" ]; then
                     echo -en "  ${BOLD}AdTag (32 hex chars, or 'clear'):${NC} "
-                    local bat; read -r bat
+                    local bat; read -r bat || { _prompt_cancelled; continue; }
                     [ -n "$bat" ] && { secret_set_adtag "$bl" "$bat" || true; }
                 fi
                 press_any_key
@@ -29954,13 +30042,13 @@ show_telegram_menu() {
                 ;;
             6)
                 echo -en "  ${BOLD}Message:${NC} "
-                local nmsg; read -r nmsg
+                local nmsg; read -r nmsg || { _prompt_cancelled; continue; }
                 [ -n "$nmsg" ] && { send_notify "$nmsg" || true; }
                 press_any_key
                 ;;
             7)
                 echo -en "  ${BOLD}Report interval in hours [${TELEGRAM_INTERVAL}]:${NC} "
-                local new_interval; read -r new_interval
+                local new_interval; read -r new_interval || { _prompt_cancelled; continue; }
                 if _valid_uint_limit "$new_interval" 168 && [ "$_VALID_VALUE" != 0 ]; then
                     TELEGRAM_INTERVAL="$_VALID_VALUE"
                     save_settings && log_success "Report interval set to every ${TELEGRAM_INTERVAL}h" || true
@@ -29973,7 +30061,7 @@ show_telegram_menu() {
                 ;;
             8)
                 echo -en "  ${BOLD}Server label [${TELEGRAM_SERVER_LABEL}]:${NC} "
-                local new_label; read -r new_label
+                local new_label; read -r new_label || { _prompt_cancelled; continue; }
                 if [ -n "$new_label" ]; then
                     if [[ "$new_label" =~ ^[a-zA-Z0-9_.\ -]+$ ]] && [ ${#new_label} -le 32 ]; then
                         TELEGRAM_SERVER_LABEL="$new_label"
@@ -30067,7 +30155,7 @@ show_settings_menu() {
         case "$choice" in
             1)
                 echo -en "  ${BOLD}New port:${NC} "
-                local p; read -r p
+                local p; read -r p || { _prompt_cancelled; continue; }
                 if validate_port "$p"; then
                     if [ "$p" != "$PROXY_PORT" ] && ! _check_proxy_port "$p"; then
                         press_any_key
@@ -30093,13 +30181,13 @@ show_settings_menu() {
                 local _det_ip; _det_ip=$(CUSTOM_IP="" get_public_ip) || _det_ip=""
                 echo -e "  ${DIM}Detected: ${_det_ip:-unknown}${NC}"
                 echo -en "  ${BOLD}Custom IP [${CUSTOM_IP:-auto}]:${NC} "
-                local ip; read -r ip
+                local ip; read -r ip || { _prompt_cancelled; continue; }
                 if [ "$ip" = "auto" ] || [ "$ip" = "clear" ]; then
                     CUSTOM_IP=""
                     save_settings
                     log_success "IP reset to auto-detect (${_det_ip})"
                 elif [ -n "$ip" ]; then
-                    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || [[ "$ip" =~ ^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$ ]]; then
+                    if _valid_link_address "$ip"; then
                         CUSTOM_IP="$ip"
                         save_settings
                         log_success "IP/domain set to ${ip}"
@@ -30120,7 +30208,7 @@ show_settings_menu() {
                     3) _new_domain="www.microsoft.com" ;;
                     4)
                         echo -en "  Domain: "
-                        local cd; read -r cd
+                        local cd; read -r cd || { _prompt_cancelled; continue; }
                         if [ -n "$cd" ] && validate_domain "$cd"; then
                             _new_domain="$cd"
                         elif [ -n "$cd" ]; then
@@ -30150,7 +30238,7 @@ show_settings_menu() {
                 ;;
             4)
                 echo -en "  ${BOLD}CPU cores [${PROXY_CPUS:-unlimited}] (or 'none' to reset):${NC} "
-                local c; read -r c
+                local c; read -r c || { _prompt_cancelled; continue; }
                 local _res_changed=false
                 local _new_cpus="$PROXY_CPUS"
                 local _new_memory="$PROXY_MEMORY"
@@ -30166,7 +30254,7 @@ show_settings_menu() {
                     fi
                 fi
                 echo -en "  ${BOLD}Memory, e.g. 256m, 1g [${PROXY_MEMORY:-unlimited}] (or 'none' to reset):${NC} "
-                local m; read -r m
+                local m; read -r m || { _prompt_cancelled; continue; }
                 if [ -n "$m" ]; then
                     if [[ "$m" =~ ^(0|none|unlimited|clear|off|reset)$ ]]; then
                         _new_memory=""
@@ -30266,7 +30354,7 @@ show_settings_menu() {
                 echo -e "  ${DIM}Current: ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}${NC}"
                 echo ""
                 echo -en "  ${BOLD}Host [${MASKING_HOST:-${PROXY_DOMAIN}}]:${NC} "
-                local _mh; read -r _mh
+                local _mh; read -r _mh || { _prompt_cancelled; continue; }
                 local _mp=""
                 if ! _parse_mask_backend "$_mh"; then
                     press_any_key
@@ -30291,7 +30379,7 @@ show_settings_menu() {
                 local _cur_disp="${MASKING_RELAY_MAX_BYTES:-default}"
                 [ "$_cur_disp" = "0" ] && _cur_disp="0 (unlimited)"
                 echo -en "  ${BOLD}Value [${_cur_disp}]:${NC} "
-                local _v; read -r _v
+                local _v; read -r _v || { _prompt_cancelled; continue; }
                 if [ -n "$_v" ]; then
                     local _mrb_changed=false
                     local _new_mrb="$MASKING_RELAY_MAX_BYTES"
@@ -30328,20 +30416,20 @@ show_settings_menu() {
                 case "$pc" in
                     1)
                         echo -en "  ${BOLD}Profile name:${NC} "
-                        local pn; read -r pn
+                        local pn; read -r pn || { _prompt_cancelled; continue; }
                         [ -n "$pn" ] && { profile_save "$pn" || true; }
                         ;;
                     2)
                         profile_list
                         echo -en "  ${BOLD}Profile name to load:${NC} "
-                        local pn; read -r pn
+                        local pn; read -r pn || { _prompt_cancelled; continue; }
                         [ -n "$pn" ] && { profile_load "$pn" || true; }
                         ;;
                     3) profile_list ;;
                     4)
                         profile_list
                         echo -en "  ${BOLD}Profile name to delete:${NC} "
-                        local pn; read -r pn
+                        local pn; read -r pn || { _prompt_cancelled; continue; }
                         [ -n "$pn" ] && { profile_delete "$pn" || true; }
                         ;;
                 esac
@@ -30404,15 +30492,15 @@ show_settings_menu() {
                 case "$tch" in
                     1)
                         echo -en "  ${BOLD}Param name:${NC} "
-                        local tp; read -r tp
+                        local tp; read -r tp || { _prompt_cancelled; continue; }
                         [ -z "$tp" ] && { press_any_key; continue; }
                         echo -en "  ${BOLD}Value:${NC} "
-                        local tv; read -r tv
+                        local tv; read -r tv || { _prompt_cancelled; continue; }
                         [ -n "$tv" ] && { tune_set "$tp" "$tv" || true; }
                         ;;
                     2)
                         echo -en "  ${BOLD}Param name to clear:${NC} "
-                        local tp; read -r tp
+                        local tp; read -r tp || { _prompt_cancelled; continue; }
                         [ -n "$tp" ] && { tune_clear "$tp" || true; }
                         ;;
                     3)
@@ -30429,7 +30517,7 @@ show_settings_menu() {
                 echo ""
                 echo -e "  Current: ${SECRET_AUTO_ROTATE_DAYS:-0} days"
                 echo -en "  ${BOLD}New value (days, 0=disabled):${NC} "
-                local _av; read -r _av
+                local _av; read -r _av || { _prompt_cancelled; continue; }
                 if [ -n "$_av" ]; then
                     local _new_auto_rotate
                     if [ "$_av" = "off" ] || [ "$_av" = "0" ]; then
@@ -31342,7 +31430,7 @@ show_about() {
             3)
                 list_backups
                 echo -en "  ${BOLD}Backup file path:${NC} "
-                local bf; read -r bf
+                local bf; read -r bf || { _prompt_cancelled; continue; }
                 [ -n "$bf" ] && restore_backup "$bf" || true
                 press_any_key
                 ;;
@@ -31350,27 +31438,32 @@ show_about() {
             5) backup_create_encrypted || true; press_any_key ;;
             6)
                 echo -en "  ${BOLD}Encrypted backup file path:${NC} "
-                local ef; read -r ef
+                local ef; read -r ef || { _prompt_cancelled; continue; }
                 [ -n "$ef" ] && backup_restore_encrypted "$ef" || true
                 press_any_key
                 ;;
             7)
                 echo -en "  ${BOLD}Output file [auto]:${NC} "
-                local mf; read -r mf
+                local mf; read -r mf || { _prompt_cancelled; continue; }
                 migrate_export "$mf" || true
                 press_any_key
                 ;;
             8)
                 echo -en "  ${BOLD}Migration tarball path:${NC} "
-                local mf; read -r mf
+                local mf; read -r mf || { _prompt_cancelled; continue; }
                 [ -n "$mf" ] && migrate_import "$mf" || true
                 press_any_key
                 ;;
             9)
                 echo -e "  ${DIM}Current retention: ${BACKUP_RETENTION_DAYS:-30} days${NC}"
                 echo -en "  ${BOLD}Delete backups older than N days [${BACKUP_RETENTION_DAYS:-30}]:${NC} "
-                local acd; read -r acd
+                local acd; read -r acd || { _prompt_cancelled; continue; }
                 acd="${acd:-${BACKUP_RETENTION_DAYS:-30}}"
+                if [[ "$acd" =~ ^[0-9]+$ ]] && [ "$acd" -gt 0 ]; then
+                    echo -en "  ${BOLD}Delete all backups older than ${acd} days now? [y/N]:${NC} "
+                    local _acy; read -r _acy || _acy=""
+                    [[ "$_acy" =~ ^[yY] ]] || { log_info "Nothing was changed"; press_any_key; continue; }
+                fi
                 backup_autoclean "$acd" || true
                 # Persist if changed
                 if [[ "$acd" =~ ^[0-9]+$ ]] && [ "$acd" != "${BACKUP_RETENTION_DAYS:-30}" ]; then
@@ -31408,7 +31501,7 @@ show_port_hop_menu() {
             2)
                 echo ""
                 echo -n -e "  ${BOLD}Enter port range to add (start:end, e.g. 2000:2050):${NC} "
-                read -r r_add
+                read -r r_add || { _prompt_cancelled; continue; }
                 if [ -n "$r_add" ]; then
                     run_port_hop add "$r_add"
                     press_any_key
@@ -31417,7 +31510,7 @@ show_port_hop_menu() {
             3)
                 echo ""
                 echo -n -e "  ${BOLD}Enter port range to remove (start:end):${NC} "
-                read -r r_rm
+                read -r r_rm || { _prompt_cancelled; continue; }
                 if [ -n "$r_rm" ]; then
                     run_port_hop remove "$r_rm"
                     press_any_key
@@ -31514,7 +31607,7 @@ show_replication_menu() {
         echo -e "  Role:   ${role_color}${REPLICATION_ROLE}${NC}   Enabled: $([ "$REPLICATION_ENABLED" = "true" ] && echo "${GREEN}yes${NC}" || echo "${DIM}no${NC}")   Timer: $([ "$timer_state" = "active" ] && echo "${GREEN}active${NC}" || echo "${DIM}${timer_state}${NC}")"
         if [ "${REPLICATION_ROLE}" = "master" ]; then
             echo -e "  Slaves: ${#REPL_HOSTS[@]} configured   Interval: ${REPLICATION_SYNC_INTERVAL}s"
-        else
+        elif [ "${REPLICATION_ROLE}" = "slave" ]; then
             echo -e "  Receiving config from master"
         fi
         echo ""
@@ -31540,22 +31633,22 @@ show_replication_menu() {
             1) check_root; replication_setup_wizard ;;
             2)
                 check_root
-                echo -en "  Slave host: "; read -r _h
-                echo -en "  Port [22]: "; read -r _p; _p="${_p:-22}"
-                echo -en "  Label [${_h}]: "; read -r _l; _l="${_l:-${_h}}"
+                echo -en "  Slave host: "; read -r _h || { _prompt_cancelled; continue; }
+                echo -en "  Port [22]: "; read -r _p || { _prompt_cancelled; continue; }; _p="${_p:-22}"
+                echo -en "  Label [${_h}]: "; read -r _l || { _prompt_cancelled; continue; }; _l="${_l:-${_h}}"
                 replication_add "$_h" "$_p" "$_l"
                 press_any_key
                 ;;
             3)
                 check_root
                 replication_list
-                echo -en "  Host or label to remove: "; read -r _t
+                echo -en "  Host or label to remove: "; read -r _t || { _prompt_cancelled; continue; }
                 [ -n "$_t" ] && replication_remove "$_t"
                 press_any_key
                 ;;
             4) replication_list; press_any_key ;;
             5)
-                echo -en "  Test specific slave (leave blank for all): "; read -r _t
+                echo -en "  Test specific slave (leave blank for all): "; read -r _t || { _prompt_cancelled; continue; }
                 replication_test "$_t"
                 press_any_key
                 ;;
@@ -31583,7 +31676,7 @@ show_replication_menu() {
             9)
                 check_root
                 local new_interval
-                new_interval=$(read_choice "Sync interval in seconds (min 10)" "${REPLICATION_SYNC_INTERVAL}")
+                new_interval=$(read_choice "Sync interval in seconds (min 10)" "${REPLICATION_SYNC_INTERVAL}") || { _prompt_cancelled; continue; }
                 if [[ "$new_interval" =~ ^[0-9]+$ ]] && [ "$new_interval" -ge 10 ]; then
                     REPLICATION_SYNC_INTERVAL="$new_interval"
                     save_settings
