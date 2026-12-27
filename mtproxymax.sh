@@ -16150,7 +16150,7 @@ _customer_table() {
         ru='🎉 *Код успешно активирован!*\n\nИмя вашего аккаунта: *{label}*\nСсылку для подключения запросите, пожалуйста, у поддержки.' ;;
     qr)
         en='Scan in Telegram to connect'
-        fa='برای اتصال، این کد QR را اسکن کنید'
+        fa='{rtl}برای اتصال، این کد QR را اسکن کنید'
         ru='Отсканируйте, чтобы подключиться' ;;
     connect)
         en='🔗 Connect: {url}'
@@ -16229,10 +16229,14 @@ _customer_table() {
         en='🔴 *Your data is used up and your proxy access is now off.*'
         fa='🔴 *حجم شما تمام شده و دسترسی شما قطع است.*'
         ru='🔴 *Ваш трафик израсходован, доступ отключён.*' ;;
-    rem_details)
-        en='\n\n📊 Data used: {used} / {quota}\n📅 Valid until: {expires}'
-        fa='\n\n📊 حجم مصرفی: {used} / {quota}\n📅 پایان اعتبار: {ltr}{expires}{/ltr}'
-        ru='\n\n📊 Использовано: {used} / {quota}\n📅 Срок действия: {expires}' ;;
+    rem_used)
+        en='\n\n📊 Data used: {used} / {quota}'
+        fa='\n\n📊 حجم مصرفی: {used} / {quota}'
+        ru='\n\n📊 Использовано: {used} / {quota}' ;;
+    rem_until)
+        en='\n📅 Valid until: {expires}'
+        fa='\n📅 پایان اعتبار: {ltr}{expires}{/ltr}'
+        ru='\n📅 Срок действия: {expires}' ;;
     rem_left)
         en='\n🗓 Days left: {days}'
         fa='\n🗓 روزهای باقی‌مانده: {days}'
@@ -16249,9 +16253,10 @@ _customer_table() {
         fa='حجم مصرفی، اعتبار و لینک اتصال تلگرام خود را ببینید'
         ru='Расход трафика, срок действия и ссылка для подключения в Telegram' ;;
     p_input)
-        en='Paste secret key or Telegram proxy URL...'
-        fa='کلید یا لینک پروکسی خود را بچسبانید'
-        ru='Вставьте ключ или ссылку на прокси' ;;
+        # Short: it must fit into the field on a phone
+        en='Key or proxy link'
+        fa='کلید یا لینک پروکسی'
+        ru='Ключ или ссылка' ;;
     p_lookup) en='Lookup' fa='بررسی' ru='Проверить' ;;
     p_hint)
         en='Private token-hashed lookup — usernames cannot be enumerated.'
@@ -16923,6 +16928,11 @@ HTML_EOF
   [dir=rtl] body { line-height: 1.6; }
   [dir=rtl] .online-pill { letter-spacing: 0; }
   [dir=rtl] .progress-fill { background: linear-gradient(270deg, #0ea5e9, #34d399); }
+  /* On a phone the hint of the field needs the whole line */
+  @media (max-width: 480px) {
+    .search-form { flex-direction: column; }
+    .search-form input { flex: none; }
+  }
 </style>
 </head>
 <body>
@@ -17040,6 +17050,12 @@ function decode(s) {
   try { return decodeURIComponent(s); } catch (_) { return s; }
 }
 
+// A text of the table that stands alone in a card
+function alone(key) {
+  const s = t(key);
+  return escHtml(s.charAt(0).toUpperCase() + s.slice(1));
+}
+
 // Names, dates and addresses keep their order in right-to-left text
 function ltr(s) {
   return '<bdi dir="ltr">' + escHtml(s) + '</bdi>';
@@ -17112,8 +17128,8 @@ function showResult() {
     <div class="stat-row"><span>${escHtml(t('p_used'))}</span><strong>${escHtml(size(u.used_bytes))} / ${escHtml(quota)}</strong></div>
     <div class="progress"><div class="progress-fill" style="width:${pct}%"></div></div>
     <div class="grid2">
-      <div class="mini-card"><div class="mini-label">${escHtml(t('p_ips'))}</div><div class="mini-val">${escHtml(ips ? t('p_ips_count', { count: ips[0] }) : t('unlimited'))}</div></div>
-      <div class="mini-card"><div class="mini-label">${escHtml(t('p_expires'))}</div><div class="mini-val">${!u.expires || u.expires === 'never' ? escHtml(t('no_end')) : ltr(expires)}</div></div>
+      <div class="mini-card"><div class="mini-label">${escHtml(t('p_ips'))}</div><div class="mini-val">${ips ? escHtml(t('p_ips_count', { count: ips[0] })) : alone('unlimited')}</div></div>
+      <div class="mini-card"><div class="mini-label">${escHtml(t('p_expires'))}</div><div class="mini-val">${!u.expires || u.expires === 'never' ? alone('no_end') : ltr(expires)}</div></div>
     </div>
     <div class="actions">${connectBtn}</div>
     ${qrBlock}
@@ -19085,6 +19101,9 @@ run_reminders() (
     [[ "$_r_check" =~ ^[1-9][0-9]{0,11}$ ]] || _r_check=0
     [[ "$_r_last" =~ ^[1-9][0-9]{0,11}$ ]] || _r_last=0
     [[ "$_r_count" =~ ^[1-9][0-9]{0,11}$ ]] || _r_count=0
+    # The clock is behind the last check: wait until it is right again, or has caught up. What
+    # is due stays so. A last check in the far future was itself made with a wrong clock.
+    if [ "$_r_check" -gt "$_now" ] && [ $((_r_check - _now)) -le "$_REMIND_STALE" ]; then return 0; fi
     # The first check, a long pause, or the clock was wrong
     if [ "$_r_check" -gt "$_now" ] || [ $((_now - _r_check)) -gt "$_REMIND_STALE" ]; then _silent=true _r_check=0; fi
 
@@ -19127,7 +19146,8 @@ run_reminders() (
             _remind_quota_step "$_used" "$_q" 5
             [ "$_STEP" -ge "$_oq" ] || _oq="$_STEP"
         fi
-        if [ "$_exp" != "$_oexp" ]; then _oe="$_e"; fi
+        # A wrong clock can have noted the last steps far too early
+        if [ "$_exp" != "$_oexp" ] || [ "$_silent" = true ]; then _oe="$_e"; fi
         # On again. While the engine is down the usage is only a lower bound.
         if [ "$_end" = 0 ] && [ "${SECRETS_ENABLED[$_i]}" = true ] && [ "$_batch_live_ok" = true ]; then _oend=0; fi
 
@@ -19158,7 +19178,7 @@ run_reminders() (
 
 # The part of run_reminders that sends: "label|kind|percent|used|seconds left|new row" ...
 _remind_send() {
-    local _job _kind _pct _used _left _new _was _text _used_h _quota_h _date _sent=0 _n=0 _users _why _go
+    local _job _kind _pct _used _left _new _was _text _used_h _quota_h _sent=0 _n=0 _users _why _go
     # Without an answer nothing is noted, and the next check tries again
     _tg_api_post getMe '{}' || return 0
     for _job; do
@@ -19174,10 +19194,13 @@ _remind_send() {
         _format_bytes_to _used_h "$_used"; _customer_size "$_used_h"; _used_h="$_CV"
         if [ "$_q" -gt 0 ]; then _format_bytes_to _quota_h "$_q"; _customer_size "$_quota_h"; _quota_h="$_CV"
         else _ct unlimited; _quota_h="$_CT"; fi
-        _customer_date "$_exp"; _date="$_CV"
         _ct "rem_${_kind}" percent "$_pct"; _text="$_CT"
-        _ct rem_details used "$_used_h" quota "$_quota_h" expires "$_date"; _text+="$_CT"
-        if [ "$_left" -gt 0 ]; then _ct rem_left days "$(((_left + 86399) / 86400))"; _text+="$_CT"; fi
+        _ct rem_used used "$_used_h" quota "$_quota_h"; _text+="$_CT"
+        # Without data the date means nothing any more, and it would contradict the title
+        if [ "$_kind" != end_data ] && [ "$_exp" != 0 ]; then
+            _customer_date "$_exp"; _ct rem_until expires "$_CV"; _text+="$_CT"
+            if [ "$_left" -gt 0 ]; then _ct rem_left days "$(((_left + 86399) / 86400))"; _text+="$_CT"; fi
+        fi
         _ct rem_renew; _text+="$_CT"
 
         _was="${_rows[$_l]}" _now=$(date +%s)
@@ -19214,7 +19237,7 @@ _remind_send() {
 }
 
 _remind_status() {
-    local _on _users _blocked=0 _head="" _last _count
+    local _on _users _blocked=0 _head="" _check _last _count _wait
     _users=$(grep -c '^tg_[1-9][0-9]*|' "$SECRETS_FILE" 2>/dev/null) || _users=0
     if [ "${REMIND_ENABLED:-false}" = true ]; then _on="${GREEN}ON${NC}"; else _on="${YELLOW}OFF${NC}"; fi
     echo -e "  ${BOLD}Reminders for customers:${NC} ${_on}"
@@ -19226,13 +19249,19 @@ _remind_status() {
             _blocked=$(awk -F'|' '$5 == 1 { n++ } END { print n + 0 }' "$_REMINDERS_FILE") || _blocked=0
             read -r _head < "$_REMINDERS_FILE" || true
         fi
-        IFS='|' read -r _ _last _count <<< "$_head"
+        IFS='|' read -r _check _last _count <<< "$_head"
         if [[ "$_last" =~ ^[1-9][0-9]{0,11}$ ]]; then
             echo -e "  Messages sent: ${_count}, the last one $(_utc_from_epoch "$_last" '+%Y-%m-%d %H:%M UTC')"
         else
             echo -e "  Messages sent: none yet"
         fi
         [ "$_blocked" = 0 ] || echo -e "  Blocked the bot (no reminders until they write to it again): ${_blocked}"
+        _check="${_check#\#}"
+        if [[ "$_check" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            _wait=$((_check - $(date +%s)))
+            [ "$_wait" -lt 60 ] || [ "$_wait" -gt "$_REMIND_STALE" ] ||
+                log_warn "The clock of this server is behind the last check ($(_utc_from_epoch "$_check" '+%Y-%m-%d %H:%M UTC')). Nothing is sent until then. Is the clock right?"
+        fi
         if [ "${REPLICATION_ROLE:-standalone}" = slave ]; then
             log_warn "This server is a replication slave, so it sends none. The master does that for its own bot."
         elif [ "${TELEGRAM_ENABLED:-false}" != true ] || [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
@@ -19906,13 +19935,21 @@ _tg_send_photo_file() {
         label=$(_esc "$label")
         format=(--form-string "parse_mode=Markdown")
     fi
+    # Before right-to-left text (it starts with the mark {rtl} of the table) the label goes
+    # behind that mark, in its own order. Otherwise it would turn the whole line around.
+    local rtl=$'\xe2\x80\x8f'
+    if [[ "$caption" == "$rtl"* ]]; then
+        caption="${rtl}"$'\xe2\x81\xa6'"${label}"$'\xe2\x81\xa9'" ${caption#"$rtl"}"
+    else
+        caption="${label} ${caption}"
+    fi
     [ -s "$file" ] || return 1
     local response
     response=$(curl -s --max-time 30 -X POST \
         -K <(printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$TELEGRAM_BOT_TOKEN") \
         --form-string "chat_id=${chat}" \
         -F "photo=@${file}" \
-        --form-string "caption=${label} ${caption}" \
+        --form-string "caption=${caption}" \
         "${format[@]}" 2>/dev/null) || return 1
     # HTTP 400/403 responses do not make curl fail. Check the Bot API result.
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]

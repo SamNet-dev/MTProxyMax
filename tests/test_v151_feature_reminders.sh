@@ -111,6 +111,7 @@ check "81%: no second one" "" "$(at 810000000)"
 check "95%: a message" "1:95%" "$(at 951000000)"
 check "99%: no second one" "" "$(at 990000000)"
 check "all used: the end" "1:empty" "$(at "$G")"
+check "without an end date there is no line about it" 0 "$(grep -c "Valid until\|Never\|Days left" "$T/sent")"
 users "tg_1 false $G 0 $G"; echo "tg_1|quota" > "$INSTALL_DIR/secrets_disabled.conf"
 check "also once" "" "$(pass)"
 check "jumping over a step sends one message" "1:97%" "$(rm -f "$STATE" "$INSTALL_DIR/secrets_disabled.conf"; at 1 >/dev/null; at 970000000)"
@@ -158,6 +159,25 @@ REPLICATION_ROLE=standalone; quiet save_settings
 SKEW=$((3 * 86400)); check "after a long pause nothing old is sent" "" "$(pass)"
 SKEW=0; check "nor when the clock was wrong" "" "$(pass)"
 check "the check goes on after that" "1:96%" "$(users "tg_1 true $G 0 960000000"; pass)"
+# The clock is behind, for example after a boot, and is corrected later
+fresh; users "tg_1 true $G 0 850000000" "tg_2 true $G $(day 80000) 1"; cp "$STATE" "$T/before"
+SKEW=-400; check "a clock that was set back sends nothing" "" "$(pass)"
+check "and notes nothing" same "$(cmp -s "$STATE" "$T/before" && echo same)"
+has "the status says so" "The clock of this server is behind the last check" "$(run_remind status 2>&1)"
+SKEW=0; check "with the right clock the reminders are still due" "1:85%" "$(pass)"
+check "and the status is quiet" 0 "$(run_remind status 2>&1 | grep -c "clock")"
+E=$(day 400000); rm -f "$STATE"; users "tg_1 true 0 $E"; pass >/dev/null
+SKEW=$((30 * 86400)); check "a clock that is a month ahead sends nothing" " 0|2|1|0" "$(pass) $(row tg_1)"
+SKEW=0; check "and is forgotten when it is right again" " 0|0|0|0" "$(pass) $(row tg_1)"
+SKEW=150000; check "so the reminder comes in time" "1:3d" "$(pass)"
+SKEW=0
+# All data used long before the end date: the message does not speak of 30 days left
+for l in en fa ru; do
+    rm -f "$STATE"; users "tg_1 true $G $(day 2592000) 1"; pass >/dev/null
+    echo "1|$l|" > "$INSTALL_DIR/bot_languages.conf"; users "tg_1 true $G $(day 2592000) 1200000000"; pass >/dev/null
+    check "$l: data used up, and no date or days left" "1 0" "$(grep -c '^1 🔴' "$T/sent") $(grep -c '📅\|🗓' "$T/sent")"
+done
+rm -f "$INSTALL_DIR/bot_languages.conf"
 
 # ── Language and names ───────────────────────────────────────
 printf '1|ru|fa\n2||fa\n' > "$INSTALL_DIR/bot_languages.conf"

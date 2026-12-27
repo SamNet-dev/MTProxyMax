@@ -51,7 +51,13 @@ echo "Languages for customers"
 KEYS=$(declare -f _customer_table | sed -n 's/^ *(*\([a-z][a-z_]*\))$/\1/p')
 check "the table has its keys" yes "$([ "$(wc -l <<< "$KEYS")" -ge 50 ] && echo yes)"
 holes() { grep -o '{[^}]*}' <<< "$1" | grep -v '^{/*[lr]t[rl]}$' | sort -u | tr '\n' ' '; }
-missing="" differ="" open="" isolates="" spaces="" latin=""
+missing="" differ="" open="" isolates="" spaces="" latin="" turned=""
+# Lines with Persian words whose first letter outside of {ltr}...{/ltr} is a Latin one. The
+# whole line would run left to right.
+turned_lines() {
+    printf '%b\n' "${1//\\_/_}" | sed 's/{ltr}[^{]*\({[a-z]*}[^{]*\)*{\/ltr}//g; s/{[a-z]*}//g' |
+        LC_ALL=C grep $'[\xd8-\xdb]' | LC_ALL=C grep -c $'^[^A-Za-z\xd8-\xdb]*[A-Za-z]'
+}
 for k in $KEYS; do
     en="" fa="" ru=""
     _customer_table "$k"
@@ -64,6 +70,7 @@ for k in $KEYS; do
     esac
     [ "$(grep -o '{ltr}' <<< "$fa" | wc -l)" = "$(grep -o '{/ltr}' <<< "$fa" | wc -l)" ] || isolates+="$k "
     case "$en$ru" in *'{ltr}'* | *'{rtl}'*) isolates+="$k " ;; esac
+    [ "$(turned_lines "$fa")" = 0 ] || turned+="$k "
     # The usual prefixes and endings are joined with a half-space, never with a space
     case " $fa " in *' می '* | *' نمی '* | *' ها '* | *' های '* | *'ي'* | *'ك'*) spaces+="$k " ;; esac
     [ "$k" = p_ips_count ] || LC_ALL=C grep -c $'[\xd0\xd1]' <<< "$ru" >/dev/null || latin+="$k "
@@ -72,6 +79,8 @@ check "every text is there in three languages" "" "$missing"
 check "with the same values in each" "" "$differ"
 check "every bot text is Markdown that Telegram accepts" "" "$open"
 check "parts in their own direction are closed, and only in Persian" "" "$isolates"
+check "no Persian line starts with a Latin letter" "" "$turned"
+check "and such a line would be found" "1 0" "$(turned_lines 'QR کد') $(turned_lines '{ltr}QR {x}{/ltr} کد')"
 check "Persian has half-spaces and Persian letters" "" "$spaces"
 check "Russian texts are Russian" "" "$latin"
 
@@ -127,7 +136,7 @@ curl() {
     local a prev="" url="" text="" chat="" kb=""
     for a in "$@"; do
         case "$prev" in -K) url=$(sed -n 's/^url = "\(.*\)"$/\1/p' "$a") ;; esac
-        case "$a" in http*) url="$a" ;; text=*) text="${a#text=}" ;; chat_id=*) chat="${a#chat_id=}" ;; reply_markup=*) kb="${a#reply_markup=}" ;; esac
+        case "$a" in http*) url="$a" ;; text=*) text="${a#text=}" ;; caption=*) text="${a#caption=}" ;; chat_id=*) chat="${a#chat_id=}" ;; reply_markup=*) kb="${a#reply_markup=}" ;; esac
         prev="$a"
     done
     case "$url" in *api.telegram.org*) ;; *) echo 203.0.113.7; return 0 ;; esac
@@ -186,6 +195,12 @@ redeemed() { bot "echo '$2' > \"\$T/redeem.out\"; echo $3 > \"\$T/redeem.rc\"; s
 has "a redeemed code in Persian, with the link" "server=203.0.113.7&port=443&secret=" "$(redeemed fa ok 0)"
 rm -f "$F"
 
+# The label of the server is in front of the caption. It may not turn a Persian one around.
+caption() { bot "_qr_png() { echo x > \"\$2\"; }; echo ok > \"\$T/redeem.out\"; echo 0 > \"\$T/redeem.rc\"; say 5 $1 '/redeem MTP-1'" | sed -n '/^sendPhoto/{n;p;}'; rm -f "$F"; }
+check "the caption of the QR code in Persian runs right to left" \
+    $'\xe2\x80\x8f\xe2\x81\xa6[MTProxyMax]\xe2\x81\xa9 برای اتصال، این کد QR را اسکن کنید' "$(caption fa)"
+check "in Russian and English it has no marks" "[MTProxyMax] Отсканируйте, чтобы подключиться|[MTProxyMax] Scan in Telegram to connect" "$(caption ru)|$(caption en)"
+
 DEFAULT=ru; export DEFAULT
 check "the default of the server counts for other languages" "ru en" "$(words "$(bot "say 5 de /start")") $(rm -f "$F"; words "$(bot "say 5 en /start")")"
 rm -f "$F"
@@ -235,6 +250,12 @@ print("yes" if all(len(texts[x]) >= int(sys.argv[2]) and all(texts[x].values()) 
 EOF_P
     )"
 fi
+# Seen in Chrome: up to about 25 characters fit into the field on a phone 320 pixels wide
+_long=""
+for _CUST_LANG in en fa ru; do _ct p_input; [ "$(printf '%s' "$_CT" | LC_ALL=C tr -d '\200-\277' | wc -c)" -le 22 ] || _long+="$_CUST_LANG "; done
+check "the hint of the field is short, and has the whole line on a phone" " 1" \
+    "$_long $(grep -A 1 '@media (max-width: 480px)' "$PORTAL_WWW/index.html" | grep -c 'search-form { flex-direction: column')"
+check "a value that stands alone in a card starts with a capital letter" 2 "$(grep -c "alone('unlimited')\|alone('no_end')" "$PORTAL_WWW/index.html")"
 cp "$PORTAL_WWW/index.html" "$T/page"
 ( _write_file_checked() { return 1; }; mv() { return 1; }; portal_generate ) >/dev/null 2>&1
 check "a page that cannot be written leaves the old one" same "$(cmp -s "$PORTAL_WWW/index.html" "$T/page" && echo same)"
