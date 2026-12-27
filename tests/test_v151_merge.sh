@@ -104,5 +104,11 @@ check "a domain with _ keeps its links" "my_host.example.com, b.example.com" "$P
 PROXY_DOMAIN='a.example.com;id'; _normalise_settings
 check "a domain with other characters is not used" cloudflare.com "$PROXY_DOMAIN"
 
+# ── A restore that is cut off keeps no copy of the keys ───────
+mkdir -p "$INSTALL_DIR/snapshots" "$TEST_ROOT/snap"; cp "$SECRETS_FILE" "$SETTINGS_FILE" "$TEST_ROOT/snap/"
+tar czf "$INSTALL_DIR/snapshots/s1.tar.gz" -C "$TEST_ROOT/snap" .
+( trap _cleanup EXIT; _safety_backup() { ls -d "$INSTALL_DIR"/.rst-stage.* > "$TEST_ROOT/seen"; exit 1; }; run_snapshot restore s1 ) >/dev/null 2>&1
+check "a snapshot restore that ends in the middle removes its folder" "1 0" "$(grep -c . "$TEST_ROOT/seen") $(ls -d "$INSTALL_DIR"/.rst-stage.* 2>/dev/null | grep -c .)"
+
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

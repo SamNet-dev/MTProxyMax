@@ -9762,6 +9762,7 @@ run_snapshot() {
             local _force=false _stage
             [ "${3:-}" != "--force" ] || _force=true
             _stage=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
+            _TEMP_FILES+=("$_stage") # deleted at the exit, also when it is cut off
             if ! tar -xzf "$target" -C "$_stage" 2>/dev/null; then
                 rm -rf "$_stage"; log_error "Failed to extract snapshot"; return 1
             fi
@@ -25771,6 +25772,7 @@ restore_backup() {
 
     # Extract safely into staging directory first
     local rtmp; rtmp=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
+    _TEMP_FILES+=("$rtmp") # deleted at the exit, also when it is cut off
     chmod 700 "$rtmp"
     # "o": the files belong to root, whoever made the archive
     if ! tar xzof "$backup_file" -C "$rtmp" --exclude='backup_meta.txt' --exclude='./backup_meta.txt' 2>/dev/null; then
