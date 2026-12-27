@@ -481,7 +481,6 @@ escape_md() {
     text="${text//_/\\_}"
     text="${text//\`/\\\`}"
     text="${text//[/\\[}"
-    text="${text//]/\\]}"
     printf '%s\n' "$text"
 }
 
@@ -512,18 +511,7 @@ tg_send_to() {
     local target_cid="$1" msg="$2"
     [[ "$target_cid" =~ ^-?[0-9]+$ ]] || return 1
     [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 1
-    local expanded; expanded=$(printf '%b' "$msg")
-    local _cfg; _cfg=$(_mktemp) || return 1
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" > "$_cfg"
-    local response
-    response=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
-        -K "$_cfg" \
-        --data-urlencode "chat_id=${target_cid}" \
-        --data-urlencode "text=${expanded}" \
-        --data-urlencode "parse_mode=Markdown" \
-        2>/dev/null) || true
-    rm -f "$_cfg"
-    echo "$response" | grep -c '"ok":true' >/dev/null
+    _tg_send_text "$target_cid" "$(printf '%b' "$msg")"
 }
 
 # Compare version strings: returns 0 if v1 >= v2 (semver part only, ignores commit hash)
@@ -3772,7 +3760,7 @@ secret_disable_expired() {
         if [ "$exp_epoch" -le "$now_epoch" ]; then
             SECRETS_ENABLED[$i]="false"
             disabled=$((disabled + 1))
-            _disabled_list+="${_disabled_list:+\n}  • *$(escape_md "${SECRETS_LABELS[$i]}")* (exp: ${exp%%T*})"
+            _disabled_list+="${_disabled_list:+\n}  • *${SECRETS_LABELS[$i]}* (exp: ${exp%%T*})"
             log_info "Disabled expired secret: ${SECRETS_LABELS[$i]} (expired ${exp%%T*})"
         fi
     done
@@ -4615,6 +4603,7 @@ send_notify() {
         log_success "Notification sent"
     else
         log_error "Failed to send notification"
+        return 1
     fi
 }
 
@@ -6952,6 +6941,7 @@ run_lockdown() {
             save_settings || return 1
             apply_firewall_rules
             apply_engine_settings "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON" || return 1
+            webhook_send "🚨 ${TELEGRAM_SERVER_LABEL:-MTProxyMax}: EMERGENCY LOCKDOWN ACTIVATED"
             if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
                 telegram_send_message "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\n\nServer has entered maximum defensive posture.\n• Kernel SYN Shield: ACTIVE\n• Stealth Preset: ULTRA\n• MSS Clamping: ACTIVE" || true
             fi
@@ -6967,6 +6957,7 @@ run_lockdown() {
             save_settings || return 1
             apply_firewall_rules
             apply_engine_settings "Lockdown deactivated. Server restored to normal operating posture." || return 1
+            webhook_send "✅ ${TELEGRAM_SERVER_LABEL:-MTProxyMax}: lockdown lifted"
             ;;
         status|"")
             echo -e "  ${BOLD}Emergency Lockdown Mode:${NC} $([ "${LOCKDOWN_MODE:-false}" = "true" ] && echo "${RED}${BOLD}ACTIVE${NC}" || echo "${GREEN}INACTIVE${NC}")"
@@ -7233,8 +7224,8 @@ The following user secrets are expiring soon:
         local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp")
         [ "$exp_epoch" -le 0 ] && continue
         local diff=$(( exp_epoch - now ))
-        if [ "$diff" -le 259200 ] && [ "$diff" -ge -86400 ]; then
-            local days_left=$(( diff / 86400 ))
+        if [ "$diff" -le 604800 ] && [ "$diff" -ge -86400 ]; then
+            local days_left=$(( (diff + 86399) / 86400 ))
             if [ "$diff" -lt 0 ]; then
                 msg="${msg}
 • \`${SECRETS_LABELS[$i]}\`: *EXPIRED*"
@@ -7246,10 +7237,10 @@ The following user secrets are expiring soon:
         fi
     done
     if [ "$count" -gt 0 ]; then
-        telegram_send_message "$msg" || true
-        log_success "Sent Telegram expiry reminder for ${count} secret(s)."
+        telegram_send_message "$msg" || { log_error "Could not send the expiry reminder to Telegram."; return 1; }
+        log_success "Sent Telegram expiry reminder for ${count} secret(s) to the admin chat."
     else
-        log_info "No secrets expiring within 3 days."
+        log_info "No secrets expiring within 7 days."
     fi
 }
 
@@ -7301,17 +7292,28 @@ run_broadcast() {
         log_error "Telegram bot notifications are not enabled or configured (TELEGRAM_CHAT_ID missing)."
         return 1
     fi
-    local formatted="📢 *System Announcement*\n\n$(escape_md "$msg")"
-    tg_send "$formatted" || true
-    local count=1
+    local formatted="📢 *System Announcement*\n\n$(escape_md "$msg")" uid sent=0 failed=0 gone="" left
+    if tg_send "$formatted"; then sent=1; else failed=1; fi
     if [ -s "${INSTALL_DIR}/bot_users.txt" ]; then
-        while read -r uid; do
+        while read -r uid <&3; do
             [ -z "$uid" ] || [ "$uid" = "$TELEGRAM_CHAT_ID" ] && continue
-            tg_send_to "$uid" "$formatted" || true
-            count=$((count + 1))
-        done < "${INSTALL_DIR}/bot_users.txt"
+            # Telegram allows about 30 messages per second
+            sleep 0.05 2>/dev/null || sleep 1
+            if tg_send_to "$uid" "$formatted"; then
+                sent=$((sent + 1))
+            else
+                failed=$((failed + 1))
+                # Blocked the bot, or the account is gone
+                case "$_TG_ANSWER" in *'"error_code":403'*|*'chat not found'*) gone+="${uid}"$'\n' ;; esac
+            fi
+        done 3< "${INSTALL_DIR}/bot_users.txt"
     fi
-    log_success "Broadcast message dispatched to ${count} Telegram recipient(s)."
+    if [ -n "$gone" ]; then
+        left=$(grep -vxF -e "${gone%$'\n'}" "${INSTALL_DIR}/bot_users.txt") || true
+        _replace_file_checked "${INSTALL_DIR}/bot_users.txt" "${left}${left:+$'\n'}" || true
+    fi
+    [ "$sent" -gt 0 ] || { log_error "Broadcast failed: Telegram accepted none of ${failed} message(s)."; return 1; }
+    log_success "Broadcast delivered to ${sent} of $((sent + failed)) chat(s).${gone:+ Chats that blocked the bot were removed from the list.}"
 }
 
 # ── Clustering, Load Balancing & DevOps Automation ──
@@ -8545,10 +8547,12 @@ webhook_send() {
     local msg="$1"
     local wh_file="${INSTALL_DIR}/webhooks.conf"
     [ ! -f "$wh_file" ] || [ ! -s "$wh_file" ] && return 0
+    # A webhook channel is readable by others: never post anything that gives access
+    [[ "$1" =~ (tg://|t\.me/|secret=|[0-9a-fA-F]{32}) ]] && return 0
 
     # Strip markdown symbols and escape cleanly for JSON
     local clean_msg
-    clean_msg=$(echo "$msg" | sed -E 's/(\*|_|`|~)//g' | tr '\n\r\t' '   ')
+    clean_msg=$(printf '%s' "$msg" | sed 's/\\\([][_*`]\)/\1/g; s/[*`~]//g' | tr '\n\r\t' '   ')
     clean_msg=$(_json_escape "$clean_msg")
 
     while read -r url; do
@@ -8831,6 +8835,7 @@ run_backup_send_tg() {
         log_success "Backup archive successfully dispatched to Telegram chat!"
     else
         log_error "Failed to send backup archive via Telegram API."
+        return 1
     fi
 }
 
@@ -14098,43 +14103,66 @@ backup_cloud_status() {
 
 # ── Section 14: Telegram Integration ────────────────────────
 
-telegram_send_message() {
-    local msg
-    msg=$(printf '%b' "$1")   # expand literal \n to real newlines
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
-
-    local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
-    local ip
-    ip=$(get_public_ip)
-    local header
-    if [ -n "$ip" ]; then
-        header="[$(escape_md "$label") | ${ip}]"
-    else
-        header="[$(escape_md "$label")]"
-    fi
-
-    local full_msg="${header} ${msg}"
-
+# Send text to a chat, in several messages when it is too long for one. Text with broken
+# Markdown goes out as plain text: that costs the formatting, not the message. Returns 1
+# when Telegram did not accept it; its answer is then in _TG_ANSWER.
+_TG_ANSWER=""
+_tg_send_text() {
+    local chat_id="$1" rest="$2" part _cfg _try _wait _rc=0
+    local -a _format
     # Security: use curl config file to avoid token in process list
-    local _cfg
     _cfg=$(_mktemp) || return 1
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" > "$_cfg"
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" > "$_cfg"
+    while [ -n "$rest" ] && [ "$_rc" -eq 0 ]; do
+        part="$rest"
+        if [ ${#rest} -gt 3800 ]; then
+            part="${rest:0:3800}"
+            case "$part" in
+                *$'\n'*) part="${part%$'\n'*}" ;;
+                *' '*) part="${part% *}" ;;
+            esac
+        fi
+        rest="${rest:${#part}}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
 
-    local response
-    response=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
-        -K "$_cfg" \
-        --data-urlencode "chat_id=${chat_id}" \
-        --data-urlencode "text=${full_msg}" \
-        --data-urlencode "parse_mode=Markdown" \
-        2>/dev/null) || true
-    local rc=$?
+        _format=(--data-urlencode "parse_mode=Markdown")
+        _rc=1
+        for _try in 1 2 3 4; do
+            _TG_ANSWER=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
+                -K "$_cfg" \
+                --data-urlencode "chat_id=${chat_id}" \
+                --data-urlencode "text=${part}" \
+                "${_format[@]}" 2>/dev/null) || true
+            _wait=3
+            case "$_TG_ANSWER" in
+                *'"ok":true'*) _rc=0; break ;;
+                # No answer: the message may have arrived, so it is not sent again
+                "") break ;;
+                *'"error_code":400'*)
+                    [ "${#_format[@]}" -gt 0 ] || break
+                    _format=()
+                    part="${part//\\_/_}"; part="${part//\\\*/*}"; part="${part//\\\`/\`}"; part="${part//\\\[/[}"
+                    continue ;;
+                *'"error_code":429'*)
+                    [[ "$_TG_ANSWER" =~ \"retry_after\":([0-9]{1,6}) ]] && _wait="${BASH_REMATCH[1]}"
+                    [ "$_wait" -le 30 ] || _wait=30 ;;
+                *'"error_code":5'[0-9][0-9]*) ;;
+                *'"ok":false'*) break ;;
+            esac
+            [ "$_try" -eq 4 ] || sleep "$_wait"
+        done
+    done
     rm -f "$_cfg"
-    [ "${rc:--1}" -ne 0 ] && return 1
-    echo "$response" | grep -c '"ok":true' >/dev/null && return 0
-    return 1
+    return "$_rc"
+}
+
+telegram_send_message() {
+    { [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; } && return 1
+    local msg ip
+    msg=$(printf '%b' "$1")   # expand literal \n to real newlines
+    ip=$(get_public_ip) || ip=""
+    # A bare "[" would start a link, in which Telegram's Markdown has no escapes
+    _tg_send_text "$TELEGRAM_CHAT_ID" "\\[$(escape_md "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")${ip:+ | ${ip}}] ${msg}"
 }
 
 # ── Telegram command menu (setMyCommands) ────────────────────────────────────
@@ -14377,7 +14405,7 @@ telegram_send_photo_file() {
     [ -s "$file" ] || return 1
 
     local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
-    [ -n "$caption" ] && caption="[$(escape_md "$label")] ${caption}"
+    [ -n "$caption" ] && caption="\\[$(escape_md "$label")] ${caption}"
 
     local _cfg
     _cfg=$(_mktemp) || return 1
@@ -14445,6 +14473,7 @@ telegram_test_message() {
         log_success "Test message sent"
     else
         log_error "Failed to send test message"
+        return 1
     fi
 }
 
@@ -14464,7 +14493,7 @@ telegram_notify_proxy_started() {
         local full_secret
         full_secret=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
         [ -z "$_first_secret" ] && _first_secret="$full_secret"
-        msg+="🏷 *$(escape_md "${SECRETS_LABELS[$i]}")*\n"
+        msg+="🏷 *${SECRETS_LABELS[$i]}*\n"
         msg+="🔗 [Connect](https://t.me/proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret})\n"
         msg+="📡 \`${server_ip}:${PROXY_PORT}\` | 🔑 \`${full_secret}\`\n\n"
     done
@@ -14472,7 +14501,7 @@ telegram_notify_proxy_started() {
     msg+="📊 Domain: $(escape_md "${PROXY_DOMAIN}")\n"
     msg+="_Tap the link above or scan QR code to connect._"
 
-    telegram_send_message "$msg"
+    telegram_send_message "$msg" || return 1
 
     # Send QR for first enabled secret. Rendered here and uploaded as a file;
     # a remote renderer would be handed the key.
