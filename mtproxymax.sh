@@ -193,7 +193,7 @@ BBR_ECN_ENABLED="false"
 ANTI_DPI_SHIELD_ENABLED="false"
 COVER_SHIELD_ENABLED="false"
 COVER_FALLBACK_TARGET="https://cloudflare.com"
-COVER_PREV_MASK="" # host|port|sni from before the cover shield
+COVER_PREV_MASK="" # host|port|sni|masking from before the cover shield
 PORTAL_ENABLED="false"
 PORTAL_PORT="8080"
 PORTAL_BIND=""                  # Empty = all addresses of this server
@@ -1844,6 +1844,13 @@ install_docker() {
     fi
 }
 
+# The command that starts service $1 on this server
+_service_start_cmd() {
+    if [ "$(detect_init_system)" = openrc ]; then echo "rc-service $1 start"; else echo "systemctl start $1"; fi
+}
+
+_docker_down_text() { echo "Docker is not running. Start it with: $(_service_start_cmd docker)"; }
+
 wait_for_docker() {
     local retries=10
     while [ "${retries:-0}" -gt 0 ]; do
@@ -1867,6 +1874,8 @@ build_telemt_image() {
     if [ "$force" = "false" ] && docker image inspect "${DOCKER_IMAGE_BASE}:${version}" &>/dev/null; then
         return 0
     fi
+    # Without the service every step below fails, and the last one blames the memory
+    docker info &>/dev/null || { log_error "$(_docker_down_text)"; return 1; }
 
     # Strategy 1: Pull pre-built image from registry (fast — seconds)
     log_info "Pulling pre-built telemt v${version}..."
@@ -3900,7 +3909,15 @@ secret_add_batch() {
     fi
 
     echo ""
-    log_success "Batch complete: ${added} added, ${failed} failed"
+    _batch_result "$added" added "$failed"
+}
+
+# Last line of a batch, and its return code: 1 when something failed
+_batch_result() {
+    local _text="Batch complete: ${1} ${2}, ${3} failed"
+    if [ "$3" -eq 0 ]; then log_success "$_text"; return 0; fi
+    if [ "$1" -eq 0 ]; then log_error "$_text"; else log_warn "$_text"; fi
+    return 1
 }
 
 # Batch remove multiple secrets (single restart)
@@ -3953,7 +3970,7 @@ secret_remove_batch() {
     fi
 
     echo ""
-    log_success "Batch complete: ${removed} removed, ${failed} failed"
+    _batch_result "$removed" removed "$failed"
 }
 
 # List all secrets
@@ -4723,6 +4740,15 @@ secret_export() {
     done
 }
 
+# Write what the command $2 prints to file $1. Returns 1, with the older file still in
+# place, when that did not work.
+_export_to_file() {
+    local _text
+    _text=$("$2") && _replace_file_checked "$1" "${_text}"$'\n' && return 0
+    log_error "Could not write ${1} (is the disk full?). Nothing was exported."
+    return 1
+}
+
 # Import secrets from CSV file
 secret_import() {
     local file="$1"
@@ -5136,10 +5162,13 @@ run_doctor() {
     local issues=0
 
     # Docker
-    if command -v docker &>/dev/null; then
-        echo -e "  ${GREEN}${SYM_CHECK}${NC} Docker installed"
-    else
+    if ! command -v docker &>/dev/null; then
         echo -e "  ${RED}${SYM_CROSS}${NC} Docker not installed"
+        issues=$((issues + 1))
+    elif docker info &>/dev/null; then
+        echo -e "  ${GREEN}${SYM_CHECK}${NC} Docker running"
+    else
+        echo -e "  ${RED}${SYM_CROSS}${NC} $(_docker_down_text)"
         issues=$((issues + 1))
     fi
 
@@ -5175,6 +5204,14 @@ run_doctor() {
         issues=$((issues + 1))
     else
         echo -e "  ${DIM}—${NC}  Metrics endpoint (engine stopped)"
+    fi
+
+    # The background service (see health_check)
+    if telegram_service_running; then
+        echo -e "  ${GREEN}${SYM_CHECK}${NC} Background service running"
+    else
+        echo -e "  ${RED}${SYM_CROSS}${NC} Background service stopped (quotas and expiry are not enforced) — run: $(_service_start_cmd mtproxymax-telegram)"
+        issues=$((issues + 1))
     fi
 
     # Domain reachable
@@ -5411,15 +5448,14 @@ secret_generate_links() {
     local fmt="${1#--}"
     fmt="${fmt:-txt}"
     case "$fmt" in txt|html) ;; *) log_error "Usage: mtproxymax secret generate-links [txt|html] [output file]"; return 1 ;; esac
-    local outfile="${2:-}"
+    local outfile="${2:-}" _text
     local server_ip; server_ip=$(get_public_ip) || server_ip=""
     [ -z "$server_ip" ] && { _no_address_hint; return 1; }
 
     if [ "$fmt" = "html" ]; then
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).html"
         mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
-        (umask 077
-        {
+        _text=$({
             echo "<html><head><meta charset='utf-8'><title>MTProxyMax Links</title>"
             echo "<style>body{font-family:monospace;background:#1a1a2e;color:#e0e0e0;padding:20px}a{color:#4fc3f7}.user{margin:20px 0;padding:15px;border:1px solid #333;border-radius:8px}img{margin:10px 0}</style></head><body>"
             echo "<h1>MTProxyMax Proxy Links</h1><p>Generated: $(date -u '+%Y-%m-%d %H:%M UTC')</p>"
@@ -5443,12 +5479,11 @@ secret_generate_links() {
                 echo "<div class='user'><h2>${h_label}</h2><a href='${h_link}'>${h_link}</a>${qr_tag}</div>"
             done
             echo "</body></html>"
-        } > "$outfile")
+        })
     else
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).txt"
         mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
-        (umask 077
-        {
+        _text=$({
             echo "# MTProxyMax Proxy Links — $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
             local i
@@ -5462,7 +5497,11 @@ secret_generate_links() {
                 echo "  tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${fs}"
                 echo ""
             done
-        } > "$outfile")
+        })
+    fi
+    if ! (umask 077; printf '%s\n' "$_text" > "$outfile"); then
+        log_error "Could not write ${outfile} (is the disk full?)"
+        return 1
     fi
     chmod 600 "$outfile" 2>/dev/null || true
     log_success "Links exported to ${outfile}"
@@ -7040,7 +7079,7 @@ show_server_info() {
     echo -e "    Script ver:   v${VERSION}"
     echo -e "    Engine ver:   telemt v$(get_telemt_version 2>/dev/null || echo '?')"
     echo -e "    Domain:       ${PROXY_DOMAIN:-cloudflare.com}"
-    echo -e "    Masking:      ${MASKING_ENABLED:-true}"
+    echo -e "    Masking:      $(_masking_on && echo true || echo false)"
     echo -e "    Ad-tag:       ${AD_TAG:-${DIM}not set${NC}}"
     echo ""
 
@@ -7068,9 +7107,13 @@ show_server_info() {
     local ssl_st="disabled"
     load_ssl_config 2>/dev/null || true
     [ "${SSL_ENABLED:-false}" = "true" ] && ssl_st="self-signed certificate (${SSL_DOMAIN})"
-    local qos_st="disabled"
+    local qos_st=""
+    if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null; then
+        qos_st="${QOS_LIMIT_MBPS} Mbps per IP"
+        [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos || ! is_proxy_running || qos_st+=" (set, but not loaded: mtproxymax start)"
+    fi
     load_speed_limits 2>/dev/null || true
-    [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && qos_st="active (${#SPEED_LIMIT_TARGETS[@]} rule(s))"
+    [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && qos_st+="${qos_st:+, }${#SPEED_LIMIT_TARGETS[@]} speed limit(s)"
     local cb_st="disabled"
     load_cloud_backup_config 2>/dev/null || true
     [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && cb_st="active (${CLOUD_BACKUP_MODE:-telegram})"
@@ -7080,7 +7123,7 @@ show_server_info() {
     echo -e "    Telegram bot: ${bot_status}"
     echo -e "    Replication:  ${repl_role}"
     echo -e "    SSL Shield:   ${ssl_st}"
-    echo -e "    QoS shaping:  ${qos_st}"
+    echo -e "    QoS shaping:  ${qos_st:-disabled}"
     echo -e "    Cloud Backup: ${cb_st}"
     if [ -f "$MAINTENANCE_FILE" ]; then
         echo -e "    Maintenance:  ${YELLOW}ON${NC}"
@@ -7093,7 +7136,7 @@ show_server_info() {
     # Security
     echo -e "  ${BOLD}Security${NC}"
     echo -e "    Metrics bind: 127.0.0.1:${PROXY_METRICS_PORT:-9090} ${DIM}(localhost only)${NC}"
-    echo -e "    SNI policy:   ${UNKNOWN_SNI_ACTION:-mask}"
+    echo -e "    SNI policy:   $(_sni_action_now)$(_sni_waits_note)"
     local geo_count=0
     [ -n "$BLOCKLIST_COUNTRIES" ] && geo_count=$(echo "$BLOCKLIST_COUNTRIES" | tr ',' '\n' | wc -l | tr -d ' ')
     echo -e "    Geo-block:    $([ "$geo_count" -gt 0 ] && echo "${GEOBLOCK_MODE:-blacklist} (${geo_count} countries)" || echo off)"
@@ -7130,9 +7173,14 @@ secret_set_quota_reset_day() {
         [ "${SECRETS_LABELS[$i]}" = "$label" ] && { exists=true; break; }
     done
     $exists || { log_error "Secret '${label}' not found"; return 1; }
+    if [ -z "$day" ]; then
+        day=$(secret_get_quota_reset_day "$label")
+        log_error "Usage: mtproxymax secret quota-reset <label> <day|off> (now: ${day:-off})"
+        return 1
+    fi
     ! _refuse_on_slave secrets_quota_reset.conf || return 1
 
-    if [ "$day" = "off" ] || [ "$day" = "clear" ] || [ -z "$day" ]; then
+    if [ "$day" = "off" ] || [ "$day" = "clear" ]; then
         _change_file "$_QUOTA_RESET_FILE" _put_row "$label" || return 1
         log_success "Quota reset disabled for '${label}'"
         audit_log "secret quota-reset ${label} off"
@@ -7664,7 +7712,11 @@ run_verify() {
     echo ""
     draw_header "VERIFY"
     echo ""
-    local pass=0 fail=0
+    local pass=0 fail=0 _dom
+    # PROXY_DOMAIN can hold a pool: "a.com,b.com"
+    local -a _domains=()
+    IFS=', ' read -ra _domains <<< "${PROXY_DOMAIN:-cloudflare.com}"
+    [ ${#_domains[@]} -gt 0 ] || _domains=(cloudflare.com)
     _check() {
         local name="$1" cmd="$2"
         if eval "$cmd" &>/dev/null; then
@@ -7676,12 +7728,15 @@ run_verify() {
         fi
     }
 
-    _check "Docker installed"           "command -v docker"
+    _check "Docker running"             "docker info"
     _check "Engine container running"   "[ \"\$(proxy_state)\" = running ]"
     _check "Port ${PROXY_PORT} listening" "_port_listening ${PROXY_PORT}"
     _check "Metrics endpoint responds"  "curl -fsS --max-time 3 http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics -o /dev/null"
-    _check "TLS handshake on proxy port" "echo | timeout 5 openssl s_client -connect 127.0.0.1:${PROXY_PORT} -servername ${PROXY_DOMAIN:-cloudflare.com} 2>&1 | grep -c 'CONNECTED' >/dev/null"
-    _check "Domain ${PROXY_DOMAIN:-cloudflare.com} reachable" "curl -fsS --max-time 5 -o /dev/null https://${PROXY_DOMAIN:-cloudflare.com}"
+    _check "TLS handshake on proxy port" "echo | timeout 5 openssl s_client -connect 127.0.0.1:${PROXY_PORT} -servername ${_domains[0]} 2>&1 | grep -c 'CONNECTED' >/dev/null"
+    # As in doctor, every answer counts, also "403 Forbidden": the engine needs only the TLS part
+    for _dom in "${_domains[@]}"; do
+        _check "Domain ${_dom} reachable" "curl -s --max-time 5 -o /dev/null https://${_dom}"
+    done
     _check "api.telegram.org reachable" "curl -fsS --max-time 5 -o /dev/null https://api.telegram.org"
     local _active=0 _vi _vnow
     _vnow=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -8562,6 +8617,27 @@ run_client_mss() {
     esac
 }
 
+# The cover shield always masks, whatever the two settings say (see _render_telemt_config).
+# What the engine really does:
+_masking_on() { [ "${MASKING_ENABLED:-true}" = true ] || [ "${COVER_SHIELD_ENABLED:-false}" = true ]; }
+_sni_action_now() {
+    if [ "${COVER_SHIELD_ENABLED:-false}" = true ]; then echo mask; else echo "${UNKNOWN_SNI_ACTION:-mask}"; fi
+}
+# Text about a "drop" that waits until the cover shield is off
+_sni_waits_note() {
+    [ "${COVER_SHIELD_ENABLED:-false}" = true ] && [ "$UNKNOWN_SNI_ACTION" = drop ] || return 0
+    echo " (the cover shield always masks; 'drop' applies after: mtproxymax cover-shield off)"
+}
+# Choose the policy for unknown names. With the cover shield on, the choice also goes into
+# what "cover-shield off" puts back.
+_choose_sni_action() {
+    UNKNOWN_SNI_ACTION="$1"
+    [ "${COVER_SHIELD_ENABLED:-false}" = true ] && [ -n "${COVER_PREV_MASK:-}" ] || return 0
+    local _h _p _s _m
+    IFS='|' read -r _h _p _s _m <<< "$COVER_PREV_MASK"
+    COVER_PREV_MASK="${_h}|${_p}|${1}${_m:+|${_m}}"
+}
+
 run_stealth_preset() {
     load_settings
     load_secrets
@@ -8572,15 +8648,15 @@ run_stealth_preset() {
             confirm_settings_restart "stealth preset ULTRA" || return 0
             engine_settings_begin
             STEALTH_PRESET="ultra"
-            UNKNOWN_SNI_ACTION="drop"
-            apply_engine_settings "Stealth preset set to ULTRA (Replay window: 180s, Cache: 131072, Unknown SNI: drop)" || return 1
+            _choose_sni_action drop
+            apply_engine_settings "Stealth preset set to ULTRA (Replay window: 180s, Cache: 131072, Unknown SNI: $(_sni_action_now))$(_sni_waits_note)" || return 1
             ;;
         normal|standard|default)
             check_root
             confirm_settings_restart "stealth preset NORMAL" || return 0
             engine_settings_begin
             STEALTH_PRESET="normal"
-            UNKNOWN_SNI_ACTION="mask"
+            _choose_sni_action mask
             apply_engine_settings "Stealth preset set to NORMAL (Replay window: 1800s, Cache: 65536, Unknown SNI: mask)" || return 1
             ;;
         status)
@@ -8594,10 +8670,10 @@ run_stealth_preset() {
                 echo -e "     Replay Window:  1800 seconds"
                 echo -e "     Replay Cache:   65,536 entries"
             fi
-            if [ "${UNKNOWN_SNI_ACTION:-mask}" = "drop" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+            if [ "$(_sni_action_now)" = "drop" ]; then
                 echo -e "     Unknown SNI:    Drop connection"
             else
-                echo -e "     Unknown SNI:    Mask traffic to cover domain"
+                echo -e "     Unknown SNI:    Mask traffic to cover domain$(_sni_waits_note)"
             fi
             echo ""
             ;;
@@ -9448,7 +9524,7 @@ run_ddns() {
             check_root
             load_settings
             DDNS_ENABLED="false"
-            save_settings
+            save_settings || return 1
             log_success "Cloudflare DDNS updater disabled."
             ;;
         status|"")
@@ -9511,7 +9587,12 @@ run_diag_dump() {
     fi
     
     local tar_path="$(get_export_dir)/mtproxymax_diag_$(date +%Y%m%d_%H%M%S).tar.gz"
-    tar -czf "$tar_path" -C /tmp "$(basename "$dump_dir")" 2>/dev/null && rm -rf "$dump_dir"
+    if ! tar -czf "$tar_path" -C /tmp "$(basename "$dump_dir")" 2>/dev/null; then
+        rm -rf "$dump_dir" "$tar_path"
+        log_error "Could not write ${tar_path} (is the disk full?)"
+        return 1
+    fi
+    rm -rf "$dump_dir"
     chmod 600 "$tar_path" 2>/dev/null || true
     log_success "Diagnostic archive created at: ${CYAN}${tar_path}${NC}"
 }
@@ -12746,7 +12827,7 @@ done
 CPUTUNE
             chmod +x /etc/mtproxymax/cpu-tune.sh
             CPU_TUNE_ENABLED="true"
-            save_settings
+            save_settings || return 1
             if [ "$skipped" -gt 0 ] && [ "$applied" -eq 0 ]; then
                 log_info "Containerized environment detected (RPS write restricted). Persistence saved for KVM/dedicated boot."
             fi
@@ -12757,7 +12838,7 @@ CPUTUNE
             _cpu_tune_reset
             rm -f /etc/mtproxymax/cpu-tune.sh 2>/dev/null
             CPU_TUNE_ENABLED="false"
-            save_settings
+            save_settings || return 1
             log_success "Multi-Core IRQ spreading disabled."
             ;;
         status|"")
@@ -12927,7 +13008,7 @@ _use_cover_target() {
         return 1
     fi
     if [ -z "${COVER_PREV_MASK:-}" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
-        COVER_PREV_MASK="${MASKING_HOST:-}|${MASKING_PORT:-443}|${UNKNOWN_SNI_ACTION:-mask}"
+        COVER_PREV_MASK="${MASKING_HOST:-}|${MASKING_PORT:-443}|${UNKNOWN_SNI_ACTION:-mask}|${MASKING_ENABLED:-true}"
     fi
     COVER_FALLBACK_TARGET="$_target"
     MASKING_HOST="$_COVER_HOST"
@@ -12991,6 +13072,11 @@ run_cover_shield() {
             log_info "Activating Reverse-Proxy Cover Shield (Active Probe Defense)..."
             log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET}"
             UNKNOWN_SNI_ACTION="mask"
+            if [ "${MASKING_ENABLED:-true}" != true ]; then
+                # The engine takes only FakeTLS clients then, and the links follow this setting
+                MASKING_ENABLED="true"
+                log_warn "Traffic masking was off. The cover shield turns it on, so links that start with 'dd' stop working: send your users the new ones (mtproxymax secret link <label>)"
+            fi
             COVER_SHIELD_ENABLED="true"
             apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})" || return 1
             ;;
@@ -12999,13 +13085,17 @@ run_cover_shield() {
             engine_settings_begin
             COVER_SHIELD_ENABLED="false"
             if [ -n "${COVER_PREV_MASK:-}" ]; then
-                IFS='|' read -r MASKING_HOST MASKING_PORT UNKNOWN_SNI_ACTION <<< "$COVER_PREV_MASK"
+                local _masked=""
+                IFS='|' read -r MASKING_HOST MASKING_PORT UNKNOWN_SNI_ACTION _masked <<< "$COVER_PREV_MASK"
+                MASKING_ENABLED="${_masked:-$MASKING_ENABLED}"
                 COVER_PREV_MASK=""
             elif [ -n "${MASKING_HOST:-}" ]; then
                 # Turned on by an older version, which did not note the earlier site
                 log_info "Probes still go to ${MASKING_HOST}. To use the cover domain again: mtproxymax mask-backend default"
             fi
-            apply_engine_settings "Reverse-Proxy Cover Shield disabled. Probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}." || return 1
+            local _probes="Probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}."
+            [ "${MASKING_ENABLED:-true}" = true ] || _probes="Traffic masking is off again, as before: send your users their new links."
+            apply_engine_settings "Reverse-Proxy Cover Shield disabled. ${_probes}" || return 1
             ;;
         target|set-target)
             check_root
@@ -14984,15 +15074,18 @@ health_check() {
     echo ""
 
     # Docker status
-    if command -v docker &>/dev/null; then
-        echo -e "  Docker:      $(draw_status running 'Installed')"
-    else
+    local _bad=0
+    if ! command -v docker &>/dev/null; then
         echo -e "  Docker:      $(draw_status stopped 'Not installed')"
         return 1
+    elif docker info &>/dev/null; then
+        echo -e "  Docker:      $(draw_status running 'Running')"
+    else
+        echo -e "  Docker:      $(draw_status stopped "$(_docker_down_text)")"
+        _bad=1
     fi
 
     # Container status
-    local _bad=0
     case "$(proxy_state)" in
         running)    echo -e "  Container:   $(draw_status running 'Running')" ;;
         starting)   echo -e "  Container:   $(draw_status starting 'Starting')"; _bad=1 ;;
@@ -16495,7 +16588,7 @@ webui_rotate_token() {
     [ -n "$tok" ] || { log_error "Unable to generate random WebUI token."; return 1; }
     local old_umask; old_umask=$(umask)
     umask 077
-    printf '%s\n' "$tok" > "$WEBUI_TOKEN_FILE"
+    _replace_file_checked "$WEBUI_TOKEN_FILE" "$tok"$'\n' || { umask "$old_umask"; log_error "Could not write ${WEBUI_TOKEN_FILE}. The token was not changed."; return 1; }
     umask "$old_umask"
     chmod 600 "$WEBUI_TOKEN_FILE" 2>/dev/null || true
     printf '%s\n' "$tok"
@@ -17255,9 +17348,11 @@ show_webui_menu() {
             2) check_root; webui_stop; WEBUI_ENABLED="false"; save_settings; press_any_key ;;
             3)
                 check_root
-                echo -en "  ${BOLD}Enter new Admin WebUI port (e.g. 8440):${NC} "
+                echo -en "  ${BOLD}Enter new Admin WebUI port [${WEBUI_PORT:-8440}]:${NC} "
                 local wp; read -r wp || { _prompt_cancelled; continue; }
-                if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
+                if [ -z "$wp" ]; then
+                    log_info "Keeping current port: ${WEBUI_PORT:-8440}"
+                elif [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
                     if webui_is_running; then
                         webui_start --port "$wp" --bind "${WEBUI_BIND:-127.0.0.1}" || true
                     else
@@ -17269,7 +17364,7 @@ show_webui_menu() {
                 press_any_key
                 ;;
             4) check_root; echo -e "\n  ${BOLD}Admin Token:${NC} $(webui_ensure_token)\n"; press_any_key ;;
-            5) check_root; webui_rotate_token >/dev/null; log_success "Admin WebUI token rotated."; press_any_key ;;
+            5) check_root; webui_rotate_token >/dev/null && log_success "Admin WebUI token rotated."; press_any_key ;;
             0|q|Q|"") return ;;
         esac
     done
@@ -18438,6 +18533,16 @@ telegram_notify_proxy_started() {
             telegram_send_message "🔗 [Connect](${_qr_link})\n\n_Install \`qrencode\` for a scannable QR._"
         fi
     fi
+}
+
+# The same on request: say whether they were sent
+_telegram_send_links() {
+    if [ "$TELEGRAM_ENABLED" != true ] || [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+        log_error "The Telegram bot is not set up or is turned off. Nothing was sent."
+        return 1
+    fi
+    telegram_notify_proxy_started || { log_error "The links were not sent"; return 1; }
+    log_success "Links sent"
 }
 
 telegram_setup_wizard() {
@@ -24049,7 +24154,7 @@ replication_setup_wizard() {
         2)
             REPLICATION_ROLE="slave"
             REPLICATION_ENABLED="false"
-            save_settings
+            save_settings || return 1
             stop_replication_service
             # Slave has no peers — clear any stale replication.conf from a previous master setup
             > "${REPLICATION_FILE}" 2>/dev/null || true
@@ -24071,7 +24176,7 @@ replication_setup_wizard() {
         3)
             REPLICATION_ROLE="standalone"
             REPLICATION_ENABLED="false"
-            save_settings
+            save_settings || return 1
             stop_replication_service
             log_info "Replication disabled (standalone)"
             press_any_key
@@ -24225,7 +24330,7 @@ replication_setup_wizard() {
     fi
 
     REPLICATION_ENABLED="true"
-    save_settings
+    save_settings || return 1
     setup_replication_service || log_warn "The automatic sync is not running yet (see above)"
 
     echo ""
@@ -24397,7 +24502,7 @@ replication_reset() {
     remove_replication_service
     REPLICATION_ENABLED="false"
     REPLICATION_ROLE="standalone"
-    save_settings
+    save_settings || return 1
     rm -f "${REPLICATION_FILE}"
     rm -rf "${REPLICATION_SSH_DIR}"
     log_success "Replication config removed"
@@ -26242,7 +26347,10 @@ cli_main() {
                     while [ $# -gt 0 ]; do
                         case "${_literal}${1}" in
                             --no-restart) _no_restart="true" ;;
-                            --template) shift; _add_template="$1" ;;
+                            --template)
+                                [ -n "${2:-}" ] || { log_error "Usage: mtproxymax secret add <label> --template <name>"; return 1; }
+                                shift; _add_template="$1"
+                                ;;
                             *) [ -z "$_add_label" ] && _add_label="$1" || _add_secret="$1" ;;
                         esac; shift
                     done
@@ -26587,7 +26695,7 @@ cli_main() {
                 auto|clear)
                     check_root
                     CUSTOM_IP=""
-                    save_settings
+                    save_settings || return 1
                     local _auto_ip; _auto_ip=$(get_public_ip) || _auto_ip=""
                     log_success "IP reset to auto-detect (${_auto_ip:-not known now})"
                     ;;
@@ -26595,7 +26703,7 @@ cli_main() {
                     check_root
                     if _valid_link_address "$ip_arg"; then
                         CUSTOM_IP="$ip_arg"
-                        save_settings
+                        save_settings || return 1
                         log_success "IP/domain set to ${ip_arg}"
                     else
                         log_error "Invalid IP address or domain: ${ip_arg}"
@@ -26786,7 +26894,7 @@ cli_main() {
                 log_error "Value must be a positive integer (days) or 'off'"
                 return 1
             fi
-            save_settings
+            save_settings || return 1
             log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days"
             ;;
 
@@ -27191,18 +27299,18 @@ cli_main() {
                     check_root
                     confirm_settings_restart "unknown SNI policy Mask" || return 0
                     engine_settings_begin
-                    UNKNOWN_SNI_ACTION="mask"
+                    _choose_sni_action mask
                     apply_engine_settings "Unknown SNI policy set to Mask (permissive)" || return 1
                     ;;
                 drop)
                     check_root
                     confirm_settings_restart "unknown SNI policy Drop" || return 0
                     engine_settings_begin
-                    UNKNOWN_SNI_ACTION="drop"
-                    apply_engine_settings "Unknown SNI policy set to Drop (strict)" || return 1
+                    _choose_sni_action drop
+                    apply_engine_settings "Unknown SNI policy set to Drop (strict)$(_sni_waits_note)" || return 1
                     ;;
                 "")
-                    echo -e "  ${BOLD}Unknown SNI policy:${NC} ${UNKNOWN_SNI_ACTION}"
+                    echo -e "  ${BOLD}Unknown SNI policy:${NC} $(_sni_action_now)$(_sni_waits_note)"
                     ;;
                 *)
                     log_error "Usage: mtproxymax sni-policy [mask|drop]"; return 1
@@ -27483,7 +27591,7 @@ cli_main() {
                     fi
                     if [[ "$_lbl" =~ ^[a-zA-Z0-9_.\ -]+$ ]] && [ ${#_lbl} -le 32 ]; then
                         TELEGRAM_SERVER_LABEL="$_lbl"
-                        save_settings
+                        save_settings || return 1
                         log_success "Server label set to '${_lbl}'"
                     else
                         log_error "Invalid label — letters, digits, spaces, dots, hyphens, max 32 chars"
@@ -27497,12 +27605,12 @@ cli_main() {
                     case "$_aval" in
                         on|true|enable)
                             TELEGRAM_ALERTS_ENABLED="true"
-                            save_settings
+                            save_settings || return 1
                             log_success "Alerts enabled"
                             ;;
                         off|false|disable)
                             TELEGRAM_ALERTS_ENABLED="false"
-                            save_settings
+                            save_settings || return 1
                             log_success "Alerts disabled"
                             ;;
                         "")
@@ -27561,14 +27669,14 @@ cli_main() {
                         return 1
                     fi
                     REPLICATION_ENABLED="true"
-                    save_settings
+                    save_settings || return 1
                     setup_replication_service || return 1
                     log_success "Replication enabled"
                     ;;
                 disable)
                     check_root
                     REPLICATION_ENABLED="false"
-                    save_settings
+                    save_settings || return 1
                     stop_replication_service
                     log_success "Replication disabled"
                     ;;
@@ -28162,8 +28270,10 @@ show_security_menu() {
         draw_header "SECURITY & ROUTING"
         echo ""
         local sni_label
-        if [ "$UNKNOWN_SNI_ACTION" = "drop" ]; then
+        if [ "$(_sni_action_now)" = "drop" ]; then
             sni_label="${RED}Drop${NC} (strict)"
+        elif [ "$UNKNOWN_SNI_ACTION" = "drop" ]; then
+            sni_label="${GREEN}Mask${NC} (cover shield is on; Drop applies when it is off)"
         else
             sni_label="${GREEN}Mask${NC} (permissive)"
         fi
@@ -28199,15 +28309,15 @@ show_security_menu() {
                     1)
                         if confirm_settings_restart "unknown SNI policy Mask"; then
                             engine_settings_begin
-                            UNKNOWN_SNI_ACTION="mask"
+                            _choose_sni_action mask
                             apply_engine_settings "Unknown SNI policy set to Mask" || true
                         fi
                         ;;
                     2)
                         if confirm_settings_restart "unknown SNI policy Drop"; then
                             engine_settings_begin
-                            UNKNOWN_SNI_ACTION="drop"
-                            apply_engine_settings "Unknown SNI policy set to Drop" || true
+                            _choose_sni_action drop
+                            apply_engine_settings "Unknown SNI policy set to Drop$(_sni_waits_note)" || true
                         fi
                         ;;
                     *) ;;
@@ -28438,9 +28548,11 @@ show_portal_menu() {
                 press_any_key
                 ;;
             2)
-                echo -en "  ${BOLD}Enter new portal port (e.g. 8080):${NC} "
+                echo -en "  ${BOLD}Enter new portal port [${PORTAL_PORT:-8080}]:${NC} "
                 local pt; read -r pt || { _prompt_cancelled; continue; }
-                if [[ "$pt" =~ ^[0-9]+$ ]] && [ "$pt" -ge 1 ] && [ "$pt" -le 65535 ]; then
+                if [ -z "$pt" ]; then
+                    log_info "Keeping current port: ${PORTAL_PORT:-8080}"
+                elif [[ "$pt" =~ ^[0-9]+$ ]] && [ "$pt" -ge 1 ] && [ "$pt" -le 65535 ]; then
                     portal_set_port "$pt" || true
                 else
                     log_error "Invalid port"
@@ -30092,9 +30204,7 @@ show_secrets_menu() {
                 case "$io_choice" in
                     1)
                         local exp_file="$(get_export_dir)/mtproxymax-secrets-$(date +%Y%m%d).csv"
-                        secret_export > "$exp_file"
-                        chmod 600 "$exp_file" 2>/dev/null || true
-                        log_success "Exported CSV to ${exp_file}"
+                        _export_to_file "$exp_file" secret_export && log_success "Exported CSV to ${exp_file}" || true
                         ;;
                     2)
                         echo -en "  ${BOLD}File path:${NC} "
@@ -30103,9 +30213,7 @@ show_secrets_menu() {
                         ;;
                     3)
                         local exp_file="$(get_export_dir)/mtproxymax-secrets-$(date +%Y%m%d).json"
-                        secret_export_json > "$exp_file"
-                        chmod 600 "$exp_file" 2>/dev/null || true
-                        log_success "Exported JSON to ${exp_file}"
+                        _export_to_file "$exp_file" secret_export_json && log_success "Exported JSON to ${exp_file}" || true
                         ;;
                 esac
                 press_any_key
@@ -30322,7 +30430,7 @@ show_links_menu() {
         local tg_choice
         read -r tg_choice || tg_choice=""
         case "$tg_choice" in
-            y|Y) telegram_notify_proxy_started || true ;;
+            y|Y) _telegram_send_links || true ;;
         esac
     fi
 
@@ -30358,7 +30466,7 @@ show_telegram_menu() {
         case "$choice" in
             1) telegram_setup_wizard || true ;;
             2) telegram_test_message || true; press_any_key ;;
-            3) { telegram_notify_proxy_started && log_success "Links sent"; } || true; press_any_key ;;
+            3) _telegram_send_links || true; press_any_key ;;
             4)
                 if [ "$TELEGRAM_ENABLED" = "true" ]; then
                     TELEGRAM_ENABLED="false"
@@ -30386,8 +30494,7 @@ show_telegram_menu() {
                 else
                     TELEGRAM_ALERTS_ENABLED="true"
                 fi
-                save_settings
-                log_success "Alerts: ${TELEGRAM_ALERTS_ENABLED}"
+                save_settings && log_success "Alerts: ${TELEGRAM_ALERTS_ENABLED}" || true
                 press_any_key
                 ;;
             6)
@@ -30415,8 +30522,7 @@ show_telegram_menu() {
                 if [ -n "$new_label" ]; then
                     if [[ "$new_label" =~ ^[a-zA-Z0-9_.\ -]+$ ]] && [ ${#new_label} -le 32 ]; then
                         TELEGRAM_SERVER_LABEL="$new_label"
-                        save_settings
-                        log_success "Server label set to '${new_label}'"
+                        save_settings && log_success "Server label set to '${new_label}'" || true
                     else
                         log_error "Invalid label — letters, digits, spaces, dots, hyphens, max 32 chars"
                     fi
@@ -30474,7 +30580,7 @@ show_settings_menu() {
         echo -e "  ${BOLD}Domain:${NC}      ${PROXY_DOMAIN}"
         echo -e "  ${BOLD}CPU:${NC}         ${PROXY_CPUS:-unlimited}"
         echo -e "  ${BOLD}Memory:${NC}      ${PROXY_MEMORY:-unlimited}"
-        echo -e "  ${BOLD}Masking:${NC}     ${MASKING_ENABLED}$([ "$MASKING_ENABLED" = "true" ] && echo " → ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}")"
+        echo -e "  ${BOLD}Masking:${NC}     $(_masking_on && echo "true → ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || echo false)"
         echo -e "  ${BOLD}Ad-tag:${NC}      ${AD_TAG:-${DIM}not set${NC}}"
         echo -e "  ${BOLD}Update notice:${NC} $([ "$AUTO_UPDATE_ENABLED" = "true" ] && echo "on" || echo "off") ${DIM}(updates are installed only by 'mtproxymax update')${NC}"
         echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && case "$PROXY_PROTOCOL_TRUSTED_CIDRS" in "") echo " (trusted: EVERYBODY, turn it off and on to set a list)" ;; none) echo " (trusted: nobody)" ;; *) echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})" ;; esac)"
@@ -30504,8 +30610,13 @@ show_settings_menu() {
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1)
-                echo -en "  ${BOLD}New port:${NC} "
+                echo -en "  ${BOLD}New port [${PROXY_PORT}]:${NC} "
                 local p; read -r p || { _prompt_cancelled; continue; }
+                if [ -z "$p" ] || [ "$p" = "$PROXY_PORT" ]; then
+                    log_info "Keeping current port: ${PROXY_PORT}"
+                    press_any_key
+                    continue
+                fi
                 if validate_port "$p"; then
                     if [ "$p" != "$PROXY_PORT" ] && ! _check_proxy_port "$p"; then
                         press_any_key
@@ -30534,13 +30645,11 @@ show_settings_menu() {
                 local ip; read -r ip || { _prompt_cancelled; continue; }
                 if [ "$ip" = "auto" ] || [ "$ip" = "clear" ]; then
                     CUSTOM_IP=""
-                    save_settings
-                    log_success "IP reset to auto-detect (${_det_ip})"
+                    save_settings && log_success "IP reset to auto-detect (${_det_ip:-not known now})" || true
                 elif [ -n "$ip" ]; then
                     if _valid_link_address "$ip"; then
                         CUSTOM_IP="$ip"
-                        save_settings
-                        log_success "IP/domain set to ${ip}"
+                        save_settings && log_success "IP/domain set to ${ip}" || true
                     else
                         log_error "Invalid IP address or domain"
                     fi
@@ -30631,6 +30740,11 @@ show_settings_menu() {
                 ;;
             5)
                 local _new_masking
+                if [ "$MASKING_ENABLED" = "true" ] && [ "${COVER_SHIELD_ENABLED:-false}" = true ]; then
+                    log_error "The cover shield needs traffic masking. Turn the shield off first: mtproxymax cover-shield off. Nothing was changed."
+                    press_any_key
+                    continue
+                fi
                 [ "$MASKING_ENABLED" = "true" ] && _new_masking="false" || _new_masking="true"
                 if ! confirm_settings_restart "traffic masking=${_new_masking}"; then
                     press_any_key
@@ -30883,8 +30997,7 @@ show_settings_menu() {
                         continue
                     fi
                     SECRET_AUTO_ROTATE_DAYS="$_new_auto_rotate"
-                    save_settings
-                    log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days"
+                    save_settings && log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days" || true
                 fi
                 press_any_key
                 ;;
@@ -31818,8 +31931,7 @@ show_about() {
                 # Persist if changed
                 if [[ "$acd" =~ ^[0-9]+$ ]] && [ "$acd" != "${BACKUP_RETENTION_DAYS:-30}" ]; then
                     BACKUP_RETENTION_DAYS="$acd"
-                    save_settings
-                    log_info "Retention policy updated: ${acd} days"
+                    save_settings && log_info "Retention policy updated: ${acd} days" || true
                 fi
                 press_any_key
                 ;;
@@ -32008,9 +32120,10 @@ show_replication_menu() {
                 check_root
                 if [ "$REPLICATION_ENABLED" = "true" ]; then
                     REPLICATION_ENABLED="false"
-                    save_settings
-                    stop_replication_service
-                    log_success "Replication disabled"
+                    if save_settings; then
+                        stop_replication_service
+                        log_success "Replication disabled"
+                    fi
                 else
                     if [ "$REPLICATION_ROLE" != "master" ]; then
                         log_error "Replication can only be enabled on a master"
@@ -32018,8 +32131,7 @@ show_replication_menu() {
                         press_any_key; continue
                     fi
                     REPLICATION_ENABLED="true"
-                    save_settings
-                    ! setup_replication_service || log_success "Replication enabled"
+                    save_settings && setup_replication_service && log_success "Replication enabled" || true
                 fi
                 press_any_key
                 ;;
@@ -32029,7 +32141,7 @@ show_replication_menu() {
                 new_interval=$(read_choice "Sync interval in seconds (min 10)" "${REPLICATION_SYNC_INTERVAL}") || { _prompt_cancelled; continue; }
                 if [[ "$new_interval" =~ ^[0-9]+$ ]] && [ "$new_interval" -ge 10 ]; then
                     REPLICATION_SYNC_INTERVAL="$new_interval"
-                    save_settings
+                    save_settings || { press_any_key; continue; }
                     [ "$REPLICATION_ENABLED" != "true" ] || setup_replication_service || { press_any_key; continue; }
                     log_success "Interval set to ${new_interval}s"
                 else

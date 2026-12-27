@@ -37,7 +37,7 @@ iptables() { no_rule "$@" && return 1; echo "iptables $*" >> "$LOG"; }
 ip6tables() { no_rule "$@" && return 1; echo "ip6tables $*" >> "$LOG"; }
 ipset() { [ "$1" = restore ] && cat >/dev/null; return 0; }
 DOCKER_RUN=0
-docker() { case "$1" in run) echo "docker run" >> "$LOG"; return "$DOCKER_RUN" ;; *) return 1 ;; esac; }
+docker() { case "$1" in info) return 0 ;; run) echo "docker run" >> "$LOG"; return "$DOCKER_RUN" ;; *) return 1 ;; esac; }
 curl() { return 1; }
 check_root() { :; }
 is_proxy_running() { return 1; }

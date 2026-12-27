@@ -17,6 +17,7 @@ docker() {
     printf '%s\n' "$*" >> "$tmp/calls"
     case "$1" in
         image) return "$cached" ;;
+        info) return 0 ;;
         pull) return "$pull_result" ;;
         tag) return "$tag_result" ;;
         build)
