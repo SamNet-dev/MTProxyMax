@@ -24,6 +24,7 @@ export STATS_DIR="$TEST_ROOT/relay_stats"
 mkdir -p "$CONFIG_DIR" "$STATS_DIR"
 
 MTPROXYMAX_SOURCE_ONLY=true source "${SCRIPT_DIR}/../mtproxymax.sh"
+_HOST_STATE_DIR="$TEST_ROOT/host"
 set +e
 
 TESTS_RUN=0

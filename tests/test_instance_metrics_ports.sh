@@ -10,8 +10,11 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
     exit 0
 fi
 
+TEST_ROOT=$(mktemp -d) || { echo "SKIP: cannot create temp dir" >&2; exit 0; }
+export INSTALL_DIR="$TEST_ROOT"
 MTPROXYMAX_SOURCE_ONLY=true source "$(dirname "${BASH_SOURCE[0]}")/../mtproxymax.sh"
 set +e
+trap 'rm -rf "${TEST_ROOT:?}"' EXIT
 
 TESTS_RUN=0
 TESTS_FAILED=0
