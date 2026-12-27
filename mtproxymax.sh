@@ -165,6 +165,7 @@ TELEGRAM_HISTORY_RETENTION_DAYS="7"
 # auto = send a full report only when there was traffic, else a heartbeat.
 TELEGRAM_REPORT_DETAIL="auto"
 CUSTOMER_LANGUAGE="en"           # en, fa or ru: the default for the portal and for customers of the bot
+REMIND_ENABLED="false"           # Reminders to customers, see run_reminders
 AUTO_UPDATE_ENABLED="true"
 
 # Anti-DPI & Stealth Defenses
@@ -941,7 +942,7 @@ _SETTINGS_KEYS=(
     PROXY_CONFIG_V4_URL PROXY_CONFIG_V6_URL TELEGRAM_ENABLED TELEGRAM_BOT_TOKEN
     TELEGRAM_CHAT_ID TELEGRAM_INTERVAL TELEGRAM_ALERTS_ENABLED TELEGRAM_SERVER_LABEL
     TELEGRAM_HISTORY_ENABLED TELEGRAM_HISTORY_INTERVAL_MIN TELEGRAM_HISTORY_RETENTION_DAYS
-    TELEGRAM_REPORT_DETAIL CUSTOMER_LANGUAGE AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
+    TELEGRAM_REPORT_DETAIL CUSTOMER_LANGUAGE REMIND_ENABLED AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
     QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP LOCKDOWN_MODE
     PORT_POOL_PORTS QOS_LIMIT_MBPS QOS_UNIT LOCKDOWN_PREV COVER_PREV_MASK
     HAPPY_HOURS_WINDOW REPLICATION_ENABLED REPLICATION_ROLE
@@ -1196,6 +1197,7 @@ TELEGRAM_HISTORY_INTERVAL_MIN='${TELEGRAM_HISTORY_INTERVAL_MIN}'
 TELEGRAM_HISTORY_RETENTION_DAYS='${TELEGRAM_HISTORY_RETENTION_DAYS}'
 TELEGRAM_REPORT_DETAIL='${TELEGRAM_REPORT_DETAIL}'
 CUSTOMER_LANGUAGE='${CUSTOMER_LANGUAGE}'
+REMIND_ENABLED='${REMIND_ENABLED}'
 
 # Auto-Update
 AUTO_UPDATE_ENABLED='${AUTO_UPDATE_ENABLED}'
@@ -1364,6 +1366,7 @@ _normalise_settings() {
     done
     [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
     case "$CUSTOMER_LANGUAGE" in en | fa | ru) ;; *) CUSTOMER_LANGUAGE="en" ;; esac
+    [ "$REMIND_ENABLED" = true ] || REMIND_ENABLED="false"
 
     # Replication validation
     [[ "$REPLICATION_ROLE" =~ ^(standalone|master|slave)$ ]] || REPLICATION_ROLE="standalone"
@@ -7916,7 +7919,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal language webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal language remind webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -8027,6 +8030,9 @@ _mtproxymax_completion() {
             ;;
         language)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "en fa ru" -- "${cur}") )
+            ;;
+        remind)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
             ;;
         webui)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "start stop status token" -- "${cur}") )
@@ -11980,7 +11986,7 @@ run_cert_check() {
 _CLONE_SKIP_KEYS=" CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 REPLICATION_ENABLED REPLICATION_ROLE
  REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER REPLICATION_DELETE_EXTRA
  REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG
- TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND "
+ TELEGRAM_ENABLED REMIND_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND "
 # Settings that give access to an account
 _CLONE_SECRET_KEYS=" TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DDNS_CF_TOKEN DDNS_CF_ZONE_ID DDNS_RECORD_NAME "
 
@@ -16202,6 +16208,39 @@ _customer_table() {
         en='ℹ️ You can choose the language in a private chat with the bot.'
         fa='ℹ️ زبان را در گفت‌وگوی خصوصی با ربات انتخاب کنید.'
         ru='ℹ️ Язык можно выбрать в личном чате с ботом.' ;;
+    # Reminders: one title, then the details, then how to renew
+    rem_data)
+        en='📊 *You have used {percent}% of your data.*'
+        fa='📊 *شما {percent}% از حجم خود را مصرف کرده‌اید.*'
+        ru='📊 *Вы израсходовали {percent}% трафика.*' ;;
+    rem_days)
+        en='⏳ *Your proxy access ends soon.*'
+        fa='⏳ *اعتبار پروکسی شما به‌زودی تمام می‌شود.*'
+        ru='⏳ *Срок действия вашего прокси скоро закончится.*' ;;
+    rem_day)
+        en='⏳ *Your proxy access ends in less than 24 hours.*'
+        fa='⏳ *اعتبار پروکسی شما تا کمتر از 24 ساعت دیگر تمام می‌شود.*'
+        ru='⏳ *Срок действия вашего прокси закончится менее чем через 24 часа.*' ;;
+    rem_end_date)
+        en='🔴 *Your proxy access has expired and is now off.*'
+        fa='🔴 *اعتبار پروکسی شما تمام شده و دسترسی شما قطع است.*'
+        ru='🔴 *Срок действия вашего прокси закончился, доступ отключён.*' ;;
+    rem_end_data)
+        en='🔴 *Your data is used up and your proxy access is now off.*'
+        fa='🔴 *حجم شما تمام شده و دسترسی شما قطع است.*'
+        ru='🔴 *Ваш трафик израсходован, доступ отключён.*' ;;
+    rem_details)
+        en='\n\n📊 Data used: {used} / {quota}\n📅 Valid until: {expires}'
+        fa='\n\n📊 حجم مصرفی: {used} / {quota}\n📅 پایان اعتبار: {ltr}{expires}{/ltr}'
+        ru='\n\n📊 Использовано: {used} / {quota}\n📅 Срок действия: {expires}' ;;
+    rem_left)
+        en='\n🗓 Days left: {days}'
+        fa='\n🗓 روزهای باقی‌مانده: {days}'
+        ru='\n🗓 Осталось дней: {days}' ;;
+    rem_renew)
+        en='\n\n🔁 To renew, send a new code: /redeem <code>\n💬 Questions: /support <message>'
+        fa='\n\n🔁 برای تمدید، کد جدید خود را بفرستید:\n{ltr}/redeem <کد>{/ltr}\n💬 اگر سؤالی دارید:\n{ltr}/support <پیام>{/ltr}'
+        ru='\n\n🔁 Чтобы продлить, отправьте новый код: /redeem <код>\n💬 Вопросы: /support <сообщение>' ;;
     # The portal
     p_tab) en='MTProxyMax Access Portal' fa='پنل کاربری MTProxyMax' ru='Личный кабинет MTProxyMax' ;;
     p_title) en='Access Portal' fa='پنل کاربری' ru='Личный кабинет' ;;
@@ -18985,6 +19024,265 @@ telegram_clear_commands() {
     return 0
 }
 
+# ── Reminders for customers ─────────────────────────────────
+# The bot writes to a customer whose account was made with /redeem in a private chat (label
+# tg_<chat id>): at 80% and 95% of the quota, 3 days and 1 day before the end, and when the
+# access ended. Off by default. What every customer knows is in relay_stats/.reminders:
+#   #<time of the last check>|<time of the last message>|<number of messages>
+#   label|quota step|expiry step|ended|blocked|quota|expiry date
+# Steps: quota 1 = 80%, 2 = 95%; expiry 1 = 3 days, 2 = 1 day. A new row is only noted, so
+# nobody gets old news after the start, a renewal or a change of the limits.
+_REMINDERS_FILE="${STATS_DIR}/.reminders"
+_REMIND_MAX=100         # Messages in one check; the others follow in the next one
+_REMIND_STALE=172800    # After such a long pause everything is only noted
+
+# Step and percent for usage $1 of quota $2, $3 percent added. Sets _STEP and _PCT.
+_remind_quota_step() {
+    _STEP=0 _PCT=0
+    [ "$2" -gt 0 ] || return 0
+    if [ "$1" -ge "$2" ]; then _PCT=100
+    elif [ "$2" -ge 1000000 ]; then _PCT=$(($1 / ($2 / 100)))
+    else _PCT=$(($1 * 100 / $2)); fi
+    [ "$_PCT" -le 100 ] || _PCT=100
+    if [ "$((_PCT + ${3:-0}))" -ge 95 ]; then _STEP=2
+    elif [ "$((_PCT + ${3:-0}))" -ge 80 ]; then _STEP=1; fi
+}
+
+# Write the state (_rows, _r_last, _r_count) of the caller. $1: also when only the time is new
+_remind_save() {
+    local _l _text=""
+    for _l in "${!_rows[@]}"; do _text+="${_l}|${_rows[$_l]}"$'\n'; done
+    if [ "${1:-}" != now ] && [ "$_text" = "$_r_saved" ] && [ $((_now - _r_check)) -lt 3600 ]; then return 0; fi
+    _replace_file_checked "$_REMINDERS_FILE" "#${_now}|${_r_last}|${_r_count}"$'\n'"$_text" || return 1
+    _r_check="$_now" _r_saved="$_text"
+}
+
+# One check, started by the background service next to its own work. A message is noted as
+# sent before it is sent: a restart in between can cost a message, but never repeats one.
+# When it surely did not leave this server, or Telegram asks to try later, the note is taken
+# back. A subshell, because of the lock.
+run_reminders() (
+    load_settings
+    [ "${REMIND_ENABLED:-false}" = true ] && [ "${REPLICATION_ROLE:-standalone}" != slave ] || return 0
+    mkdir -p "$STATS_DIR"
+    _take_file_lock "${_REMINDERS_FILE}.lock" "${1:-0}" || return 0
+    local _now _r_check=0 _r_last=0 _r_count=0 _r_saved="" _silent=false _l _row _i
+    local _oq _oe _oend _oblocked _oquota _oexp _q _exp _used _left _quiet _end _kind _new_row
+    local -A _old=() _rows=() _known=()
+    local -a _jobs=()
+    _now=$(date +%s)
+    if [ -f "$_REMINDERS_FILE" ]; then
+        while IFS='|' read -r _l _row || [ -n "$_l" ]; do
+            if [[ "$_l" == \#* ]]; then
+                _r_check="${_l#\#}"
+                IFS='|' read -r _r_last _r_count <<< "$_row"
+            elif [[ "${_l}|${_row}" =~ ^tg_[1-9][0-9]*\|[0-2]\|[0-2]\|[01]\|[01]\|[0-9]{1,19}\|[0-9TZ:.+-]*$ ]]; then
+                _old["$_l"]="$_row"
+                _r_saved+="${_l}|${_row}"$'\n'
+            fi
+        done < "$_REMINDERS_FILE"
+    fi
+    [[ "$_r_check" =~ ^[1-9][0-9]{0,11}$ ]] || _r_check=0
+    [[ "$_r_last" =~ ^[1-9][0-9]{0,11}$ ]] || _r_last=0
+    [[ "$_r_count" =~ ^[1-9][0-9]{0,11}$ ]] || _r_count=0
+    # The first check, a long pause, or the clock was wrong
+    if [ "$_r_check" -gt "$_now" ] || [ $((_now - _r_check)) -gt "$_REMIND_STALE" ]; then _silent=true _r_check=0; fi
+
+    load_secrets
+    _load_limit_state
+    if [ -s "${INSTALL_DIR}/bot_users.txt" ]; then
+        while read -r _l; do [ -z "$_l" ] || _known["$_l"]=1; done < "${INSTALL_DIR}/bot_users.txt"
+    fi
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}"
+        [[ "$_l" =~ ^tg_[1-9][0-9]{0,18}$ ]] || continue
+        _q="${SECRETS_QUOTA[$_i]:-0}" _exp="${SECRETS_EXPIRES[$_i]:-0}"
+        [[ "$_q" =~ ^[0-9]{1,19}$ ]] || _q=0
+        # Somebody whom an admin turned off, or a full shared pool, is not a matter of /redeem
+        _quiet=false
+        if [ "${SECRETS_ENABLED[$_i]}" != true ]; then _why_off "$_i"; [ "$_WHY" != admin ] || _quiet=true; fi
+        _limit_hit "$_i"
+        _used="$_USED" _end=0
+        case "$_HIT" in expiry | quota) _end=1 ;; pool) _quiet=true ;; esac
+        _days_left "$_exp" "$_now"
+        _left=$((_EXPIRY_EPOCH > 0 ? _EXPIRY_EPOCH - _now : 0))
+        local _e=0
+        if [ "$_EXPIRY_EPOCH" -gt 0 ]; then
+            if [ "$_left" -le 86400 ]; then _e=2; elif [ "$_left" -le 259200 ]; then _e=1; fi
+        fi
+        _remind_quota_step "$_used" "$_q"
+        local _qs="$_STEP"
+
+        _kind=""
+        if [ -z "${_old[$_l]:-}" ]; then
+            _rows["$_l"]="${_qs}|${_e}|${_end}|0|${_q}|${_exp}"
+            continue
+        fi
+        IFS='|' read -r _oq _oe _oend _oblocked _oquota _oexp <<< "${_old[$_l]}"
+        # Who writes to the bot again gets reminders again
+        [ -z "${_known["${_l#tg_}"]:-}" ] || _oblocked=0
+        if [ "$_q" != "$_oquota" ]; then _oq="$_qs"
+        elif [ "$_batch_live_ok" = true ] && [ "$_qs" -lt "$_oq" ]; then
+            # Less than before: the usage was reset. A little less can be a gap in the counters.
+            _remind_quota_step "$_used" "$_q" 5
+            [ "$_STEP" -ge "$_oq" ] || _oq="$_STEP"
+        fi
+        if [ "$_exp" != "$_oexp" ]; then _oe="$_e"; fi
+        # On again. While the engine is down the usage is only a lower bound.
+        if [ "$_end" = 0 ] && [ "${SECRETS_ENABLED[$_i]}" = true ] && [ "$_batch_live_ok" = true ]; then _oend=0; fi
+
+        if [ "$_end" = 1 ]; then
+            if [ "$_oend" = 0 ]; then
+                _kind="end_data"
+                [ "$_HIT" != expiry ] || { _kind="end_date"; [ "$_left" -ge "-${_REMIND_STALE}" ] || _kind=""; }
+            fi
+        elif [ "$_e" -gt "$_oe" ]; then
+            if [ "$_e" = 2 ]; then _kind="day"; else _kind="days"; fi
+        elif [ "$_qs" -gt "$_oq" ]; then _kind="data"
+        fi
+        if [ "$_silent" = true ] || [ "$_quiet" = true ] || [ "$_oblocked" = 1 ]; then _kind=""; fi
+        # Every message has both the usage and the date, so it settles both
+        _new_row="$((_qs > _oq ? _qs : _oq))|$((_e > _oe ? _e : _oe))|$((_end | _oend))|${_oblocked}|${_q}|${_exp}"
+        if [ -n "$_kind" ]; then
+            _rows["$_l"]="${_oq}|${_oe}|${_oend}|${_oblocked}|${_q}|${_exp}"
+            _remind_quota_step "$_used" "$_q"
+            _jobs+=("${_l}|${_kind}|${_PCT}|${_used}|${_left}|${_new_row}")
+        else
+            _rows["$_l"]="$_new_row"
+        fi
+    done
+    _remind_save || return 1
+    [ "${#_jobs[@]}" -gt 0 ] && [ "${TELEGRAM_ENABLED:-false}" = true ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
+    _remind_send "${_jobs[@]}"
+)
+
+# The part of run_reminders that sends: "label|kind|percent|used|seconds left|new row" ...
+_remind_send() {
+    local _job _kind _pct _used _left _new _was _text _used_h _quota_h _date _sent=0 _n=0 _users _why _go
+    # Without an answer nothing is noted, and the next check tries again
+    _tg_api_post getMe '{}' || return 0
+    for _job; do
+        [ "$_n" -lt "$_REMIND_MAX" ] || break
+        IFS='|' read -r _l _kind _pct _used _left _new <<< "$_job"
+        IFS='|' read -r _ _ _ _ _q _exp <<< "$_new"
+        [ "$_n" -eq 0 ] || sleep 1
+        # Turned off, renewed or removed while the others got their message
+        grep -c "^REMIND_ENABLED='true'" "$SETTINGS_FILE" >/dev/null 2>&1 || break
+        [ "$(_get_row "$SECRETS_FILE" "$_l" | cut -d'|' -f7,8)" = "${_q}|${_exp}" ] || continue
+        _n=$((_n + 1))
+        _customer_language "${_l#tg_}"
+        _format_bytes_to _used_h "$_used"; _customer_size "$_used_h"; _used_h="$_CV"
+        if [ "$_q" -gt 0 ]; then _format_bytes_to _quota_h "$_q"; _customer_size "$_quota_h"; _quota_h="$_CV"
+        else _ct unlimited; _quota_h="$_CT"; fi
+        _customer_date "$_exp"; _date="$_CV"
+        _ct "rem_${_kind}" percent "$_pct"; _text="$_CT"
+        _ct rem_details used "$_used_h" quota "$_quota_h" expires "$_date"; _text+="$_CT"
+        if [ "$_left" -gt 0 ]; then _ct rem_left days "$(((_left + 86399) / 86400))"; _text+="$_CT"; fi
+        _ct rem_renew; _text+="$_CT"
+
+        _was="${_rows[$_l]}" _now=$(date +%s)
+        _rows["$_l"]="$_new"
+        _remind_save now || break
+        _TG_CURL=0 _go=true
+        if tg_send_to "${_l#tg_}" "$_text"; then
+            _sent=$((_sent + 1)) _r_last="$_now" _r_count=$((_r_count + 1))
+            continue
+        fi
+        _why=keep
+        case "$_TG_ANSWER" in
+        *'"error_code":403'* | *'chat not found'*) _why=blocked ;;
+        *'"error_code":429'* | *'"error_code":5'[0-9][0-9]* | *'"error_code":401'* | *'"error_code":404'*) _why=later ;;
+        "") case "$_TG_CURL" in 5 | 6 | 7 | 35) _why=later ;; *) _go=false ;; esac ;;
+        *'"ok":false'*) ;;
+        *) _why=later ;;
+        esac
+        case "$_why" in
+        later) _rows["$_l"]="$_was"; _go=false ;;
+        blocked)
+            # As after a broadcast: off the list until this chat writes again
+            IFS='|' read -r _oq _oe _oend _ _q _exp <<< "$_new"
+            _rows["$_l"]="${_oq}|${_oe}|${_oend}|1|${_q}|${_exp}"
+            if grep -cxF -- "${_l#tg_}" "${INSTALL_DIR}/bot_users.txt" >/dev/null 2>&1; then
+                _users=$(grep -vxF -- "${_l#tg_}" "${INSTALL_DIR}/bot_users.txt") || true
+                _replace_file_checked "${INSTALL_DIR}/bot_users.txt" "${_users}${_users:+$'\n'}" || true
+            fi ;;
+        esac
+        [ "$_go" = true ] || break
+    done
+    [ "$_n" -eq 0 ] || _remind_save now || true
+    [ "$_sent" -eq 0 ] || audit_log "reminders sent to customers: ${_sent}"
+}
+
+_remind_status() {
+    local _on _users _blocked=0 _head="" _last _count
+    _users=$(grep -c '^tg_[1-9][0-9]*|' "$SECRETS_FILE" 2>/dev/null) || _users=0
+    if [ "${REMIND_ENABLED:-false}" = true ]; then _on="${GREEN}ON${NC}"; else _on="${YELLOW}OFF${NC}"; fi
+    echo -e "  ${BOLD}Reminders for customers:${NC} ${_on}"
+    echo -e "  ${DIM}The bot writes to customers who used /redeem in a private chat: at 80% and 95% of their data,${NC}"
+    echo -e "  ${DIM}3 days and 1 day before the end, and when their access ended.${NC}"
+    echo -e "  Customers with such an account: ${_users}"
+    if [ "${REMIND_ENABLED:-false}" = true ]; then
+        if [ -f "$_REMINDERS_FILE" ]; then
+            _blocked=$(awk -F'|' '$5 == 1 { n++ } END { print n + 0 }' "$_REMINDERS_FILE") || _blocked=0
+            read -r _head < "$_REMINDERS_FILE" || true
+        fi
+        IFS='|' read -r _ _last _count <<< "$_head"
+        if [[ "$_last" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            echo -e "  Messages sent: ${_count}, the last one $(_utc_from_epoch "$_last" '+%Y-%m-%d %H:%M UTC')"
+        else
+            echo -e "  Messages sent: none yet"
+        fi
+        [ "$_blocked" = 0 ] || echo -e "  Blocked the bot (no reminders until they write to it again): ${_blocked}"
+        if [ "${REPLICATION_ROLE:-standalone}" = slave ]; then
+            log_warn "This server is a replication slave, so it sends none. The master does that for its own bot."
+        elif [ "${TELEGRAM_ENABLED:-false}" != true ] || [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            log_warn "The Telegram bot is off, so nothing is sent: mtproxymax telegram setup"
+        fi
+    fi
+    echo -e "  ${DIM}Usage: mtproxymax remind on|off|status${NC}"
+}
+
+# mtproxymax remind on|off|status
+run_remind() {
+    local _users
+    load_settings
+    [ "$#" -le 1 ] || { log_error "Usage: mtproxymax remind on|off|status"; return 1; }
+    case "${1:-status}" in
+    on | enable)
+        check_root
+        if [ "${REPLICATION_ROLE:-standalone}" = slave ]; then
+            log_error "This server is a replication slave: the users belong to its master. Turn the reminders on there."
+            return 1
+        fi
+        if [ "${REMIND_ENABLED:-false}" = true ]; then log_info "Reminders for customers are on already"; return 0; fi
+        # Start from the state of this moment, also when they were on some time ago
+        mkdir -p "$STATS_DIR"
+        _take_file_lock "${_REMINDERS_FILE}.lock" 30 || { log_error "The last reminders are still being sent. Try again in a minute."; return 1; }
+        rm -f "$_REMINDERS_FILE"
+        _release_file_lock "$_LOCK_FD"
+        REMIND_ENABLED=true
+        save_settings || return 1
+        run_reminders 15 || log_warn "The present state could not be noted (is the disk full?). The background service tries it again."
+        audit_log "reminders for customers: on"
+        _users=$(grep -c '^tg_[1-9][0-9]*|' "$SECRETS_FILE" 2>/dev/null) || _users=0
+        log_success "Reminders for customers are on (${_users} customer(s) with an account from /redeem)"
+        log_info "Nobody gets a message about what happened before now"
+        [ "${TELEGRAM_ENABLED:-false}" = true ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] ||
+            log_warn "The Telegram bot is off, so nothing is sent: mtproxymax telegram setup"
+        ;;
+    off | disable)
+        check_root
+        REMIND_ENABLED=false
+        save_settings || return 1
+        rm -f "$_REMINDERS_FILE"
+        audit_log "reminders for customers: off"
+        log_success "Reminders for customers are off"
+        ;;
+    status) _remind_status ;;
+    *) log_error "Usage: mtproxymax remind on|off|status"; return 1 ;;
+    esac
+}
+
 # Inspect and maintain the rolling traffic history written by the bot daemon.
 #
 # The daemon owns the format; the manager only counts rows and prunes, so the
@@ -19450,7 +19748,7 @@ load_tg_settings() {
                 TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
-                CUSTOMER_LANGUAGE|\
+                CUSTOMER_LANGUAGE|REMIND_ENABLED|\
                 LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|DDNS_ENABLED|DDNS_RECORD_NAME)
                     printf -v "$key" '%s' "$val" ;;
             esac
@@ -23921,6 +24219,11 @@ while true; do
         # which would otherwise use the old totals and turn the user off again.
         [ ! -s "${INSTALL_DIR}/relay_stats/.traffic_reset_pending" ] || save_traffic
 
+        # Reminders for customers, next to this loop: it does not wait for them
+        if [ "${REMIND_ENABLED:-false}" = true ] && [ "$TELEGRAM_ENABLED" = true ]; then
+            { exec 7>&-; "${INSTALL_DIR}/mtproxymax" _remind-customers; } </dev/null &>/dev/null &
+        fi
+
         # Secret expiry warnings
         if [ "$_alerts" = "true" ]; then
             # One alert each at 7 days, 3 days and 24 hours before the end, and one after
@@ -26688,6 +26991,7 @@ show_cli_help() {
     echo -e "    ${GREEN}admin list${NC}                     List role-based Telegram admins"
     echo -e "    ${GREEN}portal${NC} [enable|disable|port|generate|serve|stop|status] Manage Self-Service HTML Dashboard"
     echo -e "    ${GREEN}language${NC} [en|fa|ru]            Default language of the portal and of the bot for customers"
+    echo -e "    ${GREEN}remind${NC} [on|off|status]         Bot reminders to customers: 80/95% of the data, 3 days, 1 day, end"
     echo -e "    ${GREEN}webui${NC}  [start|stop|status|token [--rotate]] Manage Token-Protected Admin Web UI"
     echo -e "    ${GREEN}scanner-shield${NC} [enable|disable|update|status] Automated Shodan/Censys Threat Scanner Shield"
     echo ""
@@ -28710,6 +29014,8 @@ cli_main() {
             ;;
 
         language) run_language "$@" ;;
+        remind) run_remind "$@" ;;
+        _remind-customers) run_reminders ;; # internal: the bot service runs this
 
         _run-portal) load_settings; _portal_run ;; # internal: the services run these
         _run-webui) load_settings; _webui_run ;;
@@ -31307,6 +31613,7 @@ show_telegram_menu() {
         echo -e "  ${DIM}[7]${NC} Change report interval (${TELEGRAM_INTERVAL}h)"
         echo -e "  ${DIM}[8]${NC} Change server label (${TELEGRAM_SERVER_LABEL})"
         echo -e "  ${DIM}[9]${NC} Language for customers (${CUSTOMER_LANGUAGE})"
+        echo -e "  ${DIM}[10]${NC} Toggle reminders for customers (${REMIND_ENABLED})"
         echo -e "  ${DIM}[0]${NC} Back"
 
         local choice
@@ -31380,6 +31687,17 @@ show_telegram_menu() {
                 press_any_key
                 ;;
             9) _ask_customer_language ;;
+            10)
+                if [ "$REMIND_ENABLED" = true ]; then
+                    run_remind off || true
+                else
+                    _remind_status
+                    echo -en "  ${BOLD}Send these messages to customers? [y/N]:${NC} "
+                    local yn; read -r yn || { _prompt_cancelled; continue; }
+                    if [[ "$yn" =~ ^[yY] ]]; then run_remind on || true; else log_info "Reminders stay off"; fi
+                fi
+                press_any_key
+                ;;
             0|"") return ;;
             *) ;;
         esac

@@ -405,6 +405,12 @@ If users report sudden connection drops or severe DPI throttling during internet
   - Redeeming another code renews the account: the days are added to the days left, unused quota is kept on top of the new quota, and usage starts at 0. Unlimited or never-expiring plans stay so, and the larger device limits win. After the expiry date the account gets exactly what the new code offers. An account that you turned off yourself is not renewed.
   - `voucher revoke` works only on unused codes. To cut off a redeemed one, disable its user.
   - A used code never makes a second account, also when its account was removed, purged or archived. Only for a code that an old version marked as used without making the account: `mtproxymax voucher redeem <code> <label> --recreate` on the server.
+- **Customer Reminders (`mtproxymax remind [on|off|status]`), off by default:** the bot writes to customers who made their account with `/redeem` in a private chat (users with the name `tg_<chat id>`).
+  - One message each at 80% and 95% of the data, 3 days and 1 day before the end, and when the access ended, with usage, date, days left and how to renew, in the language of the customer.
+  - Checked every 5 minutes, sent at about one per second and at most 100 per check. Turning it on sends nothing about the past: the present state is noted first. After more than two days without a check, everything is only noted again.
+  - A renewal, another quota or a traffic reset starts the steps again. A customer who blocked the bot gets nothing more until they write to it again.
+  - No message for users whom you turned off yourself, for a full shared pool, and for renamed users. A reminder is noted before it is sent, so a power cut or a lost connection in that second can cost one message but never repeats one.
+  - A replication slave sends none. Your own admin alerts are not changed by this.
 - **Role-Based Access Control (`mtproxymax admin [add|remove|list]`):** Multi-tier administrative access governance for your Telegram management bot.
   - Configures role hierarchies stored in `${INSTALL_DIR}/admins.conf`:
     - **`superadmin`**: Full access to all administrative commands, including destructive engine restarts (`/mp_restart`), emergency lockdowns (`/mp_lockdown`), bot removals (`/mp_remove`), and self-updates (`/mp_update`).
@@ -1662,6 +1668,7 @@ mtproxymax admin remove <chat_id>           # Remove role-based Telegram admin
 mtproxymax admin list                       # List configured Telegram admins
 mtproxymax portal [enable|disable|port|generate|serve|stop|status] # Manage Self-Service Portal v2
 mtproxymax language [en|fa|ru]              # Default language for customers (portal and bot)
+mtproxymax remind [on|off|status]           # Bot reminders to customers about data and expiry (off by default)
 mtproxymax webui [start|stop|status|token]  # Manage Token-Protected Admin Web UI
 mtproxymax scanner-shield [enable|disable|update|status]  # Block known scanner networks
 mtproxymax fleet [status|collect|nodes]     # State of the slave servers (nodes: one line each, for scripts)
