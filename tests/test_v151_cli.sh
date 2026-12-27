@@ -135,16 +135,16 @@ wrong=""
 for args in "client_handshake 0" "tg_connect 0" "listen_backlog 0" "listen_backlog 2147483648" \
     "max_connections 4294967296" "accept_permit_timeout_ms 60001" "fake_cert_len 100" \
     "direct_relay_buffer_budget_max_bytes 4096" "direct_relay_buffer_budget_max_bytes 16777217" \
-    "syn_limit 5" "conntrack_control maybe"; do
+    "syn_limit 5" "conntrack_control true" "conntrack_control false"; do
     # shellcheck disable=SC2086
     [ "$(rc tune set $args)" != 0 ] || wrong+="; $args"
 done
-check "values that the engine refuses are refused" "" "$wrong"
+check "values that the engine refuses or ignores are refused" "" "$wrong"
 section_of() { awk -v k="$1" '/^\[/ { s = $0 } $1 == k { print s, $0 }' "$CONFIG_DIR/config.toml"; }
 printf 'conntrack_control|false\ntg_connect|7\nclient_handshake|0\n' > "$_TUNE_FILE"
 load_settings; quiet generate_telemt_config
-check "conntrack control is in the section that the engine reads" \
-    "[server.conntrack_control] inline_conntrack_control = false" "$(section_of inline_conntrack_control)"
+check "a stored conntrack control, which the engine cannot use, stays out of the config" "" \
+    "$(section_of conntrack_control)$(section_of inline_conntrack_control)"
 check "tg_connect is in the section that the engine reads" "[general] tg_connect = 7" "$(section_of tg_connect)"
 check "a bad stored value does not reach the engine" 0 "$(grep -c '^client_handshake = 0$' "$CONFIG_DIR/config.toml")"
 rm -f "$_TUNE_FILE"

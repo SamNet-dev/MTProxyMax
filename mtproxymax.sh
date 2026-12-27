@@ -348,7 +348,7 @@ read_choice() {
     [ -n "$default" ] && echo -en " [${default}]" >&2
     echo -en ": " >&2
     local choice
-    read -r choice
+    read -r choice || choice=""
     [ -z "$choice" ] && choice="$default"
     echo "$choice"
 }
@@ -1247,6 +1247,12 @@ _normalise_settings() {
     # Post-load validation for numeric & boolean fields (reject leading zeros for TOML)
     [[ "$PROXY_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
     [[ "$PROXY_METRICS_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
+    # The settings menu of older versions stored "host:port" as the host
+    if [[ "${MASKING_HOST:-}" =~ ^([A-Za-z0-9_.-]+):([0-9]+)$ ]]; then
+        MASKING_HOST="${BASH_REMATCH[1]}"
+        [ "${MASKING_PORT:-443}" != 443 ] || MASKING_PORT="${BASH_REMATCH[2]}"
+        COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT}"
+    fi
     [[ "$MASKING_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
     [[ "$PORTAL_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
     [[ "$WEBUI_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
@@ -2203,7 +2209,6 @@ TOML_EOF
             _tune_value_ok "$_tp" "$_tv" ||
                 { log_warn "Tuning '${_tp} = ${_tv}' is ignored: the engine does not start with it (${_TUNE_HINT})"; continue; }
             IFS=':' read -r _ _tsec _ <<< "$_tentry"
-            [ "$_tp" != conntrack_control ] || { _tsec="server.conntrack_control"; _tp="inline_conntrack_control"; }
             local _tv_out
             if _valid_uint_limit "$_tv" 9223372036854775807; then
                 _tv_out="$_VALID_VALUE"
@@ -3589,7 +3594,7 @@ secret_remove() {
             echo -e "  ${YELLOW}Remove secret '${label}'? Users with this key will be disconnected.${NC}"
             echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
             local confirm
-            read -r confirm
+            read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
             [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 0; }
         fi
     fi
@@ -3701,7 +3706,7 @@ secret_remove_batch() {
         echo -e "  ${DIM}Labels: ${labels[*]}${NC}"
         echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
         local confirm
-        read -r confirm
+        read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
         [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 0; }
     fi
 
@@ -5419,7 +5424,7 @@ secret_purge_disabled() {
             echo -e "  ${DIM}${to_purge[*]}${NC}"
             echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
             local confirm=""
-            read -r confirm || true
+            read -r confirm || confirm=""
             [ "$confirm" = "yes" ] || { log_info "Cancelled"; return 0; }
         fi
         local l count=0 _names="" _REMOVE_KEEPS_DATA=true
@@ -5558,10 +5563,12 @@ show_config() {
 
 # One-line scriptable uptime output
 show_uptime_oneliner() {
-    if ! is_proxy_running; then
-        echo "stopped"
-        return
-    fi
+    local state; state=$(proxy_state)
+    case "$state" in
+        running) ;;
+        restarting) echo "crash loop"; return ;;
+        *) echo "$state"; return ;;
+    esac
     local up_secs; up_secs=$(get_proxy_uptime 2>/dev/null) || up_secs=0
     local t_in t_out conns
     read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats 2>/dev/null)" || true
@@ -6700,8 +6707,8 @@ show_server_info() {
     echo ""
 
     # Services
-    local proxy_status="stopped"
-    is_proxy_running && proxy_status="running"
+    local proxy_status; proxy_status=$(proxy_state)
+    [ "$proxy_status" != restarting ] || proxy_status="crash loop"
     local bot_status="disabled"
     [ "${TELEGRAM_ENABLED:-false}" = "true" ] && bot_status="enabled"
     local repl_role="${REPLICATION_ROLE:-standalone}"
@@ -7051,7 +7058,7 @@ secret_rotate_all() {
 
     if [ -t 0 ]; then
         echo -en "  ${YELLOW}This will rotate ALL ${#SECRETS_LABELS[@]} secret(s). Existing links will stop working. Type 'yes' to confirm:${NC} "
-        local confirm; read -r confirm
+        local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
         [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 0; }
     fi
 
@@ -7107,7 +7114,6 @@ _TUNE_WHITELIST=(
     "middle_proxy_nat_probe:general:^(true|false)$"
     "log_level:general:^(debug|verbose|normal|silent)$"
     "direct_relay_buffer_budget_max_bytes:general:^[0-9]+$"
-    "conntrack_control:server:^(true|false)$"
     "mask_relay_timeout_ms:censorship:^[0-9]+$"
     "mask_relay_idle_timeout_ms:censorship:^[0-9]+$"
 )
@@ -7162,7 +7168,7 @@ tune_list_params() {
         while IFS='|' read -r p v; do
             [ -z "$p" ] && continue
             if ! _tune_lookup "$p" >/dev/null; then
-                echo -e "    ${p} = ${v}  ${YELLOW}(no effect: the engine has no such setting)${NC}"
+                echo -e "    ${p} = ${v}  ${YELLOW}(no effect: the engine does not use it)${NC}"
             elif ! _tune_value_ok "$p" "$v"; then
                 echo -e "    ${p} = ${v}  ${YELLOW}(ignored: ${_TUNE_HINT})${NC}"
             else
@@ -7182,6 +7188,9 @@ tune_set() {
     case "$param" in
         syn_per_sec|syn_burst|syn_tarpit_secs|synlimit|cidr_mask_ipv4|cidr_mask_ipv6|CidrRateLimitKey)
             log_error "The engine has no setting '${param}'. To limit new connections per address: mtproxymax syn-shield on"
+            return 1 ;;
+        conntrack_control)
+            log_error "'${param}' would do nothing: the engine needs the NET_ADMIN right for it, which its container does not have"
             return 1 ;;
     esac
     local entry; entry=$(_tune_lookup "$param") || { log_error "Unknown param '${param}'. Run: mtproxymax tune list"; return 1; }
@@ -7241,6 +7250,10 @@ tune_clear() {
     local param="$1"
     [ -z "$param" ] && { log_error "Usage: mtproxymax tune clear <param|all>"; return 1; }
     [ ! -f "$_TUNE_FILE" ] && { log_info "No tunings set"; return 0; }
+    if [ "$param" != all ] && ! awk -F'|' -v p="$param" '$1 == p { f = 1 } END { exit !f }' "$_TUNE_FILE"; then
+        log_error "'${param}' is not set. See: mtproxymax tune get"
+        return 1
+    fi
 
     ! _refuse_on_slave tunings.conf || return 1
     if ! confirm_settings_restart "clearing engine tune '${param}'"; then
@@ -7269,7 +7282,7 @@ tune_get() {
         done < "$_TUNE_FILE"
         echo ""
     else
-        local v; v=$(awk -F'|' -v u="$param" '$1==u{print $2; exit}' "$_TUNE_FILE" 2>/dev/null)
+        local v; v=$(awk -F'|' -v u="$param" '$1==u{print $2; exit}' "$_TUNE_FILE" 2>/dev/null) || v=""
         [ -n "$v" ] && echo "  ${param} = ${v}" || echo -e "  ${DIM}${param}: not set${NC}"
     fi
 }
@@ -7658,19 +7671,11 @@ run_digest() {
     draw_header "EXECUTIVE DIGEST"
     echo ""
 
-    local _running=false _pstatus="stopped" uptime_str="—"
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${CONTAINER_NAME}$" >/dev/null; then
-        _running=true
-        _pstatus="running"
-        local started_at
-        started_at=$(docker inspect --format '{{.State.StartedAt}}' "$CONTAINER_NAME" 2>/dev/null)
-        local start_epoch=$(_iso_to_epoch "$started_at")
-        local up_secs=$(( $(date +%s) - start_epoch ))
-        uptime_str=$(format_duration "$up_secs")
-    fi
-
+    local _pstatus uptime_str="—"
     local traffic_in=0 traffic_out=0 connections=0
-    if [ "$_running" = "true" ]; then
+    _pstatus=$(proxy_state)
+    if [ "$_pstatus" != stopped ]; then
+        uptime_str=$(format_duration "$(get_proxy_uptime)")
         read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats)"
     fi
 
@@ -8342,6 +8347,7 @@ run_dpi_inspect() {
 # ── Cover Domain Watchdog & Auto-Rotator ──
 run_cover_watchdog() {
     local action="${1:-test}"
+    load_settings
     case "$action" in
         test)
             echo ""
@@ -8364,6 +8370,7 @@ run_cover_watchdog() {
                 log_info "No cover domains configured."
                 return 0
             fi
+            local _online=0
             for _d in "${domains[@]}"; do
                 printf "  %-26s  " "${_d}"
                 local time_s code
@@ -8372,15 +8379,16 @@ run_cover_watchdog() {
                     local time_ms
                     time_ms=$(awk -v t="$time_s" 'BEGIN { printf "%.1f", t * 1000 }')
                     echo -e "${GREEN}ONLINE (${time_ms} ms | HTTP ${code})${NC}"
+                    _online=$((_online + 1))
                 else
                     echo -e "${RED}TIMEOUT / BLOCKED${NC}"
                 fi
             done
             echo ""
+            [ "$_online" -gt 0 ] || { log_error "No cover domain answers"; return 1; }
             ;;
         auto)
             check_root
-            load_settings
             load_secrets
             [ -z "${PROXY_DOMAIN:-}" ] && return 0
             local primary="${PROXY_DOMAIN%%,*}"
@@ -8407,10 +8415,13 @@ run_cover_watchdog() {
                         PROXY_DOMAIN="$new_pool"
                         sync_domain_cert_len "true" "false" || true
                         apply_engine_settings "Swapped primary cover domain to healthy backup: ${_cand}" || return 1
-                        break
+                        return 0
                     fi
                 done
+                log_error "No other domain in the pool answers. Nothing was changed."
+                return 1
             fi
+            log_success "The first cover domain '${primary}' answers. Nothing to change."
             ;;
         *)
             log_error "Usage: mtproxymax cover-watchdog [test|auto]"
@@ -9636,7 +9647,7 @@ run_traffic_reset_global() {
         echo -e "Per-secret traffic and quotas will NOT be affected."
         echo -e "${DIM}Tip: To reset per-user traffic counters, run: mtproxymax traffic reset-users (or reset-all)${NC}"
         echo -n -e "Are you sure you want to proceed? (y/N) "
-        read -r confirm
+        read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
         [[ "${confirm,,}" =~ ^y ]] || { log_error "Aborted."; return 0; }
     fi
     
@@ -9689,7 +9700,7 @@ run_traffic_reset_all() {
     if [ "$force" != "--force" ] && [ "$force" != "-y" ]; then
         echo -e "This will permanently reset BOTH server-wide and all per-user traffic counters."
         echo -n -e "Are you sure you want to proceed? (y/N) "
-        read -r confirm
+        read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
         [[ "${confirm,,}" =~ ^y ]] || { log_error "Aborted."; return 0; }
     fi
 
@@ -10267,6 +10278,20 @@ run_ip_score() {
 
 # ── Suite 4: Enterprise DevOps & Autonomous Resilience Suite ───────────────────
 
+# Post text $2 (already escaped for JSON) to webhook $1. Prints the HTTP status, 000 when
+# nothing answered.
+_webhook_post() {
+    local body="{\"text\": \"$2\", \"content\": \"$2\"}"
+    if [[ "$1" =~ discord\.com|discordapp\.com ]]; then
+        body="{\"content\": \"$2\"}"
+    elif [[ "$1" =~ slack\.com ]]; then
+        body="{\"text\": \"$2\"}"
+    elif [[ "$1" =~ dingtalk\.com ]]; then
+        body="{\"msgtype\": \"text\", \"text\": {\"content\": \"$2\"}}"
+    fi
+    curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" -d "$body" "$1" 2>/dev/null
+}
+
 webhook_send() {
     local msg="$1"
     local wh_file="${INSTALL_DIR}/webhooks.conf"
@@ -10281,15 +10306,7 @@ webhook_send() {
 
     while read -r url; do
         [[ "$url" =~ ^https?:// ]] || continue
-        if [[ "$url" =~ discord\.com|discordapp\.com ]]; then
-            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"content\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
-        elif [[ "$url" =~ slack\.com|hooks\.slack\.com ]]; then
-            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"text\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
-        elif [[ "$url" =~ dingtalk\.com ]]; then
-            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"msgtype\": \"text\", \"text\": {\"content\": \"${clean_msg}\"}}" "$url" >/dev/null 2>&1 &
-        else
-            curl -s --max-time 5 -X POST -H "Content-Type: application/json" -d "{\"text\": \"${clean_msg}\", \"content\": \"${clean_msg}\"}" "$url" >/dev/null 2>&1 &
-        fi
+        _webhook_post "$url" "$clean_msg" >/dev/null 2>&1 &
     done < "$wh_file"
 }
 
@@ -10345,17 +10362,30 @@ run_webhooks() {
             ! _refuse_on_slave webhooks.conf || return 1
             local url="${2:-}"
             [ -z "$url" ] && { log_error "Usage: mtproxymax webhook remove <url>"; return 1; }
-            grep -v -Fx "$url" "$wh_file" > "${wh_file}.tmp" 2>/dev/null || true
-            mv "${wh_file}.tmp" "$wh_file" && chmod 600 "$wh_file"
+            grep -c -Fx -- "$url" "$wh_file" >/dev/null 2>&1 || { log_error "This URL is not registered. Nothing was removed. See the URLs in: ${wh_file}"; return 1; }
+            local left; left=$(grep -v -Fx -- "$url" "$wh_file") || left=""
+            _replace_file_checked "$wh_file" "${left}${left:+$'\n'}" || { log_error "Could not write ${wh_file}. Nothing was removed."; return 1; }
             log_success "Removed webhook endpoint."
             ;;
         list)
             run_webhooks status
             ;;
         test)
-            log_info "Dispatching test notification to all registered webhooks..."
-            webhook_send "🚨 MTProxyMax Test Notification: Enterprise Webhook Dispatcher is operational!"
-            log_success "Test event dispatched!"
+            local url code sent=0 failed=0
+            while read -r url; do
+                [[ "$url" =~ ^https?:// ]] || continue
+                code=$(_webhook_post "$url" "🚨 MTProxyMax test notification: this webhook works") || true
+                if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+                    sent=$((sent + 1))
+                    log_success "${url:0:50}... accepted the test message (HTTP ${code})"
+                else
+                    failed=$((failed + 1))
+                    [ "${code:-000}" != 000 ] && code="HTTP ${code}" || code="no answer"
+                    log_error "${url:0:50}... did not accept the test message (${code})"
+                fi
+            done < "$wh_file"
+            [ "$((sent + failed))" -gt 0 ] || log_error "No webhook is registered. Add one: mtproxymax webhook add <url>"
+            [ "$failed" -eq 0 ] && [ "$sent" -gt 0 ] || return 1
             ;;
         *)
             log_error "Usage: mtproxymax webhook [add|remove|list|test] [url]"
@@ -10719,7 +10749,12 @@ run_daily_report() {
                 [ -z "$_DAYS_LEFT" ] || [ "$_DAYS_LEFT" -gt 3 ] || expiring=$((expiring + 1))
             done
             local uptime_str
-            if is_proxy_running; then uptime_str="🟢 Online"; else uptime_str="🔴 Offline"; fi
+            case "$(proxy_state)" in
+                running)    uptime_str="🟢 Online" ;;
+                starting)   uptime_str="🟡 Starting" ;;
+                restarting) uptime_str="🔴 Crash loop" ;;
+                *)          uptime_str="🔴 Offline" ;;
+            esac
             local score=100
             if [ "${STEALTH_SHIELD:-false}" != "true" ]; then score=$((score - 20)); fi
             if [ "${STEALTH_PRESET:-normal}" != "ultra" ]; then score=$((score - 20)); fi
@@ -12413,6 +12448,49 @@ _use_cover_target() {
     COVER_FALLBACK_TARGET="$_target"
     MASKING_HOST="$_COVER_HOST"
     MASKING_PORT="$_COVER_PORT"
+}
+
+# Split "host", "host:port" or "[IPv6]:port" ($1), with the port also possible as $2, into
+# _MB_HOST and _MB_PORT. An empty part means: keep what is set. "default" is the cover domain.
+_parse_mask_backend() {
+    _MB_HOST="$1" _MB_PORT="${2:-}"
+    if [[ "$1" =~ ^\[([0-9a-fA-F:.]+)\](:(.*))?$ ]]; then
+        _MB_HOST="${BASH_REMATCH[1]}" _MB_PORT="${_MB_PORT:-${BASH_REMATCH[3]}}"
+    elif [[ "$1" == *:* && "$1" != *:*:* ]]; then
+        _MB_HOST="${1%:*}" _MB_PORT="${_MB_PORT:-${1##*:}}"
+        [ -n "$_MB_HOST" ] || _MB_HOST=":"
+    fi
+    [ -z "$_MB_PORT" ] || validate_port "$_MB_PORT" || { log_error "Invalid port '${_MB_PORT}'"; return 1; }
+    case "$_MB_HOST" in
+        "") return 0 ;;
+        */*) ;;
+        *:*) _canonical_cidr "$_MB_HOST" >/dev/null && return 0 ;;
+        *) [[ "$_MB_HOST" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && return 0 ;;
+    esac
+    log_error "Invalid host: '${1}'. Examples: 127.0.0.1:8443, example.com, [2001:db8::1]:443"
+    return 1
+}
+
+# Forward the probes to _MB_HOST and _MB_PORT from _parse_mask_backend
+_set_mask_backend() {
+    engine_settings_begin
+    COVER_PREV_MASK=""
+    if [ "$_MB_HOST" = default ]; then
+        MASKING_HOST="" MASKING_PORT="443"
+        apply_engine_settings "Mask backend is the cover domain again"
+        return
+    fi
+    MASKING_HOST="${_MB_HOST:-$MASKING_HOST}"
+    MASKING_PORT="${_MB_PORT:-${MASKING_PORT:-443}}"
+    local _host="${MASKING_HOST:-${PROXY_DOMAIN%%,*}}"
+    [[ "$_host" != *:* ]] || _host="[${_host}]"
+    COVER_FALLBACK_TARGET="https://${_host}:${MASKING_PORT}"
+    case "$MASKING_HOST" in
+        127.0.0.1|localhost|::1|"${CUSTOM_IP:-127.0.0.1}")
+            [ "$MASKING_PORT" != "${PROXY_PORT:-443}" ] ||
+                log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!" ;;
+    esac
+    apply_engine_settings "Mask backend set to ${_host}:${MASKING_PORT}"
 }
 
 # ── Section 7l: Suite 3 — Reverse-Proxy Cover Shield & Active Probe Defense ──
@@ -14461,7 +14539,7 @@ _self_update_locked() {
     [ "${1:-}" != --check ] || { rm -f "$_tmp"; return 0; }
     if [ "${1:-}" != --yes ]; then
         echo -en "  ${BOLD}Update now? [y/N]:${NC} "
-        read -r _confirm || true
+        read -r _confirm || _confirm=""
         if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
             log_info "Skipped"
             rm -f "$_tmp"
@@ -17412,7 +17490,7 @@ telegram_history_cmd() {
             echo -e "  ${YELLOW}This deletes all recorded traffic history. Reports and the${NC}"
             echo -e "  ${YELLOW}traffic view will start from empty; secret quotas are unaffected.${NC}"
             local _c=""
-            read -r -p "  Type 'yes' to confirm: " _c
+            read -r -p "  Type 'yes' to confirm: " _c || _c=""
             if [ "$_c" != "yes" ]; then
                 echo -e "  ${DIM}Cancelled.${NC}"
                 return 0
@@ -23049,7 +23127,7 @@ replication_setup_wizard() {
     if [ -f "${key_path}" ]; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Key exists: ${DIM}${key_path}${NC}"
         echo -en "  Regenerate? [y/N]: "
-        local regen; read -r regen
+        local regen; read -r regen || regen=""
         [[ "$regen" =~ ^[Yy]$ ]] && rm -f "${key_path}" "${key_path}.pub"
     fi
 
@@ -23341,7 +23419,7 @@ replication_reset() {
     echo ""
     echo -e "  ${RED}${BOLD}Remove all replication config, SSH keys, and sync service?${NC}"
     echo -en "  Confirm [y/N]: "
-    local confirm; read -r confirm
+    local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
     [[ "$confirm" =~ ^[Yy]$ ]] || { log_info "Cancelled"; return 0; }
 
     remove_replication_service
@@ -23384,7 +23462,7 @@ replication_promote() {
     echo -e "  ${DIM}users here when it comes back.${NC}"
     echo ""
     echo -en "  Confirm [y/N]: "
-    local confirm; read -r confirm
+    local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
     [[ "$confirm" =~ ^[Yy]$ ]] || { log_info "Cancelled"; return 0; }
 
     REPLICATION_ROLE="master"
@@ -23505,7 +23583,7 @@ run_installer() {
                 echo -e "  ${RED}Every link you gave out stops working.${NC}"
                 echo -en "  ${BOLD}Type 'delete' to confirm:${NC} "
                 local _confirm=""
-                read -r _confirm
+                read -r _confirm || _confirm=""
                 [ "$_confirm" = delete ] || { log_info "Cancelled. Nothing was changed."; return 0; }
                 _existing=wipe
                 _safety_backup reinstall || exit 1
@@ -23982,13 +24060,13 @@ uninstall() {
 
     echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
     local confirm
-    read -r confirm
+    read -r confirm || confirm=""
     [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 1; }
 
     # Offer secrets export
     echo -en "  ${BOLD}Export secrets before removal? [y/N]:${NC} "
     local export_choice
-    read -r export_choice
+    read -r export_choice || { echo ""; log_info "Cancelled"; return 1; }
     if [ "$export_choice" = "y" ] || [ "$export_choice" = "Y" ]; then
         local export_file="${HOME:-/root}/mtproxymax-secrets-backup.txt"
         if (umask 077; cat "$SECRETS_FILE" > "$export_file") 2>/dev/null &&
@@ -24317,7 +24395,7 @@ restore_backup() {
     fi
 
     echo -en "  ${YELLOW}This will overwrite current configuration. Continue? [y/N]:${NC} "
-    local confirm; read -r confirm
+    local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
     [[ "$confirm" =~ ^[yY] ]] || { log_info "Restore cancelled"; return 0; }
 
     local web_rc=0
@@ -25493,27 +25571,8 @@ cli_main() {
             fi
             check_root
             load_secrets
-            if [ "$_mh" = "default" ]; then
-                engine_settings_begin
-                MASKING_HOST="" MASKING_PORT="443" COVER_PREV_MASK=""
-                apply_engine_settings "Mask backend is the cover domain again" || return 1
-                return 0
-            fi
-            # Support host:port format
-            if [[ "$_mh" == *:* ]] && [ -z "$_mp" ]; then
-                _mp="${_mh##*:}"; _mh="${_mh%%:*}"
-            fi
-            [ -n "$_mp" ] && { validate_port "$_mp" || { log_error "Invalid port"; return 1; }; }
-            [[ "$_mh" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || [[ "$_mh" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:.]*$ ]] || { log_error "Invalid host: '${_mh}'. Usage: mtproxymax mask-backend <host[:port]>"; return 1; }
-            engine_settings_begin
-            MASKING_HOST="$_mh"
-            COVER_PREV_MASK=""
-            [ -n "$_mp" ] && MASKING_PORT="$_mp"
-            COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
-            if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
-                log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!"
-            fi
-            apply_engine_settings "Mask backend set to ${MASKING_HOST}:${MASKING_PORT:-443}" || return 1
+            _parse_mask_backend "$_mh" "$_mp" || return 1
+            _set_mask_backend || return 1
             ;;
 
         mask-relay-bytes)
@@ -26502,7 +26561,7 @@ cli_main() {
                 rebuild)
                     check_root
                     echo -en "  ${DIM}Force rebuild engine from commit ${TELEMT_COMMIT}? [Y/n]:${NC} "
-                    local confirm; read -r confirm
+                    local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
                     if [[ "$confirm" =~ ^[nN] ]]; then
                         return 0
                     fi
@@ -26877,7 +26936,7 @@ show_stealth_menu() {
                 echo -e "\n  ── ${BOLD}Telemt Client MSS Mode${NC} ──"
                 echo -e "  ${DIM}[1] Off / Disabled (normal TCP behavior, max throughput — default)${NC}"
                 echo -e "  ${DIM}[2] TSPU (DPI / censorship circumvention mode)${NC}"
-                local _mchoice; _mchoice=$(read_choice "Choice" "1")
+                local _mchoice; _mchoice=$(read_choice "Choice" "0")
                 case "$_mchoice" in
                     1) run_client_mss off ;;
                     2) run_client_mss tspu ;;
@@ -27483,6 +27542,7 @@ show_enterprise_menu() {
 
 show_main_menu() {
     set +eo pipefail
+    local _IN_MENU=true
     local _cached_telemt_ver _cached_start_epoch=""
     _cached_telemt_ver=$(get_telemt_version)
 
@@ -28754,6 +28814,7 @@ show_secrets_menu() {
                 read -r label
                 _row_to_label label
                 if [ -n "$label" ]; then
+                    echo -e "  ${DIM}Enter = no change${NC}"
                     echo -en "  ${BOLD}Max TCP connections (0=unlimited):${NC} "
                     local mc; read -r mc
                     echo -en "  ${BOLD}Max unique IPs (0=unlimited):${NC} "
@@ -28762,7 +28823,11 @@ show_secrets_menu() {
                     local dq; read -r dq
                     echo -en "  ${BOLD}Expiry date (YYYY-MM-DD, 0=never):${NC} "
                     local ex; read -r ex
-                    secret_set_limits "$label" "${mc:-0}" "${mi:-0}" "${dq:-0}" "${ex:-0}" || true
+                    if [ -n "${mc}${mi}${dq}${ex}" ]; then
+                        secret_set_limits "$label" "$mc" "$mi" "$dq" "$ex" || true
+                    else
+                        log_info "Limits not changed"
+                    fi
                 fi
                 press_any_key
                 ;;
@@ -29109,7 +29174,7 @@ show_links_menu() {
     if [ "$TELEGRAM_ENABLED" = "true" ]; then
         echo -en "  ${BOLD}Send links via Telegram? [y/N]:${NC} "
         local tg_choice
-        read -r tg_choice
+        read -r tg_choice || tg_choice=""
         case "$tg_choice" in
             y|Y) telegram_notify_proxy_started || true ;;
         esac
@@ -29224,7 +29289,7 @@ confirm_settings_change() {
     local description="${1:-this settings change}"
     echo -en "  ${DIM}Apply ${description}? [y/N]:${NC} "
     local reply
-    read -r reply
+    read -r reply || reply=n
     if [[ "$reply" =~ ^[yY] ]]; then
         return 0
     fi
@@ -29238,9 +29303,12 @@ confirm_settings_restart() {
         return 0
     fi
 
+    # Somebody who presses Ctrl-D or loses the connection did not agree. A command from cron
+    # or a script without a terminal has nobody to ask and goes on.
+    local reply eof=""
+    if [ "${_IN_MENU:-false}" = true ] || [ -t 0 ]; then eof=n; fi
     echo -en "  ${DIM}Apply ${description} and restart proxy now? [Y/n]:${NC} "
-    local reply
-    read -r reply
+    read -r reply || { reply="$eof"; echo ""; }
     if [[ "$reply" =~ ^[nN] ]]; then
         log_info "Change cancelled; settings were not modified"
         return 1
@@ -29334,8 +29402,8 @@ show_settings_menu() {
                 press_any_key
                 ;;
             3)
-                echo -e "  ${DIM}[1] cloudflare.com  [2] google.com  [3] microsoft.com  [4] Custom${NC}"
-                local d; d=$(read_choice "Choice" "1")
+                echo -e "  ${DIM}[1] cloudflare.com  [2] google.com  [3] microsoft.com  [4] Custom  [0] No change${NC}"
+                local d; d=$(read_choice "Choice" "0")
                 local _domain_changed=true
                 local _new_domain="$PROXY_DOMAIN"
                 case "$d" in
@@ -29366,7 +29434,7 @@ show_settings_menu() {
                     if apply_engine_settings "Domain set to ${_new_domain}"; then
                         log_warn "Existing proxy links still encode the old domain"
                         echo -en "  ${BOLD}Rotate all secrets for new domain? [y/N]:${NC} "
-                        local _rot; read -r _rot
+                        local _rot; read -r _rot || _rot=""
                         if [[ "$_rot" =~ ^[yY] ]]; then _rotate_all_for_domain || true; fi
                     fi
                 fi
@@ -29428,10 +29496,13 @@ show_settings_menu() {
                 press_any_key
                 ;;
             6)
-                echo -en "  ${BOLD}Ad-tag (32 hex chars, or 'remove'):${NC} "
-                local at; read -r at
+                echo -en "  ${BOLD}Ad-tag (32 hex chars, or 'remove', Enter = no change):${NC} "
+                local at; read -r at || at=""
                 at=$(echo "$at" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-                if [[ "$at" =~ ^(remove|clear|off|delete)$ ]] || [ -z "$at" ]; then
+                if [ -z "$at" ]; then
+                    log_info "Ad-tag not changed"
+                    press_any_key; continue
+                elif [[ "$at" =~ ^(remove|clear|off|delete)$ ]]; then
                     AD_TAG=""
                 elif [[ "$at" =~ ^[0-9a-f]{32}$ ]]; then
                     AD_TAG="$at"
@@ -29462,7 +29533,7 @@ show_settings_menu() {
                 [ "$PROXY_PROTOCOL" = "true" ] && _new_proxy_protocol="false" || _new_proxy_protocol="true"
                 if [ "$_new_proxy_protocol" = "true" ]; then
                     echo -en "  ${BOLD}Trusted CIDRs (comma-separated, e.g. 10.0.0.0/8,172.16.0.0/12, empty=reject all):${NC} "
-                    read -r _new_trusted_cidrs
+                    read -r _new_trusted_cidrs || { echo ""; log_info "Nothing was changed"; press_any_key; continue; }
                     _new_trusted_cidrs="${_new_trusted_cidrs//[[:space:]]/}"
                     local _tc _tc_ok=true
                     for _tc in ${_new_trusted_cidrs//,/ }; do
@@ -29488,36 +29559,18 @@ show_settings_menu() {
                 echo ""
                 echo -en "  ${BOLD}Host [${MASKING_HOST:-${PROXY_DOMAIN}}]:${NC} "
                 local _mh; read -r _mh
-                echo -en "  ${BOLD}Port [${MASKING_PORT:-443}]:${NC} "
-                local _mp; read -r _mp
-                local _changed=false
-                local _new_mask_host="$MASKING_HOST"
-                local _new_mask_port="$MASKING_PORT"
-                if [ -n "$_mh" ]; then
-                    _new_mask_host="$_mh"; _changed=true
+                local _mp=""
+                if ! _parse_mask_backend "$_mh"; then
+                    press_any_key
+                    continue
                 fi
-                if [ -n "$_mp" ]; then
-                    if validate_port "$_mp"; then
-                        _new_mask_port="$_mp"; _changed=true
-                    else
-                        log_error "Invalid port"
-                        _changed=false
-                    fi
+                if [ "$_mh" != default ] && [ -z "$_MB_PORT" ]; then
+                    echo -en "  ${BOLD}Port [${MASKING_PORT:-443}]:${NC} "
+                    read -r _mp || { echo ""; _mh="" _mp=""; }
                 fi
-                if $_changed; then
-                    if ! confirm_settings_restart "mask backend change"; then
-                        press_any_key
-                        continue
-                    fi
-                    engine_settings_begin
-                    MASKING_HOST="$_new_mask_host"
-                    COVER_PREV_MASK=""
-                    MASKING_PORT="$_new_mask_port"
-                    COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
-                    if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
-                        log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!"
-                    fi
-                    apply_engine_settings "Mask backend set to ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}" || true
+                if [ -n "${_mh}${_mp}" ] && _parse_mask_backend "$_mh" "$_mp" &&
+                   confirm_settings_restart "mask backend change"; then
+                    _set_mask_backend || true
                 fi
                 press_any_key
                 ;;
@@ -29621,7 +29674,7 @@ show_settings_menu() {
                 esac
                 if [ -n "$_field" ]; then
                     echo -en "  ${BOLD}URL (empty to clear):${NC} "
-                    read -r _url
+                    read -r _url || { echo ""; log_info "Nothing was changed"; press_any_key; continue; }
                     if [ -n "$_url" ] && [[ ! "$_url" =~ ^https?:// ]]; then
                         log_error "URL must start with http:// or https://"
                     elif confirm_settings_restart "${_field} URL change"; then
@@ -29723,7 +29776,7 @@ show_engine_menu() {
         case "$choice" in
             1)
                 echo -en "  ${DIM}Force rebuild from commit ${TELEMT_COMMIT}? [Y/n]:${NC} "
-                local confirm; read -r confirm
+                local confirm; read -r confirm || confirm=n
                 if [[ "$confirm" =~ ^[nN] ]]; then
                     press_any_key; continue
                 fi
