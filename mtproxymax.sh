@@ -582,6 +582,13 @@ get_cached_ip() {
     get_public_ip 2>/dev/null || true
 }
 
+# For the place of a link while no lookup site answers. get_public_ip returns 1 then: a
+# caller must not stop there, because its change is already saved.
+_no_address_hint() {
+    log_warn "The address of this server is not known, so there is no link. Set it with: mtproxymax ip <address>"
+    [ -z "${1:-}" ] || log_warn "Then show the link with: mtproxymax secret link ${1}"
+}
+
 get_export_dir() {
     local edir="${INSTALL_DIR:-/opt/mtproxymax}/exports"
     mkdir -p "$edir" 2>/dev/null || true
@@ -3255,10 +3262,11 @@ secret_add() {
     local full_secret
     full_secret=$(build_faketls_secret "$raw_secret")
     local server_ip
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
 
     log_success "Secret '${label}' created"
     audit_log "secret add ${label}"
+    [ -n "$server_ip" ] || { _no_address_hint "$label"; return 0; }
     echo ""
     echo -e "  ${BOLD}Proxy Link:${NC}"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
@@ -3557,18 +3565,22 @@ secret_rotate() {
     local full_secret
     full_secret=$(build_faketls_secret "$new_secret")
     local server_ip
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
 
     log_success "Secret '${label}' rotated"
     audit_log "secret rotate ${label}"
-    echo ""
-    echo -e "  ${BOLD}New Proxy Link:${NC}"
-    echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
-    echo ""
+    if [ -n "$server_ip" ]; then
+        echo ""
+        echo -e "  ${BOLD}New Proxy Link:${NC}"
+        echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
+        echo ""
+    else
+        _no_address_hint "$label"
+    fi
 
     # Notify via Telegram if enabled
     if [ "$TELEGRAM_ENABLED" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-        local msg="🔄 *Secret Rotated*\n\nLabel: \`${label}\`\n📡 Server: \`${server_ip}\`\n🔌 Port: \`${PROXY_PORT}\`\n🔑 Secret: \`${full_secret}\`"
+        local msg="🔄 *Secret Rotated*\n\nLabel: \`${label}\`\n📡 Server: \`${server_ip:-unknown}\`\n🔌 Port: \`${PROXY_PORT}\`\n🔑 Secret: \`${full_secret}\`"
         telegram_send_message "$msg" &>/dev/null &
     fi
 }
@@ -3655,7 +3667,7 @@ _check_expiry_is_real() {
 get_proxy_link() {
     local label="${1:-}"
     local server_ip
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
 
     # If no label given, use first enabled secret
     if [ -z "$label" ]; then
@@ -3677,6 +3689,7 @@ get_proxy_link() {
     done
 
     [ "${idx:--1}" -eq -1 ] && { log_error "Secret '${label}' not found"; return 1; }
+    [ -n "$server_ip" ] || { _no_address_hint; return 1; }
 
     local full_secret
     full_secret=$(build_faketls_secret "${SECRETS_KEYS[$idx]}")
@@ -4119,8 +4132,9 @@ secret_clone() {
 
     local full_secret server_ip
     full_secret=$(build_faketls_secret "$new_secret")
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
     log_success "Secret '${new_label}' cloned from '${src_label}'"
+    [ -n "$server_ip" ] || { _no_address_hint "$new_label"; return 0; }
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
     echo ""
 }
@@ -4829,8 +4843,9 @@ secret_info() {
     # Link
     local full_secret server_ip
     full_secret=$(build_faketls_secret "${SECRETS_KEYS[$idx]}")
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
     echo ""
+    [ -n "$server_ip" ] || { _no_address_hint "$label"; return 0; }
     echo -e "  ${BOLD}Link:${NC}"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
     if command -v qrencode &>/dev/null; then
@@ -4845,8 +4860,8 @@ secret_generate_links() {
     local fmt="${1#--}"
     fmt="${fmt:-txt}"
     local outfile="${2:-}"
-    local server_ip; server_ip=$(get_public_ip)
-    [ -z "$server_ip" ] && { log_error "Cannot detect server IP"; return 1; }
+    local server_ip; server_ip=$(get_public_ip) || server_ip=""
+    [ -z "$server_ip" ] && { _no_address_hint; return 1; }
 
     if [ "$fmt" = "html" ]; then
         [ -z "$outfile" ] && outfile="$(get_export_dir)/mtproxymax-links-$(date +%Y%m%d).html"
@@ -5120,9 +5135,9 @@ secret_purge_disabled() {
 
 # Export subscription link feed (Base64)
 secret_sub() {
-    local server_ip; server_ip=$(get_public_ip)
+    local server_ip; server_ip=$(get_public_ip) || server_ip=""
     if [ -z "$server_ip" ]; then
-        log_error "Cannot detect server IP"
+        _no_address_hint
         return 1
     fi
     local sub_feed="" i
@@ -5255,8 +5270,8 @@ send_notify() {
 
 # Check if proxy port is reachable from outside
 port_check() {
-    local ip; ip=$(get_public_ip)
-    [ -z "$ip" ] && { log_error "Cannot detect public IP"; return 1; }
+    local ip; ip=$(get_public_ip) || ip=""
+    [ -z "$ip" ] && { log_error "The address of this server is not known. Set it with: mtproxymax ip <address>"; return 1; }
 
     echo ""
     echo -e "  ${BOLD}Testing port ${PROXY_PORT} on ${ip}...${NC}"
@@ -6314,7 +6329,7 @@ show_server_info() {
 
     # Network
     local ip4 ip6
-    ip4=$(get_public_ip)
+    ip4=$(get_public_ip) || ip4=""
     ip6=$(curl -s --max-time 3 -6 https://api6.ipify.org 2>/dev/null || echo "")
     echo -e "  ${BOLD}Network${NC}"
     echo -e "    Public IPv4:  ${ip4:-—}"
@@ -8934,8 +8949,8 @@ run_export_client() {
         return 1
     fi
     
-    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
-    [ -z "$ip" ] && ip="127.0.0.1"
+    local ip; ip=$(get_public_ip) || ip=""
+    [ -n "$ip" ] || { _no_address_hint; return 1; }
     local port="${PROXY_PORT:-443}"
 
     if [ "$target" != "all" ]; then
@@ -9173,8 +9188,9 @@ PY
         return 1
     fi
 
-    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
-    [ -z "$ip" ] && ip=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || echo "127.0.0.1")
+    local ip; ip=$(get_public_ip) || ip=""
+    # WEB users have links of their own
+    [ -n "$ip" ] || [ "$count" -eq 0 ] || { _no_address_hint; return 1; }
     local port="${PROXY_PORT:-443}"
 
     cat << 'EOF' > "$outfile"
@@ -13276,6 +13292,7 @@ secret_qr() {
     if [ "$target" = "all" ] || [ -z "$target" ]; then
         local found=0
         local i
+        get_public_ip >/dev/null || { _no_address_hint; return 1; }
         for i in "${!SECRETS_LABELS[@]}"; do
             if [ "${SECRETS_ENABLED[$i]}" = "true" ]; then
                 local lbl="${SECRETS_LABELS[$i]}"
@@ -13948,8 +13965,12 @@ _finish_update() {
     else
         log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
     fi
-    # The bot started this update: _post_update_migrate leaves the restart to its next sweep
-    ! _started_by_background_service || log_info "The bot restarts with the new version in a moment"
+    # The bot started this update: _post_update_migrate leaves the restart to its next sweep.
+    # Its lock file names the script that the bot runs already.
+    if _started_by_background_service &&
+       [ "$(cat "${INSTALL_DIR}/.migrate.lock" 2>/dev/null)" != "${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" ]; then
+        log_info "The bot restarts with the new version in a moment"
+    fi
     _update_engine
 }
 
@@ -14012,10 +14033,11 @@ load_vouchers() {
 
 voucher_create() {
     local count="${1:-1}" quota_str="${2:-10G}" days="${3:-30}" conns="${4:-15}" ips="${5:-5}" tier="${6:-standard}"
-    if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 1 ] || [ "$count" -gt 100 ]; then
+    if ! _valid_uint_limit "$count" 100 || [ "$_VALID_VALUE" = 0 ]; then
         log_error "Count must be between 1 and 100"
         return 1
     fi
+    count="$_VALID_VALUE"
     local quota_raw
     # A voucher with a value the engine refuses could be sold, but not redeemed
     quota_raw=$(parse_human_bytes "$quota_str") && _valid_uint_limit "$quota_raw" 9223372036854775807 || {
@@ -14052,7 +14074,11 @@ voucher_create() {
             return 1
         }
         code="MTP-${p1}-${p2}"
-        echo "${code}|${quota_raw}|${days}|${conns}|${ips}|${tier}|ACTIVE|${created_at}|-|-" >> "$VOUCHERS_FILE"
+        echo "${code}|${quota_raw}|${days}|${conns}|${ips}|${tier}|ACTIVE|${created_at}|-|-" >> "$VOUCHERS_FILE" || {
+            exec 8>&-
+            log_error "Could not write ${VOUCHERS_FILE} (is the disk full?)"
+            return 1
+        }
         echo -e "  ${GREEN}✓${NC} Voucher #${i}: ${BOLD}${BRIGHT_GREEN}${code}${NC} (Tier: ${tier}, Quota: ${quota_str}, Valid: ${days}d)"
     done
     exec 8>&-
@@ -15190,7 +15216,7 @@ def server_address(env, settings):
             address = (env["install_dir"] / ".public_ip").read_text(encoding="utf-8").strip()
         except OSError:
             pass
-    return address or os.environ.get("MTPROXYMAX_PUBLIC_IP", "127.0.0.1")
+    return address or os.environ.get("MTPROXYMAX_PUBLIC_IP", "")
 
 
 def build_native_users(env, settings):
@@ -15235,7 +15261,7 @@ def build_native_users(env, settings):
                 "used": rx + tx,
                 "expires": expires,
                 "notes": notes,
-                "link": f"tg://proxy?server={ip}&port={port}&secret={fs}",
+                "link": f"tg://proxy?server={ip}&port={port}&secret={fs}" if ip else "",
             })
     return users
 
@@ -15704,7 +15730,7 @@ _webui_run() {
         MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
         MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
         MTPROXYMAX_VERSION="$VERSION" \
-        MTPROXYMAX_PUBLIC_IP="${pub_ip:-127.0.0.1}" \
+        MTPROXYMAX_PUBLIC_IP="$pub_ip" \
         MTPROXYMAX_WEBUI_BIND="${WEBUI_BIND:-127.0.0.1}" \
         MTPROXYMAX_WEBUI_PORT="${WEBUI_PORT:-8440}"
     exec python3 -I "${INSTALL_DIR}/webui_server.py"
@@ -16888,8 +16914,8 @@ telegram_notify_proxy_started() {
     { [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; } && return 0
 
     local server_ip
-    server_ip=$(get_public_ip)
-    [ -z "$server_ip" ] && return 1
+    server_ip=$(get_public_ip) || server_ip=""
+    [ -n "$server_ip" ] || { _no_address_hint; return 1; }
 
     # Build message with all enabled secrets and clickable connect links
     local msg="📱 *MTProxy Started*\n\n"
@@ -16971,6 +16997,7 @@ telegram_setup_wizard() {
     local _code _try _found=false _mark="${STATS_DIR}/.tg_setup"
     _code="MTP$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
     mkdir -p "$STATS_DIR"
+    _TEMP_FILES+=("$_mark") # deleted at the exit, also after Ctrl-C
     date +%s > "$_mark"
     telegram_get_chat_id "$_code" || true
 
@@ -17088,6 +17115,8 @@ PID_FILE="${INSTALL_DIR}/mtproxymax-telegram.pid"
 
 # Source the main script functions
 SCRIPT_PATH="${INSTALL_DIR}/mtproxymax"
+# Text from users must never make the manager print help and report success
+export MTPROXYMAX_NO_HELP=true
 
 # Keep the generated bot daemon self-contained.  It does not source the main
 # manager script, so helpers used by Telegram command handlers must be defined
@@ -17206,6 +17235,16 @@ get_cached_ip() {
     echo "$ip"
 }
 
+# In the place of a link while get_cached_ip has no answer
+_noip="\n\n⚠️ The address of this server is not known, so there is no link. Set it on the server with \`mtproxymax ip <address>\`."
+
+# The last message of a failed manager command, for a reply
+_tg_reason() {
+    local _l
+    _l=$(printf '%s\n' "$1" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//' | grep -v '^ *$' | tail -n 1)
+    _esc "${_l:-check the server}"
+}
+
 # Minimal Telegram send (process substitution avoids temp files, keeps token out of process list)
 _tg_json_escape() {
     local s="$1"
@@ -17247,7 +17286,9 @@ webhook_send() {
 declare -A _TG_ALERT_PENDING=()
 tg_send() {
     local _rc=0
-    _tg_send_pieces "$TELEGRAM_CHAT_ID" "$(_tg_header)" "$(printf '%b' "$1")" >/dev/null || _rc=1
+    # Webhooks also work without Telegram
+    [ "${TELEGRAM_ENABLED:-false}" != "true" ] || \
+        _tg_send_pieces "$TELEGRAM_CHAT_ID" "$(_tg_header)" "$(printf '%b' "$1")" >/dev/null || _rc=1
     [ -n "${_TG_ALERT_PENDING["$1"]:-}" ] || webhook_send "$1" 2>/dev/null || true
     if [ "$_rc" -eq 0 ]; then _TG_ALERT_PENDING["$1"]=""; else _TG_ALERT_PENDING["$1"]=1; fi
     return "$_rc"
@@ -18363,7 +18404,7 @@ _process_cmd() {
     _tg_pending_try "$chat_id" "$text" && return
 
     # The "[server | ip]" prefix of the replies to an administrator
-    local hdr="" _noip="\n\n⚠️ The address of this server is not known, so there is no link. Set it on the server with \`mtproxymax ip <address>\`."
+    local hdr=""
     [ "$role" = "none" ] || hdr=$(_tg_header)
     if [ "$text" = "/help" ]; then
         text="/start"
@@ -18555,7 +18596,7 @@ _process_cmd() {
         /mp_link|/mp_link@*)
             load_tg_settings
             local ip; ip=$(get_cached_ip)
-            [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}❌ Cannot detect server IP"; return; }
+            [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}❌ *Proxy Details*${_noip}"; return; }
             local msg="🔗 *Proxy Details*\n\n"
             local _first_fs="" _dh=""
             [ "${MASKING_ENABLED:-true}" != "false" ] && _dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
@@ -18576,8 +18617,8 @@ _process_cmd() {
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_add <label>"; return; }
             [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label (use a-z, 0-9, \\_, -)"; return; }
-            "${INSTALL_DIR}/mtproxymax" secret add "$label" &>/dev/null
-            if [ $? -eq 0 ]; then
+            local _err
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret add "$label" 2>&1 >/dev/null); then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created.${_noip}"; return; }
@@ -18592,7 +18633,7 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Failed to add secret '$(_esc "$label")' (may already exist)"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to add secret '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
         /mp_remove|/mp_remove\ *|/mp_revoke|/mp_revoke\ *)
@@ -18622,8 +18663,10 @@ _process_cmd() {
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_rotate <label>"; return; }
             [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
-            "${INSTALL_DIR}/mtproxymax" secret rotate "$label" &>/dev/null
-            if [ $? -eq 0 ]; then
+            # "--all" is an option of the manager; the button for it asks first
+            [[ "$label" != --* ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
+            local _err
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret rotate "$label" 2>&1 >/dev/null); then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated.${_noip}"; return; }
@@ -18639,7 +18682,7 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to rotate '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
         /mp_restart|/mp_restart@*)
@@ -18655,22 +18698,22 @@ _process_cmd() {
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_enable <label>"; return; }
             [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
-            "${INSTALL_DIR}/mtproxymax" secret enable "$label" &>/dev/null
-            if [ $? -eq 0 ]; then
+            local _err
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret enable "$label" 2>&1 >/dev/null); then
                 tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* enabled"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to enable '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
         /mp_disable|/mp_disable\ *)
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_disable <label>"; return; }
             [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
-            "${INSTALL_DIR}/mtproxymax" secret disable "$label" &>/dev/null
-            if [ $? -eq 0 ]; then
+            local _err
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret disable "$label" 2>&1 >/dev/null); then
                 tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* disabled"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to disable '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
         /mp_health|/mp_health@*)
@@ -18737,33 +18780,24 @@ _process_cmd() {
             # Only the fields actually given are written. `secret setlimits`
             # cannot express that: it reads an empty argument as 0, and
             # secret_set_limits reads 0 as UNLIMITED — so `/mp_setlimit alice
-            # 100` used to clear alice's IP cap and quota as a side effect. The
-            # per-field `secret setlimit` verb touches one field and no other.
-            local -a _sl_changes=() _sl_flags
-            [ -n "$sl_conns" ] && _sl_changes+=("conns:$sl_conns")
-            [ -n "$sl_ips" ]   && _sl_changes+=("ips:$sl_ips")
-            [ -n "$sl_quota" ] && _sl_changes+=("quota:$sl_quota")
-            [ -n "$sl_exp" ]   && _sl_changes+=("expires:$sl_exp")
+            # 100` used to clear alice's IP cap and quota as a side effect.
+            # `secret setlimit` touches the named fields and no other. All of
+            # them go in one call, which saves everything or nothing.
+            local -a _sl_changes=()
+            local _shown="" _err
+            [ -n "$sl_conns" ] && { _sl_changes+=(conns "$sl_conns"); _shown="conns = ${sl_conns}"; }
+            [ -n "$sl_ips" ]   && { _sl_changes+=(ips "$sl_ips"); _shown+=" · ips = ${sl_ips}"; }
+            [ -n "$sl_quota" ] && { _sl_changes+=(quota "$sl_quota"); _shown+=" · quota = ${sl_quota}"; }
+            [ -n "$sl_exp" ]   && { _sl_changes+=(expires "$sl_exp"); _shown+=" · expires = ${sl_exp}"; }
             if [ "${#_sl_changes[@]}" -eq 0 ]; then
                 tg_send_to "$chat_id" "${hdr}❌ Nothing to change — give at least one of conns, ips, quota or expires."
                 return
             fi
 
-            local _ok=1 _i _n=${#_sl_changes[@]}
-            for (( _i = 0; _i < _n; _i++ )); do
-                # Every field but the last is applied without a reload, so a
-                # multi-field change costs one engine sync rather than four.
-                _sl_flags=()
-                [ $(( _i + 1 )) -lt "$_n" ] && _sl_flags=(--no-restart)
-                "${INSTALL_DIR}/mtproxymax" secret setlimit "$sl_label" \
-                    "${_sl_changes[$_i]%%:*}" "${_sl_changes[$_i]#*:}" "${_sl_flags[@]}" &>/dev/null || _ok=0
-            done
-            if [ "$_ok" -eq 1 ]; then
-                local _shown="" _c
-                for _c in "${_sl_changes[@]}"; do _shown+="${_shown:+ · }$(_esc "${_c/:/ = }")"; done
-                tg_send_to "$chat_id" "${hdr}✅ Limits updated for *${sl_label}*\n${_shown}"
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret setlimit "$sl_label" "${_sl_changes[@]}" 2>&1 >/dev/null); then
+                tg_send_to "$chat_id" "${hdr}✅ Limits updated for *${sl_label}*\n$(_esc "$_shown")"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Failed to set limits for *${sl_label}* — check the value and that the label exists"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to set limits for *${sl_label}*: $(_tg_reason "$_err")"
             fi
             ;;
         /mp_fleet|/mp_fleet@*)
@@ -18827,7 +18861,7 @@ _process_cmd() {
             
             local msg="📊 *System Health & Security Digest*
 
-🖥 *Server*: \`${_ip}\` (${PROXY_PORT})
+🖥 *Server*: \`${_ip:-unknown}\` (${PROXY_PORT})
 ⚡️ *Posture*: ${st}
 ⏱ *Uptime*: $(format_duration ${_up:-0})
 🔌 *Connections*: ${_rc} live
@@ -19130,10 +19164,29 @@ _tg_broadcast() {
     (
         # The lock of the daemon must not stay with this process
         exec 7>&-
+        # Still there at the next start of the bot: this broadcast was cut off
+        _mark="${INSTALL_DIR}/relay_stats/.broadcast.${BASHPID}"
+        printf '%s\n' "$chat" > "$_mark"
         _res=$("${INSTALL_DIR}/mtproxymax" broadcast "$text" </dev/null 2>&1) && _icon="📢" || _icon="❌"
         _res=$(printf '%s' "$_res" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//' | tail -1)
         tg_send_to "$chat" "${_icon} $(_esc "${_res:-No answer from the broadcast command.}")"
+        rm -f "$_mark"
     ) >/dev/null 2>&1 &
+    _TG_BROADCAST_PID=$!
+}
+_TG_BROADCAST_PID=""
+
+# At the start of the bot: tell the administrators whose broadcast the restart cut off
+_tg_report_cut_broadcasts() {
+    local _f _pid _chat
+    for _f in "${INSTALL_DIR}/relay_stats/.broadcast."*; do
+        [ -f "$_f" ] || continue
+        _pid="${_f##*.}"
+        # With OpenRC it can still be running
+        [ "$_pid" = "$$" ] || ! grep -c 'mtproxymax-telegram' "/proc/${_pid}/cmdline" >/dev/null 2>&1 || continue
+        IFS= read -r _chat < "$_f"
+        tg_send_to "$_chat" "⚠️ The bot was restarted while it sent your broadcast, so only a part of the users received it. If you send it again, those who have it get it twice." && rm -f "$_f"
+    done
 }
 
 # The connect block for a just-created secret, or "" if it cannot be built.
@@ -19142,7 +19195,7 @@ _tg_broadcast() {
 _tg_new_secret_link() {
     local label="$1" ip secret dh fs
     ip=$(get_cached_ip)
-    [ -z "$ip" ] && return 0
+    [ -z "$ip" ] && { printf '%s' "$_noip"; return 0; }
     secret=$(grep -E "^${label}\|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
     [ -z "$secret" ] && return 0
     if [ "${MASKING_ENABLED:-true}" != "false" ]; then
@@ -20099,10 +20152,15 @@ _cb_exec_global() {
             _cb_render_tools
             ;;
         update)
+            if [ -n "$_TG_BROADCAST_PID" ] && kill -0 "$_TG_BROADCAST_PID" 2>/dev/null; then
+                _CB_TOAST="A broadcast is running. Update when its result is here."
+                _CB_ALERT="true"
+                return 1
+            fi
             local _before _rc=0
             _before=$(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)
             out=$("${INSTALL_DIR}/mtproxymax" update --yes </dev/null 2>&1) || _rc=1
-            out=$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | tail -5)
+            out=$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g; /Checking for/d' | tail -5)
             if [ "$_rc" -ne 0 ]; then
                 _CB_TOAST="Update failed"
             elif [ "$_before" = "$(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" ]; then
@@ -20907,7 +20965,7 @@ _tg_voucher_lines() {
         printf '\n🎟 `%s`' "$_code"
         [ -n "$_quota" ] && [ "$_quota" != "0" ] && printf ' · %s' "$(format_bytes "$_quota")"
         [ -n "$_days" ] && [ "$_days" != "0" ] && printf ' · %sd' "$_days"
-        [ -n "$_tier" ] && [ "$_tier" != "standard" ] && printf ' · %s' "$_tier"
+        [ -n "$_tier" ] && [ "$_tier" != "standard" ] && printf ' · %s' "$(_esc "$_tier")"
     done < "$f"
 }
 
@@ -21285,6 +21343,7 @@ load_traffic
 # command tables. Best-effort and backgrounded so a Telegram outage can never
 # delay or break the poll loop.
 [ "${TELEGRAM_ENABLED:-false}" = "true" ] && "${INSTALL_DIR}/mtproxymax" telegram sync-commands &>/dev/null &
+[ "${TELEGRAM_ENABLED:-false}" = "true" ] && { exec 7>&-; _tg_report_cut_broadcasts; } &>/dev/null &
 
 _last_report=0
 _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
@@ -21303,6 +21362,11 @@ declare -A _prev_log_out=()
 
 while true; do
     load_tg_settings
+    # Alerts go to the admin chat and the webhooks; one of them is enough
+    _alerts=false
+    if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] && { [ "$TELEGRAM_ENABLED" = "true" ] || [ -s "${INSTALL_DIR}/webhooks.conf" ]; }; then
+        _alerts=true
+    fi
     _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
     # Update traffic counters every 60 seconds (always, even if bot is disabled)
     _now=$(date +%s)
@@ -21361,7 +21425,7 @@ while true; do
         [ ! -s "${INSTALL_DIR}/relay_stats/.traffic_reset_pending" ] || save_traffic
 
         # Secret expiry warnings
-        if [ "$TELEGRAM_ENABLED" = "true" ] && [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
+        if [ "$_alerts" = "true" ]; then
             # One alert each at 7 days, 3 days and 24 hours before the end, and one after
             # it. A sent alert is remembered as "<label>:<step>:<expiry date>" until the
             # date changes or the secret is removed.
@@ -21397,15 +21461,13 @@ while true; do
         fi
     fi
 
-    [ "$TELEGRAM_ENABLED" != "true" ] && sleep 30 && continue
-
     # Process bot commands (long-poll: blocks up to 25s waiting for messages, returns immediately when one arrives)
-    process_commands 2>/dev/null
+    [ "$TELEGRAM_ENABLED" != "true" ] || process_commands 2>/dev/null
 
     # Health check every 5 minutes
     if [ $((_now - _last_health)) -ge 300 ]; then
         _last_health=$_now
-        if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
+        if [ "$_alerts" = "true" ] && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
             tg_send "🔴 *Alert*: Proxy is down! Attempting auto-restart..."
             # start returns only when the port is open, or with an error
             if "${INSTALL_DIR}/mtproxymax" start &>/dev/null; then
@@ -21415,6 +21477,8 @@ while true; do
             fi
         fi
     fi
+
+    [ "$TELEGRAM_ENABLED" != "true" ] && sleep 30 && continue
 
     # Periodic report
     if [ $((_now - _last_report)) -ge $_report_interval ]; then
@@ -22837,7 +22901,7 @@ run_installer() {
     # Custom IP
     echo ""
     local _detected_ip
-    _detected_ip=$(CUSTOM_IP="" get_public_ip)
+    _detected_ip=$(CUSTOM_IP="" get_public_ip) || _detected_ip=""
     echo -e "  ${BOLD}Server IP or Domain${NC} ${DIM}(used in proxy links — IP or hostname both work)${NC}"
     echo -en "  ${DIM}Detected: ${_detected_ip:-unknown} — Enter custom IP/domain or press Enter [${_detected_ip:-auto}]:${NC} "
     local ip_input
@@ -23142,9 +23206,9 @@ show_install_summary() {
     draw_box_empty "$w"
 
     local server_ip
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
 
-    draw_box_line "  ${BOLD}Server:${NC} ${server_ip:-detecting...}" "$w"
+    draw_box_line "  ${BOLD}Server:${NC} ${server_ip:-not known, set it: mtproxymax ip <address>}" "$w"
     draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}" "$w"
     draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
     draw_box_line "  ${BOLD}Engine:${NC} telemt (Rust)" "$w"
@@ -24203,6 +24267,8 @@ show_status() {
 # Does this command line ask for help? Then nothing else may happen. The plain word
 # "help" counts only as the single argument, because it can also be a name or a message.
 _wants_help() {
+    # What the bot passes on was typed by its users: "--help" is a bad label there
+    [ -z "${MTPROXYMAX_NO_HELP:-}" ] || return 1
     local _a
     for _a in "${@:2}"; do
         case "$_a" in -h|--help) return 0 ;; esac
@@ -24432,19 +24498,23 @@ cli_main() {
                     done
                     set -- "${_args[@]}"
                     local label="$1"; shift 2>/dev/null || true
-                    local field="$1"; shift 2>/dev/null || true
-                    local value="$1"
-                    if [ -z "$label" ] || [ -z "$field" ] || [ -z "$value" ]; then
+                    if [ -z "$label" ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
                         log_error "Usage: mtproxymax secret setlimit <label> conns|ips|quota|expires <value> [--no-restart]"
                         return 1
                     fi
-                    case "$field" in
-                        conns)   secret_set_limits "$label" "$value" "" "" "" "$_no_restart" ;;
-                        ips)     secret_set_limits "$label" "" "$value" "" "" "$_no_restart" ;;
-                        quota)   secret_set_limits "$label" "" "" "$value" "" "$_no_restart" ;;
-                        expires) secret_set_limits "$label" "" "" "" "$value" "$_no_restart" ;;
-                        *) log_error "Usage: mtproxymax secret setlimit <label> conns|ips|quota|expires <value> [--no-restart]"; return 1 ;;
-                    esac
+                    # The bot gives several fields at once: all of them are saved, or none
+                    local _sl_c="" _sl_i="" _sl_q="" _sl_e=""
+                    while [ -n "${1:-}" ] && [ -n "${2:-}" ]; do
+                        case "$1" in
+                            conns)   _sl_c="$2" ;;
+                            ips)     _sl_i="$2" ;;
+                            quota)   _sl_q="$2" ;;
+                            expires) _sl_e="$2" ;;
+                            *) log_error "Usage: mtproxymax secret setlimit <label> conns|ips|quota|expires <value> [--no-restart]"; return 1 ;;
+                        esac
+                        shift 2
+                    done
+                    secret_set_limits "$label" "$_sl_c" "$_sl_i" "$_sl_q" "$_sl_e" "$_no_restart"
                     ;;
                 setlimits)
                     check_root
@@ -24667,7 +24737,9 @@ cli_main() {
                     if [ -n "${CUSTOM_IP}" ]; then
                         echo "${CUSTOM_IP} (custom)"
                     else
-                        echo "$(get_public_ip) (auto-detected)"
+                        local _auto_ip; _auto_ip=$(get_public_ip) || _auto_ip=""
+                        [ -n "$_auto_ip" ] || { log_error "The address of this server could not be detected. Set it with: mtproxymax ip <address>"; return 1; }
+                        echo "${_auto_ip} (auto-detected)"
                     fi
                     return 0
                     ;;
@@ -24675,7 +24747,8 @@ cli_main() {
                     check_root
                     CUSTOM_IP=""
                     save_settings
-                    log_success "IP reset to auto-detect ($(CUSTOM_IP="" get_public_ip))"
+                    local _auto_ip; _auto_ip=$(get_public_ip) || _auto_ip=""
+                    log_success "IP reset to auto-detect (${_auto_ip:-not known now})"
                     ;;
                 *)
                     check_root
@@ -28252,10 +28325,10 @@ show_links_menu() {
     draw_header "SHARE LINKS & QR"
 
     local server_ip
-    server_ip=$(get_public_ip)
+    server_ip=$(get_public_ip) || server_ip=""
 
     if [ -z "$server_ip" ]; then
-        log_error "Cannot detect server IP"
+        _no_address_hint
         press_any_key
         return
     fi
@@ -28435,7 +28508,7 @@ show_settings_menu() {
         draw_header "SETTINGS"
         echo ""
         echo -e "  ${BOLD}Port:${NC}        ${PROXY_PORT}"
-        echo -e "  ${BOLD}IP:${NC}          ${CUSTOM_IP:-$(get_public_ip) ${DIM}(auto)${NC}}"
+        echo -e "  ${BOLD}IP:${NC}          ${CUSTOM_IP:-$(get_public_ip || echo unknown) ${DIM}(auto)${NC}}"
         echo -e "  ${BOLD}Domain:${NC}      ${PROXY_DOMAIN}"
         echo -e "  ${BOLD}CPU:${NC}         ${PROXY_CPUS:-unlimited}"
         echo -e "  ${BOLD}Memory:${NC}      ${PROXY_MEMORY:-unlimited}"
@@ -28491,7 +28564,7 @@ show_settings_menu() {
                 press_any_key
                 ;;
             2)
-                local _det_ip; _det_ip=$(CUSTOM_IP="" get_public_ip)
+                local _det_ip; _det_ip=$(CUSTOM_IP="" get_public_ip) || _det_ip=""
                 echo -e "  ${DIM}Detected: ${_det_ip:-unknown}${NC}"
                 echo -en "  ${BOLD}Custom IP [${CUSTOM_IP:-auto}]:${NC} "
                 local ip; read -r ip

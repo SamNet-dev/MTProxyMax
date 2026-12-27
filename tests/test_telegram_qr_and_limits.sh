@@ -145,12 +145,12 @@ assert_not_contains "and never uses the all-fields verb" "setlimits" "$(cat "$CA
 : > "$CALLS"
 run_cmd "/mp_setlimit alice 100 5" >/dev/null
 assert_contains "a two-field set sends the connection cap" "secret setlimit alice conns 100" "$(cat "$CALLS")"
-assert_contains "a two-field set sends the IP cap" "secret setlimit alice ips 5" "$(cat "$CALLS")"
+assert_contains "a two-field set sends the IP cap" "secret setlimit alice conns 100 ips 5" "$(cat "$CALLS")"
 assert_not_contains "and still never uses the all-fields verb" "setlimits" "$(cat "$CALLS")"
 
 : > "$CALLS"
 run_cmd "/mp_setlimit alice 100 5 10G" >/dev/null
-assert_contains "a three-field set sends the quota" "secret setlimit alice quota 10G" "$(cat "$CALLS")"
+assert_contains "a three-field set sends the quota" "secret setlimit alice conns 100 ips 5 quota 10G" "$(cat "$CALLS")"
 assert_not_contains "and still never uses the all-fields verb" "setlimits" "$(cat "$CALLS")"
 
 # An empty field is "leave it alone", so nothing at all must be sent for it —
