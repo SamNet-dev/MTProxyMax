@@ -185,6 +185,7 @@ COVER_SHIELD_ENABLED="false"
 COVER_FALLBACK_TARGET="https://cloudflare.com"
 PORTAL_ENABLED="false"
 PORTAL_PORT="8080"
+PORTAL_BIND=""                  # Empty = all addresses of this server
 WEBUI_ENABLED="false"
 WEBUI_PORT="8440"
 WEBUI_BIND="127.0.0.1"
@@ -872,7 +873,7 @@ _SETTINGS_KEYS=(
     DDNS_RECORD_NAME TCP_BOOST_ENABLED TCP_CLEAN_ENABLED SOCKET_BOOST_ENABLED TLS_PAD_ENABLED
     HONEYPOT_ENABLED AUTO_HEAL_ENABLED TCP_FASTPATH_ENABLED RAM_TUNE_ENABLED PORT_HOP_RANGES
     CPU_TUNE_ENABLED SCANNER_SHIELD_ENABLED BBR_ECN_ENABLED ANTI_DPI_SHIELD_ENABLED
-    COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED PORTAL_PORT WEBUI_ENABLED
+    COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED PORTAL_PORT PORTAL_BIND WEBUI_ENABLED
     WEBUI_PORT WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME
 )
 # What this process started from: the value in memory after the last load or save, and the
@@ -1072,6 +1073,7 @@ COVER_SHIELD_ENABLED='${COVER_SHIELD_ENABLED}'
 COVER_FALLBACK_TARGET='${COVER_FALLBACK_TARGET}'
 PORTAL_ENABLED='${PORTAL_ENABLED}'
 PORTAL_PORT='${PORTAL_PORT}'
+PORTAL_BIND='${PORTAL_BIND}'
 WEBUI_ENABLED='${WEBUI_ENABLED}'
 WEBUI_PORT='${WEBUI_PORT}'
 WEBUI_BIND='${WEBUI_BIND}'
@@ -1143,6 +1145,7 @@ _normalise_settings() {
     [[ "$MASKING_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$MASKING_PORT" -le 65535 ] || MASKING_PORT=443
     [[ "$PORTAL_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
     [[ "$WEBUI_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
+    [[ "${PORTAL_BIND:-}" =~ ^[0-9a-fA-F.:]*$ ]] || PORTAL_BIND="127.0.0.1"
     [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
     [[ "${MASKING_ENABLED:-true}" == "false" ]] || MASKING_ENABLED="true"
     [[ -z "${MASKING_RELAY_MAX_BYTES:-}" ]] || [[ "$MASKING_RELAY_MAX_BYTES" =~ ^([1-9][0-9]*|0)$ ]] || MASKING_RELAY_MAX_BYTES=""
@@ -1201,7 +1204,7 @@ save_secrets() {
     _save_secrets_locked "$_replace" || _rc=1
     _release_file_lock "$_lock"
     # Never leave changes in memory that are not on the disk.
-    [ "$_rc" -eq 0 ] || load_secrets
+    if [ "$_rc" -eq 0 ]; then _refresh_portal; else load_secrets; fi
     return "$_rc"
 }
 
@@ -7792,7 +7795,8 @@ PY
             echo "Label,Type,Secret,Status,Created,Max_Connections,Quota_Bytes,Used_Bytes,Notes" > "$outfile"
             for ((i=0; i<count; i++)); do
                 local label="${SECRETS_LABELS[$i]}"
-                local st="ACTIVE"; [ "${SECRETS_ENABLED[$i]}" = "false" ] && st="DISABLED"
+                _user_status "${SECRETS_ENABLED[$i]}" "${SECRETS_EXPIRES[$i]:-0}"
+                local st="${_USER_STATUS^^}"
                 local bytes_used; bytes_used=$(_report_lookup_bytes "$label")
                 local notes="${SECRETS_NOTES[$i]:-}"
                 notes="${notes//$'\r'/}"
@@ -7804,7 +7808,8 @@ PY
             if [ -n "$web_rows" ]; then
                 while IFS='|' read -r w_user w_enabled w_conns _w_ips w_quota w_exp || [ -n "$w_user" ]; do
                     [ -n "$w_user" ] || continue
-                    local w_st="ACTIVE"; [ "$w_enabled" = "false" ] && w_st="DISABLED"
+                    _user_status "$w_enabled" "${w_exp:-0}"
+                    local w_st="${_USER_STATUS^^}"
                     local w_used; w_used=$(_report_lookup_bytes "$w_user")
                     echo "${w_user},Telemt WEB,,${w_st},,${w_conns:-0},${w_quota:-0},${w_used},\"WEB (${w_exp:-never})\"" >> "$outfile"
                 done <<< "$web_rows"
@@ -7817,10 +7822,10 @@ PY
             local rows_html=""
             for ((i=0; i<count; i++)); do
                 local label="${SECRETS_LABELS[$i]}"
-                local is_en="${SECRETS_ENABLED[$i]}"
+                _user_status "${SECRETS_ENABLED[$i]}" "${SECRETS_EXPIRES[$i]:-0}"
                 local st_html="<span class='badge badge-ok'>ACTIVE</span>"
-                if [ "$is_en" = "false" ]; then
-                    st_html="<span class='badge badge-off'>DISABLED</span>"
+                if [ "$_USER_STATUS" != Active ]; then
+                    st_html="<span class='badge badge-off'>${_USER_STATUS^^}</span>"
                     disabled_cnt=$((disabled_cnt + 1))
                 else
                     active_cnt=$((active_cnt + 1))
@@ -7844,8 +7849,9 @@ PY
                 while IFS='|' read -r w_user w_enabled _w_conns w_ips w_quota w_exp || [ -n "$w_user" ]; do
                     [ -n "$w_user" ] || continue
                     local w_st_html="<span class='badge badge-ok'>ACTIVE</span>"
-                    if [ "$w_enabled" = "false" ]; then
-                        w_st_html="<span class='badge badge-off'>DISABLED</span>"
+                    _user_status "$w_enabled" "${w_exp:-0}"
+                    if [ "$_USER_STATUS" != Active ]; then
+                        w_st_html="<span class='badge badge-off'>${_USER_STATUS^^}</span>"
                         disabled_cnt=$((disabled_cnt + 1))
                     else
                         active_cnt=$((active_cnt + 1))
@@ -7900,7 +7906,7 @@ tr:hover { background: #1e293b; }
 EOF
             {
                 printf '<p class="meta">Server: <strong>%s</strong> &middot; Generated on: <strong>%s</strong></p>\n' "$(_html_escape "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")" "$(_html_escape "$gen_utc")"
-                printf '<div class="kpis"><div class="kpi"><div class="kpi-label">Total Users</div><div class="kpi-val">%d</div></div><div class="kpi"><div class="kpi-label">Active</div><div class="kpi-val" style="color:#4ade80">%d</div></div><div class="kpi"><div class="kpi-label">Disabled</div><div class="kpi-val" style="color:#f87171">%d</div></div><div class="kpi"><div class="kpi-label">Total Traffic</div><div class="kpi-val" style="color:#38bdf8">%s</div></div></div>\n' "$total_users" "$active_cnt" "$disabled_cnt" "$(_html_escape "$(format_bytes "$total_bytes")")"
+                printf '<div class="kpis"><div class="kpi"><div class="kpi-label">Total Users</div><div class="kpi-val">%d</div></div><div class="kpi"><div class="kpi-label">Active</div><div class="kpi-val" style="color:#4ade80">%d</div></div><div class="kpi"><div class="kpi-label">Disabled / Expired</div><div class="kpi-val" style="color:#f87171">%d</div></div><div class="kpi"><div class="kpi-label">Total Traffic</div><div class="kpi-val" style="color:#38bdf8">%s</div></div></div>\n' "$total_users" "$active_cnt" "$disabled_cnt" "$(_html_escape "$(format_bytes "$total_bytes")")"
                 printf '<table>\n<tr><th>User Label</th><th>Type</th><th>Status</th><th>Quota Limit</th><th>Data Used</th><th>Tags / Notes</th></tr>\n'
                 printf '%s' "$rows_html"
                 printf '</table>\n</div>\n</body>\n</html>\n'
@@ -11454,6 +11460,27 @@ _iso_to_epoch() {
     echo "0"
 }
 
+# What a user sees: sets _USER_STATUS to Active, Disabled or Expired.
+# $1: enabled (true/false), $2: the stored expiry date
+_user_status() {
+    local _now _e
+    _USER_STATUS=Disabled
+    # A user with a date that does not exist is off
+    _valid_expiry "${2:-0}" || return 0
+    case "$_VALID_VALUE" in
+    0) ;;
+    *Z)
+        TZ=UTC printf -v _now '%(%Y-%m-%dT%H:%M:%S)T' -1
+        [[ "${_VALID_VALUE%%[.Z]*}" > "$_now" ]] || { _USER_STATUS=Expired; return 0; }
+        ;;
+    *)
+        _e=$(_iso_to_epoch "$_VALID_VALUE")
+        [ "$_e" -eq 0 ] || [ "$_e" -gt "$(date +%s)" ] || { _USER_STATUS=Expired; return 0; }
+        ;;
+    esac
+    [ "$1" != true ] || _USER_STATUS=Active
+}
+
 # Format an epoch as a UTC string, in-process.
 # The usual `date -d "@epoch" || date -r epoch` chain cannot work on Alpine: GNU takes
 # -d, BSD takes -r, and busybox takes neither (its -r reads the timestamp of a *file*).
@@ -12469,126 +12496,265 @@ admin_list() {
 
 
 # ── Section 13e: Decoupled Self-Service Web Portal v2 ─────────
-_portal_write_token_json() {
-    local token="$1" json_payload="$2"
-    [ -n "$token" ] || return 0
-    local h
-    h=$(_sha256_hex "$token") || return 0
-    [ -n "$h" ] && printf '%s\n' "$json_payload" > "${PORTAL_WWW}/u/${h}.json" && chmod 644 "${PORTAL_WWW}/u/${h}.json" 2>/dev/null || true
-    local lower="${token,,}"
-    if [ "$lower" != "$token" ]; then
-        h=$(_sha256_hex "$lower") || return 0
-        [ -n "$h" ] && printf '%s\n' "$json_payload" > "${PORTAL_WWW}/u/${h}.json" && chmod 644 "${PORTAL_WWW}/u/${h}.json" 2>/dev/null || true
+# The address for links in the portal and the Web UI. It is looked up at most once an hour;
+# when that fails, the last known one is used. Prints nothing when it was never known.
+_server_address() {
+    local _file="${INSTALL_DIR}/.public_ip" _ip=""
+    if [ -n "${CUSTOM_IP:-}" ]; then printf '%s\n' "$CUSTOM_IP"; return 0; fi
+    if [ -n "$(find "$_file" -mmin -60 2>/dev/null)" ]; then read -r _ip < "$_file" || true; fi
+    if [ -z "$_ip" ]; then
+        _ip=$(get_public_ip 2>/dev/null) || _ip=""
+        if [ -n "$_ip" ]; then
+            { printf '%s\n' "$_ip" > "$_file"; } 2>/dev/null || true
+        elif [ -f "$_file" ]; then
+            read -r _ip < "$_file" || true
+        fi
+    fi
+    [ -z "$_ip" ] || printf '%s\n' "$_ip"
+}
+
+# Bring the user pages of the portal up to date after a change to a user. The background
+# service also does this every minute, for the traffic figures.
+_refresh_portal() {
+    [ -d "${PORTAL_WWW}/u" ] || return 0
+    portal_export_data </dev/null >/dev/null 2>&1 || true
+}
+
+# Run "mtproxymax _run-$1" ($1 is portal or webui, $2 its description) in the background.
+# The init system does it, so that it comes back after a reboot or a crash. Without one it
+# is an ordinary background process. Usually ready within a second; the caller checks.
+_web_service_start() {
+    local _name="mtproxymax-$1" _init=none
+    if [ "$(id -u)" -eq 0 ] && [ -x "${INSTALL_DIR}/mtproxymax" ]; then _init=$(detect_init_system); fi
+    case "$_init" in
+    systemd)
+        # KillMode: a user change started from the Web UI may finish when it is restarted
+        cat > "${SYSTEMD_DIR}/${_name}.service" << SERVICE_EOF || return 1
+[Unit]
+Description=MTProxyMax $2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash ${INSTALL_DIR}/mtproxymax _run-$1
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable "${_name}.service" >/dev/null 2>&1 ||
+            log_warn "It will not start by itself after a reboot. Run: systemctl enable ${_name}"
+        systemctl restart "${_name}.service" >/dev/null 2>&1
+        ;;
+    openrc)
+        cat > "${INITD_DIR}/${_name}" << OPENRC_EOF || return 1
+#!/sbin/openrc-run
+# MTProxyMax $2
+# Auto-generated — do not edit manually
+
+name="${_name}"
+description="MTProxyMax $2"
+
+supervisor=supervise-daemon
+command="/bin/bash"
+command_args="${INSTALL_DIR}/mtproxymax _run-$1"
+respawn_delay=5
+respawn_max=0
+pidfile="/run/\${RC_SVCNAME}.pid"
+
+depend() {
+    need net
+    use dns logger
+}
+OPENRC_EOF
+        chmod +x "${INITD_DIR}/${_name}"
+        openrc_enable_service "$_name" default ||
+            log_warn "It will not start by itself after a reboot. Run: rc-update add ${_name} default"
+        rc-service "$_name" restart >/dev/null 2>&1
+        ;;
+    *)
+        # Like nohup: keep running when the terminal closes
+        ( trap '' HUP; "_$1_run" ) </dev/null >/dev/null 2>&1 &
+        log_info "Without systemd or OpenRC it does not start by itself after a reboot"
+        ;;
+    esac
+}
+
+# Stop it and do not start it again at boot. Safe when it was never a service.
+_web_service_remove() {
+    local _name="mtproxymax-$1"
+    if [ -f "${SYSTEMD_DIR}/${_name}.service" ]; then
+        systemctl disable --now "${_name}.service" >/dev/null 2>&1 || true
+        rm -f "${SYSTEMD_DIR:?}/${_name:?}.service" || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ -f "${INITD_DIR}/${_name}" ]; then
+        rc-service "$_name" stop >/dev/null 2>&1 || true
+        rc-update del "$_name" default >/dev/null 2>&1 || true
+        rm -f "${INITD_DIR:?}/${_name:?}" || true
     fi
 }
 
-portal_is_running() {
-    if [ -f "$PORTAL_PID_FILE" ]; then
-        local pid; pid=$(cat "$PORTAL_PID_FILE" 2>/dev/null)
-        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-    fi
+# Print the PID from file $1 if that process still runs our server; $2 is a part of its
+# command line. After a reboot the number can belong to any other program.
+_web_server_pid() {
+    local _pid=""
+    [ -f "$1" ] || return 1
+    read -r _pid < "$1" 2>/dev/null || true
+    [[ "$_pid" =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/${_pid}/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null | grep -cF -- "$2" >/dev/null || return 1
+    printf '%s\n' "$_pid"
+}
+
+# Stop the server of PID file $1 ($2 as above). Returns 1 when it was not running.
+_web_server_kill() {
+    local _pid _i=0 _file="$1"
+    if ! _pid=$(_web_server_pid "$_file" "$2"); then rm -f "${_file:?}"; return 1; fi
+    kill "$_pid" 2>/dev/null || true
+    while [ "$_i" -lt 15 ] && kill -0 "$_pid" 2>/dev/null; do
+        sleep 0.2 2>/dev/null || sleep 1
+        _i=$((_i + 1))
+    done
+    ! _web_server_pid "$_file" "$2" >/dev/null || kill -9 "$_pid" 2>/dev/null || true
+    rm -f "${_file:?}"
+}
+
+# Wait up to 10 seconds until the server of PID file $1 ($2 as above) listens on port $3
+_web_server_wait() {
+    local _pid _end=$((SECONDS + 10))
+    while [ "$SECONDS" -lt "$_end" ]; do
+        if _pid=$(_web_server_pid "$1" "$2") && _port_listening "$3" && _pid_listens_on "$_pid" "$3"; then return 0; fi
+        sleep 0.3 2>/dev/null || sleep 1
+    done
     return 1
 }
 
-portal_stop() {
-    if [ -f "$PORTAL_PID_FILE" ]; then
-        local pid; pid=$(cat "$PORTAL_PID_FILE" 2>/dev/null)
-        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            local i=0
-            while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
-                sleep 0.2 2>/dev/null || sleep 1
-                i=$((i + 1))
-            done
-            kill -9 "$pid" 2>/dev/null || true
-            log_success "Self-Service Portal stopped (PID ${pid})"
-        fi
-        rm -f "$PORTAL_PID_FILE"
-    fi
+# Would another program keep our server ($1, $2 as above) from opening port $3?
+_web_port_taken() {
+    local _pid
+    _port_listening "$3" || return 1
+    ! { _pid=$(_web_server_pid "$1" "$2") && _pid_listens_on "$_pid" "$3"; }
 }
 
-portal_export_data() {
+portal_is_running() {
+    _web_server_pid "$PORTAL_PID_FILE" "http.server" >/dev/null
+}
+
+portal_stop() {
+    local _was=false _pid
+    if _pid=$(_web_server_pid "$PORTAL_PID_FILE" "http.server"); then _was=true; fi
+    _web_service_remove portal
+    _web_server_kill "$PORTAL_PID_FILE" "http.server" || true
+    [ "$_was" = false ] || log_success "Self-Service Portal stopped (PID ${_pid})"
+}
+
+# Turn the portal off completely: no server, no user pages left on the disk
+portal_disable() {
+    PORTAL_ENABLED="false"
+    save_settings || return 1
+    portal_stop
+    # Not while another command writes new pages
+    local _lock=""
+    if _take_file_lock "${PORTAL_DIR}/.portal.lock" 20 2>/dev/null; then _lock="$_LOCK_FD"; fi
+    rm -rf "${PORTAL_WWW:?}/u" "${PORTAL_WWW:?}/meta.json" "${PORTAL_DIR:?}/.qr"
+    _release_file_lock "$_lock"
+    log_success "Portal disabled: the server is off and all user pages are deleted"
+}
+
+# Write one page per user key (u/<sha256 of the key>.json). Without "force" only while the
+# portal is enabled. A subshell, because it is also called while a command has settings in
+# memory that are not saved yet. Pages are replaced one by one, so a lookup never fails
+# meanwhile, and pages of removed users and old keys are deleted at the end.
+portal_export_data() (
     load_settings
     if [ "${1:-}" != "force" ] && [ "${PORTAL_ENABLED:-false}" != "true" ]; then return 0; fi
-    mkdir -p "${PORTAL_WWW}/u" 2>/dev/null || true
-    # Remove legacy cleartext user dump if present and refresh per-token storage.
-    rm -f "$PORTAL_DATA" "${PORTAL_WWW}/data.json" "${PORTAL_WWW}/u/"*.json 2>/dev/null || true
-    cat > "${PORTAL_WWW}/u/index.html" <<'UINDEX_EOF'
-<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>Forbidden</title></head><body>403 Forbidden</body></html>
-UINDEX_EOF
-    chmod 644 "${PORTAL_WWW}/u/index.html" 2>/dev/null || true
+    umask 022
+    mkdir -p "${PORTAL_WWW}/u" || return 1
+    _take_file_lock "${PORTAL_DIR}/.portal.lock" 20 || { log_error "Another command is writing the portal. Try again."; return 1; }
+    # Disabled while this waited for the lock
+    load_settings
+    if [ "${1:-}" != "force" ] && [ "${PORTAL_ENABLED:-false}" != "true" ]; then return 0; fi
+    local stage qr_dir="${PORTAL_DIR}/.qr" n=0 can_qr=false ip updated_utc
+    stage=$(mktemp -d "${PORTAL_DIR}/.new.XXXXXX") || return 1
+    trap 'rm -rf -- "${stage:?}"' EXIT
+    mkdir "$stage/u" "$stage/t" && (umask 077; mkdir -p "$qr_dir") || return 1
+    : > "$stage/rows"
 
     _load_all_cumulative_user_stats 2>/dev/null || true
-    local ip; ip=$(get_public_ip 2>/dev/null || echo "")
-    [ -z "$ip" ] && ip="127.0.0.1"
-    local updated_utc; updated_utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
-    local srv_label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
+    ip=$(_server_address) || ip=""
+    updated_utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+    if command -v base64 >/dev/null 2>&1 && { command -v qrencode >/dev/null 2>&1 || python3 -c 'import qrcode' >/dev/null 2>&1; }; then
+        can_qr=true
+    fi
+    local -A qr_used=()
 
-    cat > "${PORTAL_WWW}/meta.json" <<META_EOF
-{
-  "server_label": "$(_json_escape "$srv_label")",
-  "version": "$(_json_escape "$VERSION")",
-  "port": ${PROXY_PORT:-443},
-  "updated_at": "$(_json_escape "$updated_utc")"
-}
-META_EOF
-    chmod 644 "${PORTAL_WWW}/meta.json" 2>/dev/null || true
+    # Usage: _portal_add <qr file> <label> <kind> <endpoint> <status> <used> <quota> <ips>
+    #        <expires> <link> <web link> <key>...
+    _portal_add() {
+        local cache="$1" link="${10}" known="" qr="" field row="" key k=0
+        shift
+        if [ "$can_qr" = true ] && [ -n "$link" ]; then
+            # Drawing a QR code is slow, and most links never change
+            qr_used["$cache"]=1
+            if [ -f "${qr_dir}/${cache}" ]; then { read -r known; read -r qr; } < "${qr_dir}/${cache}" || true; fi
+            if [ "$known" != "$link" ]; then
+                qr=$(_qr_data_uri "$link") || qr=""
+                (umask 077; printf '%s\n%s\n' "$link" "$qr" > "${qr_dir}/${cache}") || true
+            fi
+        fi
+        for field in "${@:1:10}" "$qr"; do
+            field="${field//[\\\"[:cntrl:]]/}"
+            row+="${field}"$'\037'
+        done
+        printf '%s\n' "$row" >> "$stage/rows" || return 1
+        n=$((n + 1))
+        shift 10
+        for key; do
+            [ -n "$key" ] || continue
+            k=$((k + 1))
+            printf '%s' "$key" > "$stage/t/${n}-${k}" || return 1
+        done
+    }
 
-    local proto_kind="MTProto FakeTLS (EE)"
-    [ "${MASKING_ENABLED:-true}" = "false" ] && proto_kind="MTProto Plain (DD)"
+    local kind="MTProto FakeTLS (EE)" form
+    [ "${MASKING_ENABLED:-true}" != "false" ] || kind="MTProto Plain (DD)"
+    form=$(build_faketls_secret "@")
 
+    local label secret created enabled _mc _mi _q _ex _notes _adtag fs ips link link_url
     if [ -f "$SECRETS_FILE" ]; then
         while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
-            [[ "$label" =~ ^# ]] && continue; [ -z "$secret" ] && continue
-            local fs; fs=$(build_faketls_secret "$secret")
-            local ui=${_batch_cum_in["$label"]:-0} uo=${_batch_cum_out["$label"]:-0}
-            local total_b=$((ui + uo))
-            local q_raw="${_q:-0}"
-            [[ "$q_raw" =~ ^[0-9]+$ ]] || q_raw=0
-            local pct=0; [ "$q_raw" -gt 0 ] && pct=$(awk -v b="$total_b" -v q="$q_raw" 'BEGIN {p=int((q>0 ? b/q*100 : 0)+0.5); if(p>100)p=100; print p}')
-            local ips_fmt="Unlimited"
-            [[ "${_mi:-0}" =~ ^[1-9][0-9]*$ ]] && ips_fmt="${_mi} IPs"
-            local st_str="Active"; [ "$enabled" != "true" ] && st_str="Disabled"
-            local q_human="Unlimited"; [ "$q_raw" -gt 0 ] && q_human=$(format_human_bytes "$q_raw")
-            local exp_str="${_ex:-never}"
-            [ "$exp_str" = "0" ] || [ -z "$exp_str" ] && exp_str="never"
-            local link_url="https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
-            local tg_link="tg://proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
-            local qr_uri=""; qr_uri=$(_qr_data_uri "$tg_link" 2>/dev/null || echo "")
-
-            local payload
-            payload=$(cat <<USER_JSON_EOF
-{
-  "label": "$(_json_escape "$label")",
-  "kind": "$(_json_escape "$proto_kind")",
-  "endpoint": "$(_json_escape "${ip}:${PROXY_PORT}")",
-  "status": "${st_str}",
-  "used_bytes": ${total_b},
-  "used_human": "$(_json_escape "$(format_human_bytes "$total_b")")",
-  "quota_bytes": ${q_raw},
-  "quota_human": "$(_json_escape "$q_human")",
-  "usage_percent": ${pct},
-  "ips_limit": "$(_json_escape "$ips_fmt")",
-  "expires": "$(_json_escape "$exp_str")",
-  "link": "$(_json_escape "$tg_link")",
-  "web_link": "$(_json_escape "$link_url")",
-  "qr_data_uri": "$(_json_escape "$qr_uri")",
-  "updated_at": "$(_json_escape "$updated_utc")"
-}
-USER_JSON_EOF
-)
-            _portal_write_token_json "$fs" "$payload"
-            _portal_write_token_json "$secret" "$payload"
+            [[ "$label" =~ ^# ]] && continue
+            [ -n "$secret" ] || continue
+            fs="${form/@/$secret}"
+            _user_status "$enabled" "$_ex"
+            [[ "${_q:-}" =~ ^[0-9]+$ ]] || _q=0
+            ips="Unlimited"
+            if [[ "${_mi:-0}" =~ ^[1-9][0-9]*$ ]]; then ips="${_mi} IPs"; fi
+            case "${_ex:-}" in "" | 0) _ex=never ;; esac
+            link="" link_url=""
+            if [ -n "$ip" ]; then
+                link="tg://proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
+                link_url="https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
+            fi
+            _portal_add "$label" "$label" "$kind" "${ip:-unknown}:${PROXY_PORT}" "$_USER_STATUS" \
+                "$((${_batch_cum_in["$label"]:-0} + ${_batch_cum_out["$label"]:-0}))" "$_q" "$ips" "$_ex" \
+                "$link" "$link_url" "$fs" "$secret" || return 1
+            # People also paste keys in capitals; the page looks for the small letters too
+            if [ "${fs,,}" != "$fs" ] || [ "${secret,,}" != "$secret" ]; then
+                printf '%s' "${fs,,}" > "$stage/t/${n}-3" && printf '%s' "${secret,,}" > "$stage/t/${n}-4" || return 1
+            fi
         done < "$SECRETS_FILE"
     fi
 
     # Also export Telemt WEB users when WEB import metadata exists.
     if [ -f "${CONFIG_DIR}/.web-import.json" ] && [ -r "${CONFIG_DIR}/config.toml" ] && command -v python3 >/dev/null 2>&1; then
-        local w_json; w_json=$(_web_users_dump_json)
+        local w_json w_rows="" w_user w_en w_ips w_q w_exp w_key w_link w_sec w_srv
+        w_json=$(_web_users_dump_json)
         if [ -n "$w_json" ] && [ "$w_json" != "[]" ]; then
-            local w_rows
             w_rows=$(python3 - "$w_json" <<'PY' 2>/dev/null || true
 import json, sys
 from urllib.parse import parse_qs, urlsplit
@@ -12612,50 +12778,111 @@ for u in json.loads(sys.argv[1]):
     ]))
 PY
 )
-            while IFS='|' read -r w_user w_en w_ips w_q w_exp w_key w_link w_sec w_srv || [ -n "$w_user" ]; do
-                [ -n "$w_user" ] || continue
-                local w_ui=${_batch_cum_in["$w_user"]:-0} w_uo=${_batch_cum_out["$w_user"]:-0}
-                local w_total=$((w_ui + w_uo))
-                [[ "${w_q:-0}" =~ ^[0-9]+$ ]] || w_q=0
-                local w_pct=0; [ "$w_q" -gt 0 ] && w_pct=$(awk -v b="$w_total" -v q="$w_q" 'BEGIN {p=int((q>0 ? b/q*100 : 0)+0.5); if(p>100)p=100; print p}')
-                local w_ips_fmt="Unlimited"
-                [[ "${w_ips:-0}" =~ ^[1-9][0-9]*$ ]] && w_ips_fmt="${w_ips} IPs"
-                local w_st="Active"; [ "$w_en" != "true" ] && w_st="Disabled"
-                local w_qhuman="Unlimited"; [ "$w_q" -gt 0 ] && w_qhuman=$(format_human_bytes "$w_q")
-                local w_qr=""; [ -n "$w_link" ] && w_qr=$(_qr_data_uri "$w_link" 2>/dev/null || echo "")
+        fi
+        while IFS='|' read -r w_user w_en w_ips w_q w_exp w_key w_link w_sec w_srv || [ -n "$w_user" ]; do
+            [ -n "$w_user" ] || continue
+            _user_status "$w_en" "$w_exp"
+            [[ "${w_q:-}" =~ ^[0-9]+$ ]] || w_q=0
+            ips="Unlimited"
+            if [[ "${w_ips:-0}" =~ ^[1-9][0-9]*$ ]]; then ips="${w_ips} IPs"; fi
+            _portal_add "web.${w_user}" "$w_user" "Telemt WEB" "${w_srv:-WEB}" "$_USER_STATUS" \
+                "$((${_batch_cum_in["$w_user"]:-0} + ${_batch_cum_out["$w_user"]:-0}))" "$w_q" "$ips" "${w_exp:-never}" \
+                "$w_link" "$w_link" "$w_sec" "$w_key" || return 1
+            if [ "${w_sec,,}" != "$w_sec" ]; then printf '%s' "${w_sec,,}" > "$stage/t/${n}-3" || return 1; fi
+        done <<< "$w_rows"
+    fi
 
-                local w_payload
-                w_payload=$(cat <<WEB_JSON_EOF
+    # File names are hashes of the keys: "<sha256>  ./<user number>-<key number>"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$stage/t" && find . -type f -exec sha256sum {} +) > "$stage/hashes" || return 1
+    else
+        local f
+        for f in "$stage/t"/*; do
+            [ -f "$f" ] || continue
+            printf '%s  ./%s\n' "$(_sha256_hex "$(cat "$f")")" "${f##*/}"
+        done > "$stage/hashes" || return 1
+    fi
+    awk -v out="$stage/u" -v now="$updated_utc" '
+        function human(b) {
+            if (b < 1024) return b " B"
+            if (b < 1048576) return sprintf("%.1f KB", b / 1024)
+            if (b < 1073741824) return sprintf("%.2f MB", b / 1048576)
+            if (b < 1099511627776) return sprintf("%.2f GB", b / 1073741824)
+            return sprintf("%.2f TB", b / 1099511627776)
+        }
+        function text(key, value, end) { print "  \"" key "\": \"" value "\"" end > f }
+        BEGIN { FS = "\037" }
+        FNR == NR {
+            split($0, part, " ")
+            sub(/^\.\//, "", part[2])
+            split(part[2], id, "-")
+            hashes[id[1]] = hashes[id[1]] " " part[1]
+            next
+        }
+        {
+            pct = 0
+            if ($6 + 0 > 0) { pct = int($5 / $6 * 100 + 0.5); if (pct > 100) pct = 100 }
+            count = split(hashes[FNR], name, " ")
+            for (i = 1; i <= count; i++) {
+                f = out "/" name[i] ".json"
+                print "{" > f
+                text("label", $1, ",")
+                text("kind", $2, ",")
+                text("endpoint", $3, ",")
+                text("status", $4, ",")
+                print "  \"used_bytes\": " $5 "," > f
+                text("used_human", human($5 + 0), ",")
+                print "  \"quota_bytes\": " $6 "," > f
+                text("quota_human", ($6 + 0 > 0 ? human($6 + 0) : "Unlimited"), ",")
+                print "  \"usage_percent\": " pct "," > f
+                text("ips_limit", $7, ",")
+                text("expires", $8, ",")
+                text("link", $9, ",")
+                text("web_link", $10, ",")
+                text("qr_data_uri", $11, ",")
+                text("updated_at", now, "")
+                print "}" > f
+                close(f)
+            }
+        }' "$stage/hashes" "$stage/rows" || return 1
+
+    cat > "$stage/meta.json" <<META_EOF || return 1
 {
-  "label": "$(_json_escape "$w_user")",
-  "kind": "Telemt WEB",
-  "endpoint": "$(_json_escape "${w_srv:-WEB}")",
-  "status": "${w_st}",
-  "used_bytes": ${w_total},
-  "used_human": "$(_json_escape "$(format_human_bytes "$w_total")")",
-  "quota_bytes": ${w_q},
-  "quota_human": "$(_json_escape "$w_qhuman")",
-  "usage_percent": ${w_pct},
-  "ips_limit": "$(_json_escape "$w_ips_fmt")",
-  "expires": "$(_json_escape "${w_exp:-never}")",
-  "link": "$(_json_escape "$w_link")",
-  "web_link": "$(_json_escape "$w_link")",
-  "qr_data_uri": "$(_json_escape "$w_qr")",
+  "server_label": "$(_json_escape "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")",
+  "version": "$(_json_escape "$VERSION")",
+  "port": ${PROXY_PORT:-443},
   "updated_at": "$(_json_escape "$updated_utc")"
 }
-WEB_JSON_EOF
-)
-                [ -n "$w_sec" ] && _portal_write_token_json "$w_sec" "$w_payload"
-                [ -n "$w_key" ] && _portal_write_token_json "$w_key" "$w_payload"
-            done <<< "$w_rows"
-        fi
+META_EOF
+    cat > "$stage/index.html" <<'UINDEX_EOF' || return 1
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>Forbidden</title></head><body>403 Forbidden</body></html>
+UINDEX_EOF
+
+    # Publish
+    local file i
+    local -a files=("$stage/u"/*.json)
+    local -A current=()
+    if [ -e "${files[0]}" ]; then
+        for file in "${files[@]}"; do current["${file##*/}"]=1; done
+        for ((i = 0; i < ${#files[@]}; i += 500)); do
+            mv -f "${files[@]:i:500}" "${PORTAL_WWW}/u/" || return 1
+        done
     fi
-}
+    mv -f "$stage/index.html" "${PORTAL_WWW}/u/index.html" && mv -f "$stage/meta.json" "${PORTAL_WWW}/meta.json" || return 1
+    for file in "${PORTAL_WWW}/u"/*.json; do
+        [ -n "${current["${file##*/}"]:-}" ] || rm -f "${file:?}"
+    done
+    for file in "$qr_dir"/*; do
+        [ -n "${qr_used["${file##*/}"]:-}" ] || rm -f "${file:?}"
+    done
+    # Remove legacy cleartext user dump if present
+    rm -f "${PORTAL_DATA:?}" "${PORTAL_WWW:?}/data.json" 2>/dev/null || true
+)
 
 portal_generate() {
     mkdir -p "$PORTAL_WWW"
-    portal_export_data force
-    cat > "${PORTAL_WWW}/index.html" << 'HTML_EOF'
+    portal_export_data force || { log_error "The portal pages could not be written"; return 1; }
+    cat > "${PORTAL_WWW}/.index.new" << 'HTML_EOF'
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -12842,32 +13069,71 @@ if (window.location.hash && window.location.hash.length > 1) {
 </body>
 </html>
 HTML_EOF
-    chmod 644 "${PORTAL_WWW}/index.html" 2>/dev/null || true
+    chmod 644 "${PORTAL_WWW}/.index.new" 2>/dev/null || true
+    mv -f "${PORTAL_WWW}/.index.new" "${PORTAL_WWW}/index.html" || return 1
     log_success "Decoupled Web Portal v2 generated at ${PORTAL_WWW}/index.html"
 }
 
+portal_set_port() {
+    if portal_is_running; then
+        portal_serve "$1"
+        return
+    fi
+    PORTAL_PORT="$1"
+    save_settings || return 1
+    log_success "Portal port set to $1"
+}
+
+# The portal server itself, in the foreground
+_portal_run() {
+    mkdir -p "$PORTAL_DIR" && cd / || return 1
+    printf '%s\n' "$BASHPID" > "$PORTAL_PID_FILE" || return 1
+    exec python3 -I -m http.server "${PORTAL_PORT:-8080}" ${PORTAL_BIND:+--bind "$PORTAL_BIND"} --directory "$PORTAL_WWW" >/dev/null 2>&1
+}
+
+# Usage: portal_serve [port] [--bind <ip>|--bind all]
 portal_serve() {
-    local port="${1:-${PORTAL_PORT:-8080}}"
+    local port="" bind="${PORTAL_BIND:-}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bind)
+                [ -n "${2:-}" ] || { log_error "Usage: mtproxymax portal serve [port] [--bind <ip>|all]"; return 1; }
+                bind="$2"; [ "$bind" != all ] || bind=""
+                shift 2 ;;
+            "") shift ;;
+            *) port="$1"; shift ;;
+        esac
+    done
+    port="${port:-${PORTAL_PORT:-8080}}"
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid portal port: ${port}"; return 1; }
-    portal_generate
-    portal_stop 2>/dev/null || true
-    log_info "Starting Self-Service Web Portal v2 on port ${port}..."
+    [[ "$bind" =~ ^[0-9a-fA-F.:]*$ ]] || { log_error "Invalid address: ${bind}. Use an IP address of this server, 127.0.0.1 or all"; return 1; }
     if ! command -v python3 &>/dev/null; then
         log_error "python3 required to run built-in portal server."
         return 1
     fi
-    mkdir -p "$PORTAL_DIR"
-    nohup python3 -m http.server "$port" --directory "$PORTAL_WWW" >/dev/null 2>&1 &
-    local pid=$!
-    echo "$pid" > "$PORTAL_PID_FILE"
-    chmod 600 "$PORTAL_PID_FILE" 2>/dev/null || true
-    sleep 0.3 2>/dev/null || sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
-        local _pip; _pip=$(get_public_ip 2>/dev/null || get_cached_ip 2>/dev/null || echo "127.0.0.1")
-        log_success "Portal running on http://${_pip}:${port} (PID ${pid})"
+    if [ -z "$bind" ] && _web_port_taken "$PORTAL_PID_FILE" "http.server" "$port"; then
+        log_error "Port ${port} is already in use by another program."
+        return 1
+    fi
+    # The server and the page updates go together
+    [ "${PORTAL_ENABLED:-false}" = "true" ] || log_info "The portal was disabled and is enabled now"
+    PORTAL_ENABLED="true"
+    PORTAL_PORT="$port"
+    PORTAL_BIND="$bind"
+    save_settings || return 1
+    portal_generate || return 1
+    _web_server_kill "$PORTAL_PID_FILE" "http.server" || true
+    log_info "Starting Self-Service Web Portal v2 on port ${port}..."
+    _web_service_start portal "Self-Service Portal" || true
+    if _web_server_wait "$PORTAL_PID_FILE" "http.server" "$port"; then
+        log_success "Portal running on http://${bind:-$(_server_address || true)}:${port} (PID $(cat "$PORTAL_PID_FILE" 2>/dev/null))"
+        case "$bind" in
+        127.* | ::1) ;;
+        *) log_warn "Plain HTTP: anybody on the way can read the links of your users. Better: 'mtproxymax portal serve --bind 127.0.0.1' with HTTPS from NGINX or Caddy in front." ;;
+        esac
     else
-        rm -f "$PORTAL_PID_FILE"
-        log_error "Portal failed to bind port ${port} (port in use or permission denied)."
+        portal_stop >/dev/null 2>&1 || true
+        log_error "Portal failed to bind port ${port} (port in use, or not an address of this server)."
         return 1
     fi
 }
@@ -12906,13 +13172,7 @@ webui_rotate_token() {
 }
 
 webui_is_running() {
-    if [ -f "$WEBUI_PID_FILE" ]; then
-        local pid; pid=$(cat "$WEBUI_PID_FILE" 2>/dev/null)
-        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-    fi
-    return 1
+    _web_server_pid "$WEBUI_PID_FILE" "webui_server.py" >/dev/null
 }
 
 _webui_write_server() {
@@ -12931,6 +13191,9 @@ import socket
 import socketserver
 import subprocess
 import tempfile
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -12946,6 +13209,7 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 LIMIT_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_BODY = 16384
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def cfg_env():
@@ -12998,7 +13262,51 @@ def check_token(provided):
     if not tf.is_file():
         return False
     expected = tf.read_text(encoding="utf-8", errors="replace").strip()
-    return bool(expected) and hmac.compare_digest(expected, (provided or "").strip())
+    # Bytes, because compare_digest refuses text with other characters
+    return bool(expected) and hmac.compare_digest(expected.encode("utf-8"), (provided or "").strip().encode("utf-8"))
+
+
+_failed_logins = {}
+_failed_lock = threading.Lock()
+
+
+def note_failed_login(address):
+    # One line a minute for each address, so that guessing cannot fill the disk
+    now = time.time()
+    with _failed_lock:
+        if len(_failed_logins) > 1000:
+            _failed_logins.clear()
+        if now - _failed_logins.get(address, 0) < 60:
+            return
+        _failed_logins[address] = now
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with cfg_env()["audit_log"].open("a", encoding="utf-8") as log:
+            log.write(f"{stamp} UTC | webui | SECURITY: wrong admin token from {address}\n")
+    except OSError:
+        pass
+
+
+def user_status(enabled, expires):
+    if expires and expires not in ("0", "never"):
+        try:
+            text = expires if "T" in expires else expires + "T23:59:59Z"
+            until = datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00"))
+        except ValueError:
+            return "Disabled"  # the engine leaves out users with a date that does not exist
+        if until <= datetime.now(timezone.utc):
+            return "Expired"
+    return "Active" if enabled else "Disabled"
+
+
+def server_address(env, settings):
+    address = settings.get("CUSTOM_IP", "").strip()
+    if not address:
+        try:
+            address = (env["install_dir"] / ".public_ip").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    return address or os.environ.get("MTPROXYMAX_PUBLIC_IP", "127.0.0.1")
 
 
 def build_native_users(env, settings):
@@ -13006,7 +13314,7 @@ def build_native_users(env, settings):
     stats = load_cum_stats(env["install_dir"])
     domain = settings.get("PROXY_DOMAIN", "cloudflare.com").split(",")[0].strip() or "cloudflare.com"
     port = settings.get("PROXY_PORT", "443")
-    ip = settings.get("CUSTOM_IP", "").strip() or os.environ.get("MTPROXYMAX_PUBLIC_IP", "127.0.0.1")
+    ip = server_address(env, settings)
     masking = settings.get("MASKING_ENABLED", "true") != "false"
     dh = domain.encode("utf-8").hex()
     users = []
@@ -13035,6 +13343,7 @@ def build_native_users(env, settings):
                 "label": label,
                 "kind": "MTProto",
                 "enabled": enabled,
+                "status": user_status(enabled, expires),
                 "created": created,
                 "conns": max_conns,
                 "ips": max_ips,
@@ -13066,15 +13375,19 @@ def build_web_users(env):
                 if isinstance(u, dict):
                     rx, tx = stats.get(u.get("user", ""), (0, 0))
                     u["used"] = rx + tx
+                    u["status"] = user_status(u.get("enabled", True), u.get("expires"))
             return data
         except json.JSONDecodeError:
             pass
     return []
 
 
-def run_cli_action(env, args):
+def run_cli_action(env, args, timeout=60):
     try:
-        return subprocess.run([env["cli"], *args], capture_output=True, text=True, timeout=25, check=False)
+        r = subprocess.run([env["cli"], *args], capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+        return subprocess.CompletedProcess(args, r.returncode, ANSI_RE.sub("", r.stdout), ANSI_RE.sub("", r.stderr))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", f"No answer after {timeout} seconds")
     except (OSError, subprocess.SubprocessError) as e:
         return subprocess.CompletedProcess(args, 1, "", str(e))
 
@@ -13243,7 +13556,7 @@ function renderUsers() {
     return `<tr>
       <td><strong>${esc(u.name)}</strong></td>
       <td><span class="pill">${esc(u.kind)}</span></td>
-      <td><span class="${u.enabled?'st-on':'st-off'}">${u.enabled?'Active':'Disabled'}</span></td>
+      <td><span class="${u.status==='Active'?'st-on':'st-off'}">${esc(u.status)}</span></td>
       <td>${fmtBytes(u.used)} / ${quota}${bar}</td>
       <td>${esc(u.expires || 'never')}</td>
       <td style="display:flex;flex-wrap:wrap;gap:4px;">
@@ -13328,7 +13641,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _authed(self):
-        return check_token(self.headers.get("X-MTProxyMax-Token", ""))
+        provided = self.headers.get("X-MTProxyMax-Token", "")
+        if check_token(provided):
+            return True
+        if provided:
+            note_failed_login(self.client_address[0])
+            time.sleep(1)
+        return False
 
     def do_GET(self):
         parsed = urlsplit(self.path)
@@ -13383,7 +13702,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with tempfile.NamedTemporaryFile(suffix=f".{fmt}", delete=False) as tf:
                 tmp_path = tf.name
             try:
-                r = run_cli_action(env, ["export-report", fmt, tmp_path])
+                r = run_cli_action(env, ["export-report", fmt, tmp_path], 300)
                 if r.returncode != 0 or not os.path.isfile(tmp_path):
                     self._send(500, json.dumps({"error": r.stderr.strip() or "Export failed"}))
                     return
@@ -13444,7 +13763,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(400, json.dumps({"error": "Unsupported action"}))
             return
 
-        r = run_cli_action(env, cmd)
+        r = run_cli_action(env, cmd, 300 if action == "portal_generate" else 60)
         if r.returncode != 0:
             self._send(400, json.dumps({"error": (r.stderr or r.stdout).strip() or "Command failed"}))
             return
@@ -13476,77 +13795,83 @@ PY
 }
 
 webui_stop() {
-    if [ -f "$WEBUI_PID_FILE" ]; then
-        local pid; pid=$(cat "$WEBUI_PID_FILE" 2>/dev/null)
-        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            local i=0
-            while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
-                sleep 0.2 2>/dev/null || sleep 1
-                i=$((i + 1))
-            done
-            kill -9 "$pid" 2>/dev/null || true
-            log_success "Admin Web UI stopped (PID ${pid})"
-        fi
-        rm -f "$WEBUI_PID_FILE"
-    fi
+    local _was=false _pid
+    if _pid=$(_web_server_pid "$WEBUI_PID_FILE" "webui_server.py"); then _was=true; fi
+    _web_service_remove webui
+    _web_server_kill "$WEBUI_PID_FILE" "webui_server.py" || true
+    [ "$_was" = false ] || log_success "Admin Web UI stopped (PID ${_pid})"
+}
+
+# The Web UI server itself, in the foreground
+_webui_run() {
+    webui_ensure_token >/dev/null || return 1
+    _webui_write_server
+    local cli_bin="${INSTALL_DIR}/mtproxymax" pub_ip
+    [ -x "$cli_bin" ] || cli_bin="$0"
+    pub_ip=$(_server_address) || pub_ip=""
+    printf '%s\n' "$BASHPID" > "$WEBUI_PID_FILE" || return 1
+    chmod 600 "$WEBUI_PID_FILE" 2>/dev/null || true
+    export MTPROXYMAX_CLI="$cli_bin" \
+        MTPROXYMAX_INSTALL_DIR="$INSTALL_DIR" \
+        MTPROXYMAX_CONFIG_DIR="$CONFIG_DIR" \
+        MTPROXYMAX_SETTINGS_FILE="$SETTINGS_FILE" \
+        MTPROXYMAX_SECRETS_FILE="$SECRETS_FILE" \
+        MTPROXYMAX_AUDIT_LOG="$_AUDIT_LOG" \
+        MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
+        MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
+        MTPROXYMAX_VERSION="$VERSION" \
+        MTPROXYMAX_PUBLIC_IP="${pub_ip:-127.0.0.1}" \
+        MTPROXYMAX_WEBUI_BIND="${WEBUI_BIND:-127.0.0.1}" \
+        MTPROXYMAX_WEBUI_PORT="${WEBUI_PORT:-8440}"
+    exec python3 -I "${INSTALL_DIR}/webui_server.py"
 }
 
 webui_start() {
     local port="${WEBUI_PORT:-8440}" bind="${WEBUI_BIND:-127.0.0.1}"
+    local old_port="$port" old_bind="$bind" old_enabled="${WEBUI_ENABLED:-false}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --port) port="${2:-}"; shift 2 ;;
-            --bind) bind="${2:-}"; shift 2 ;;
+            --port | --bind)
+                [ -n "${2:-}" ] || { log_error "$1 needs a value. Usage: mtproxymax webui start [--port 8440] [--bind 127.0.0.1]"; return 1; }
+                if [ "$1" = --port ]; then port="$2"; else bind="$2"; fi
+                shift 2 ;;
             *) log_error "Usage: mtproxymax webui start [--port 8440] [--bind 127.0.0.1]"; return 1 ;;
         esac
     done
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid WebUI port: ${port}"; return 1; }
-    [ -n "$bind" ] || bind="127.0.0.1"
+    [[ "$bind" =~ ^[A-Za-z0-9.:_-]+$ ]] || { log_error "Invalid WebUI address: ${bind}"; return 1; }
     command -v python3 >/dev/null 2>&1 || { log_error "python3 is required to run the Admin Web UI."; return 1; }
+    if [ "$bind" = "127.0.0.1" ] && _web_port_taken "$WEBUI_PID_FILE" "webui_server.py" "$port"; then
+        log_error "Port ${port} is already in use by another program."
+        return 1
+    fi
 
-    webui_stop 2>/dev/null || true
+    # The service reads these
+    WEBUI_PORT="$port"
+    WEBUI_BIND="$bind"
+    WEBUI_ENABLED="true"
+    save_settings || return 1
+    _web_server_kill "$WEBUI_PID_FILE" "webui_server.py" || true
     webui_ensure_token >/dev/null
-    _webui_write_server
-
-    local cli_bin="${INSTALL_DIR}/mtproxymax"
-    [ -x "$cli_bin" ] || cli_bin="$0"
 
     if [ "$bind" != "127.0.0.1" ] && [ "$bind" != "::1" ]; then
         log_warn "Binding Admin Web UI to ${bind} exposes HTTP directly; terminate TLS via NGINX/Caddy in front of it."
     fi
 
-    local pub_ip; pub_ip=$(get_public_ip 2>/dev/null || get_cached_ip 2>/dev/null || echo '127.0.0.1')
-    MTPROXYMAX_CLI="$cli_bin" \
-    MTPROXYMAX_INSTALL_DIR="$INSTALL_DIR" \
-    MTPROXYMAX_CONFIG_DIR="$CONFIG_DIR" \
-    MTPROXYMAX_SETTINGS_FILE="$SETTINGS_FILE" \
-    MTPROXYMAX_SECRETS_FILE="$SECRETS_FILE" \
-    MTPROXYMAX_AUDIT_LOG="$_AUDIT_LOG" \
-    MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
-    MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
-    MTPROXYMAX_VERSION="$VERSION" \
-    MTPROXYMAX_PUBLIC_IP="$pub_ip" \
-    MTPROXYMAX_WEBUI_BIND="$bind" \
-    MTPROXYMAX_WEBUI_PORT="$port" \
-        nohup python3 -I "${INSTALL_DIR}/webui_server.py" >/dev/null 2>&1 &
-    local pid=$!
-    echo "$pid" > "$WEBUI_PID_FILE"
-    chmod 600 "$WEBUI_PID_FILE" 2>/dev/null || true
-    sleep 0.4 2>/dev/null || sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
-        WEBUI_PORT="$port"
-        WEBUI_BIND="$bind"
-        WEBUI_ENABLED="true"
-        save_settings
-        log_success "Admin Web UI running at http://${bind}:${port} (PID ${pid})"
+    _web_service_start webui "Admin Web UI" || true
+    if _web_server_wait "$WEBUI_PID_FILE" "webui_server.py" "$port"; then
+        log_success "Admin Web UI running at http://${bind}:${port} (PID $(cat "$WEBUI_PID_FILE" 2>/dev/null))"
         log_info "Retrieve token: mtproxymax webui token"
         if [ "$bind" = "127.0.0.1" ]; then
-            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@${pub_ip}"
+            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@$(_server_address || true)"
         fi
     else
-        rm -f "$WEBUI_PID_FILE"
+        webui_stop >/dev/null 2>&1 || true
         log_error "Admin Web UI failed to start on ${bind}:${port}"
+        WEBUI_PORT="$old_port"
+        WEBUI_BIND="$old_bind"
+        WEBUI_ENABLED="$old_enabled"
+        save_settings || true
         return 1
     fi
 }
@@ -23035,33 +23360,29 @@ cli_main() {
                 enable|on)
                     check_root
                     PORTAL_ENABLED="true"
-                    save_settings
-                    portal_generate
-                    portal_export_data
+                    save_settings || return 1
+                    portal_generate || return 1
                     log_success "Portal enabled"
+                    portal_is_running || log_info "Start the built-in server with: mtproxymax portal serve"
                     ;;
                 disable|off)
                     check_root
-                    PORTAL_ENABLED="false"
-                    save_settings
-                    log_success "Portal disabled"
+                    portal_disable
                     ;;
                 port)
                     check_root
                     [ -z "$1" ] && { echo "${PORTAL_PORT:-8080}"; return 0; }
                     [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { log_error "Invalid port"; return 1; }
-                    PORTAL_PORT="$1"
-                    save_settings
-                    log_success "Portal port set to $1"
+                    portal_set_port "$1"
                     ;;
                 generate)
                     check_root
-                    portal_generate
+                    portal_generate || return 1
                     log_success "Portal HTML and hashed token data generated in ${PORTAL_DIR}"
                     ;;
                 serve|start)
                     check_root
-                    portal_serve "${1:-}"
+                    portal_serve "$@"
                     ;;
                 stop)
                     check_root
@@ -23070,11 +23391,14 @@ cli_main() {
                 status|"")
                     local p_state="STOPPED"
                     portal_is_running && p_state="${GREEN}RUNNING (PID $(cat "$PORTAL_PID_FILE" 2>/dev/null))${NC}" || p_state="${YELLOW}STOPPED${NC}"
-                    echo -e "  ${BOLD}Status Portal:${NC} $([ "${PORTAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}") | Server: ${p_state} (Port: ${PORTAL_PORT:-8080})"
+                    echo -e "  ${BOLD}Status Portal:${NC} $([ "${PORTAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}") | Server: ${p_state} (${PORTAL_BIND:-all addresses}, port ${PORTAL_PORT:-8080})"
                     ;;
-                *) log_error "Usage: mtproxymax portal [enable|disable|port|generate|serve|stop|status]"; return 1 ;;
+                *) log_error "Usage: mtproxymax portal [enable|disable|port|generate|serve [port] [--bind IP]|stop|status]"; return 1 ;;
             esac
             ;;
+
+        _run-portal) load_settings; _portal_run ;; # internal: the services run these
+        _run-webui) load_settings; _webui_run ;;
 
         _internal-web-dump)
             _web_users_dump_json
@@ -23726,14 +24050,10 @@ show_portal_menu() {
         case "$choice" in
             1)
                 if [ "${PORTAL_ENABLED:-false}" = "true" ]; then
-                    PORTAL_ENABLED="false"
-                    save_settings
-                    log_success "Portal disabled"
+                    portal_disable || true
                 else
                     PORTAL_ENABLED="true"
-                    save_settings
-                    portal_generate
-                    log_success "Portal enabled"
+                    save_settings && portal_generate && log_success "Portal enabled" || true
                 fi
                 press_any_key
                 ;;
@@ -23741,17 +24061,14 @@ show_portal_menu() {
                 echo -en "  ${BOLD}Enter new portal port (e.g. 8080):${NC} "
                 local pt; read -r pt
                 if [[ "$pt" =~ ^[0-9]+$ ]] && [ "$pt" -ge 1 ] && [ "$pt" -le 65535 ]; then
-                    PORTAL_PORT="$pt"
-                    save_settings
-                    log_success "Portal port changed to $pt"
+                    portal_set_port "$pt" || true
                 else
                     log_error "Invalid port"
                 fi
                 press_any_key
                 ;;
             3)
-                portal_generate
-                log_success "Portal regenerated"
+                portal_generate && log_success "Portal regenerated" || true
                 press_any_key
                 ;;
             4)
@@ -24199,6 +24516,7 @@ change_web_access() (
         return 1
     fi
     audit_log "web $action $user"
+    _refresh_portal
     printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
 )
 
@@ -27259,15 +27577,34 @@ show_replication_menu() {
 # Was this process started by the background service (bot)?
 _started_by_background_service() {
     local _daemon _pid=$$ _stat
-    _daemon=$(cat "${INSTALL_DIR}/mtproxymax-telegram.pid" 2>/dev/null) || return 1
-    [ -n "$_daemon" ] || return 1
+    # Or by the Web UI, which is restarted as well
+    _daemon=" $(cat "${INSTALL_DIR}/mtproxymax-telegram.pid" "$WEBUI_PID_FILE" 2>/dev/null | tr '\n' ' ') "
     while [ "${_pid:-0}" -gt 0 ] 2>/dev/null; do
-        [ "$_pid" != "$_daemon" ] || return 0
+        [[ "$_daemon" != *" $_pid "* ]] || return 0
         _stat=$(cat "/proc/${_pid}/stat" 2>/dev/null) || return 1
         # pid (name) state ppid; the name can contain spaces
         read -r _ _pid _ <<< "${_stat##*) }"
     done
     return 1
+}
+
+# Restart the portal and the Web UI with the new code. Those started by an old version, or
+# lost at a reboot, become services. Their PID file is deleted only when somebody stops them.
+_web_services_migrate() {
+    if [ "${WEBUI_ENABLED:-false}" = true ] && [ -f "$WEBUI_PID_FILE" ]; then
+        _web_server_kill "$WEBUI_PID_FILE" "webui_server.py" || true
+        _web_service_start webui "Admin Web UI" || true
+    fi
+    if [ "${PORTAL_ENABLED:-false}" = true ] && [ -f "$PORTAL_PID_FILE" ]; then
+        local _pid _port=""
+        if _pid=$(_web_server_pid "$PORTAL_PID_FILE" "http.server"); then
+            # Old versions did not save the port given to "portal serve"
+            _port=$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null | sed -n 's/.*http\.server \([0-9]*\).*/\1/p')
+        fi
+        if [ -n "$_port" ] && [ "$_port" != "$PORTAL_PORT" ]; then PORTAL_PORT="$_port"; save_settings || return 1; fi
+        _web_server_kill "$PORTAL_PID_FILE" "http.server" || true
+        _web_service_start portal "Self-Service Portal" || true
+    fi
 }
 
 # The script file was replaced (self-update, replication, by hand): bring the generated
@@ -27279,7 +27616,7 @@ _started_by_background_service() {
 _post_update_migrate() {
     [ -f "$SETTINGS_FILE" ] && [ "${BASH_SOURCE[0]}" -ef "${INSTALL_DIR}/mtproxymax" ] || return 0
     [ "$(id -u)" -eq 0 ] || return 0
-    case "${1:-}" in install|uninstall|stop) return 0 ;; esac
+    case "${1:-}" in install|uninstall|stop|_run-*) return 0 ;; esac
     local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false
     _new="${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" || return 0
     [ "$(cat "$_lock" 2>/dev/null)" != "$_new" ] || return 0
@@ -27303,6 +27640,7 @@ _post_update_migrate() {
         printf '%s\n' "$_new" > "$_lock" || exit 1
         # The lock must not be inherited by the service
         exec {_fd}>&-
+        _web_services_migrate || true
         ensure_background_service --detached
     ) </dev/null >/dev/null 2>&1 || true
     exec {_fd}>&-
