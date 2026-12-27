@@ -2075,6 +2075,9 @@ _publish_primary_telemt_config() (
     if [ -e "$state" ] || [ -L "$state" ]; then
         chmod 600 "$candidate" || return 1
         _telemt_web_config merge "$candidate" "$state" "$dest" || return 1
+    elif _has_web_section "$dest"; then
+        log_error "config.toml has a WEB endpoint that was never imported, and this step would delete it. Keep it: mtproxymax web import. To drop it, delete the [web] parts from ${dest}"
+        return 1
     fi
     _publish_config_file "$candidate" "$dest"
 )
@@ -6219,7 +6222,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set run update off disable status" -- "${cur}") )
             ;;
         web)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare users add link info setlimit enable disable rotate remove" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare apply users add link info setlimit enable disable rotate remove" -- "${cur}") )
             ;;
     esac
     return 0
@@ -20809,6 +20812,7 @@ show_cli_help() {
     echo -e "    ${GREEN}web status${NC}         Inspect configured WEB listeners and profiles"
     echo -e "    ${GREEN}web prepare${NC} <domain> <public-ip> <bind-ip> <proxy-ip> <decoy-url> <user> [options]"
     echo -e "                           Options: --base-path <path>, --carrier <mode>, --port <port>"
+    echo -e "    ${GREEN}web apply${NC} <folder>     Put a prepared endpoint into service (restarts the proxy)"
     echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
     echo -e "    ${GREEN}web users${NC}          List imported WEB users and configured access"
     echo -e "    ${GREEN}web add${NC} <user> [domain]   Add a user to an existing WEB endpoint"
@@ -21368,6 +21372,11 @@ cli_main() {
             case "$*" in
                 status) show_web_status ;;
                 import) check_root; import_web_config import ;;
+                'apply '*)
+                    [ "$#" -eq 2 ] || { log_error "Usage: mtproxymax web apply <folder from 'web prepare'>"; return 1; }
+                    check_root
+                    apply_web_config "$2"
+                    ;;
                 'import --dry-run') import_web_config preview ;;
                 users) list_web_users ;;
                 'add '*)
@@ -21399,7 +21408,7 @@ cli_main() {
                     check_root
                     prepare_web_config "$@"
                     ;;
-                *) log_error "Usage: mtproxymax web status | import [--dry-run] | prepare | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
+                *) log_error "Usage: mtproxymax web status | import [--dry-run] | prepare | apply | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
             esac
             ;;
 
@@ -24047,7 +24056,7 @@ show_web_menu() {
         clear_screen
         draw_header "WEB PROXY"
         show_web_status || true
-        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] Prepare a new WEB endpoint\n  [4] List WEB users\n  [5] Add WEB user\n  [6] Show WEB user info & link\n  [7] Set WEB user limit (quota/ips/expires)\n  [8] Enable / Disable WEB user\n  [9] Rotate WEB user key\n  [d] Remove WEB user\n  [0] Back\n'
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] Prepare a new WEB endpoint\n  [a] Apply a prepared WEB endpoint (restarts the proxy)\n  [4] List WEB users\n  [5] Add WEB user\n  [6] Show WEB user info & link\n  [7] Set WEB user limit (quota/ips/expires)\n  [8] Enable / Disable WEB user\n  [9] Rotate WEB user key\n  [d] Remove WEB user\n  [0] Back\n'
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1) import_web_config preview || true; press_any_key ;;
@@ -24067,6 +24076,15 @@ show_web_menu() {
                 base_path=$(read_choice "WEB path (/ for domain root)" "/")
                 prepare_web_config --carrier "$carrier" --port "$port" --base-path "$base_path" \
                     -- "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" || true
+                press_any_key
+                ;;
+            a|A)
+                check_root
+                local wdir
+                wdir=$(ls -dt "${CONFIG_DIR}"/.web-prepare-* 2>/dev/null | head -n 1) || true
+                wdir=$(read_choice "Folder of the prepared endpoint" "$wdir")
+                [ -n "$wdir" ] || continue
+                apply_web_config "$wdir" || true
                 press_any_key
                 ;;
             4) list_web_users || true; press_any_key ;;
@@ -24144,6 +24162,8 @@ show_web_status() {
     _telemt_web_config status "${CONFIG_DIR}/config.toml" || return 1
     if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
         printf '  Import snapshot: saved\n'
+    elif _has_web_section "${CONFIG_DIR}/config.toml"; then
+        printf '  Import snapshot: none. MTProxyMax cannot manage users or settings until you run: mtproxymax web import\n'
     fi
 }
 
@@ -24210,7 +24230,89 @@ import_web_config() (
     baseline=$(mktemp "${CONFIG_DIR}/.web-baseline.XXXXXX") || return 1
     trap 'rm -f -- "$baseline"' EXIT
     generate_telemt_config "$baseline" || return 1
-    _telemt_web_config "$action" "$config" "${CONFIG_DIR}/.web-import.json" "$baseline"
+    local pid native=""
+    pid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || pid=0
+    if [ "${pid:-0}" -gt 0 ] 2>/dev/null && _pid_listens_on "$pid" "${PROXY_PORT:-443}"; then native=native-open; fi
+    _telemt_web_config "$action" "$config" "${CONFIG_DIR}/.web-import.json" "$baseline" ${native:+"$native"}
+)
+
+# Put an endpoint from 'web prepare' into service: add it to the current config, import it
+# and restart the engine. The previous config comes back when the engine does not open the
+# normal port and the WEB port.
+apply_web_config() {
+    local dir="${1%/}" state="${CONFIG_DIR}/.web-import.json" config="${CONFIG_DIR}/config.toml" original port pid ok=true
+    [ -f "${dir}/config.toml" ] || { log_error "No prepared endpoint in ${dir}. Create one first: mtproxymax web prepare"; return 1; }
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        log_error "A WEB configuration is imported already. Add users with: mtproxymax web add"
+        return 1
+    fi
+    load_settings
+    original=$(_mktemp "$CONFIG_DIR") || return 1
+    _install_prepared_web "$dir" "$original" || { rm -f "$original"; return 1; }
+    load_secrets
+    load_upstreams
+    if ! is_proxy_running; then
+        rm -f "$original"
+        log_success "WEB endpoint installed. The proxy is stopped; it opens at the next start"
+        return 0
+    fi
+
+    restart_proxy_container || ok=false
+    if [ "$ok" = true ]; then
+        pid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || pid=0
+        for port in $(_primary_ports); do
+            _pid_listens_on "${pid:-0}" "$port" || { ok=false; log_error "The engine did not open port ${port}"; }
+        done
+    fi
+    if [ "$ok" = true ]; then
+        rm -f "$original"
+        audit_log "web apply ${dir##*/}"
+        log_success "WEB endpoint is running. Normal links keep working"
+        log_info "Link for the WEB user: ${dir}/link.txt"
+        return 0
+    fi
+
+    log_error "The engine does not work with this WEB endpoint. Putting the previous config back..."
+    if (
+        _lock_config_for_publish || exit 1
+        rm -f "$state" && cat "$original" > "$config"
+    ); then
+        rm -f "$original"
+        restart_proxy_container || true
+    else
+        log_error "Could not put it back. The previous config is ${original}"
+        # Keep it: temp files are deleted when this command ends
+        cp -p "$original" "${CONFIG_DIR}/config.toml.before-web" 2>/dev/null && log_info "Copy: ${CONFIG_DIR}/config.toml.before-web"
+    fi
+    return 1
+}
+
+# Save the current config in $2, then publish and import it with the endpoint from $1
+_install_prepared_web() (
+    umask 077
+    local dir="$1" original="$2" config="${CONFIG_DIR}/config.toml" candidate baseline reason
+    exec 8>>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    load_secrets
+    load_upstreams
+    candidate=$(mktemp "${CONFIG_DIR}/.web-candidate.XXXXXX") || return 1
+    trap 'rm -f -- "$candidate" ${baseline:+"$baseline"}' EXIT
+    baseline=$(mktemp "${CONFIG_DIR}/.web-baseline.XXXXXX") || return 1
+    cat "$config" > "$original" || { log_error "Cannot read Telemt configuration: $config"; return 1; }
+    generate_telemt_config "$baseline" || return 1
+    _telemt_web_config apply "$dir/config.toml" "$original" "$SECRETS_FILE" "$candidate" || return 1
+    if reason=$(_engine_rejects_config "$candidate"); then
+        log_error "The engine refuses this endpoint: ${reason}"
+        return 1
+    fi
+    # The config first: a WEB section without its import record is refused with a clear
+    # message, a record without the section would keep the engine from starting
+    if ! cat "$candidate" > "$config" ||
+       ! _telemt_web_config import "$candidate" "${CONFIG_DIR}/.web-import.json" "$baseline" >/dev/null; then
+        cat "$original" > "$config" || true
+        log_error "The WEB endpoint was not installed. The previous config is still in place."
+        return 1
+    fi
 )
 
 _telemt_web_config() {
@@ -24561,6 +24663,74 @@ backend mtproxymax_web
     }
 
 
+def native_listeners(server):
+    # The engine opens server.port on the listen addresses only while [[server.listeners]]
+    # is empty. As soon as WEB adds an entry, the normal port needs entries of its own.
+    # Without a port they follow server.port.
+    found = []
+    if server.get("listen_tcp") is False:
+        return found
+    for address in (server.get("listen_addr_ipv4", "0.0.0.0"), server.get("listen_addr_ipv6")):
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        found.append({"ip": address})
+    return found
+
+
+def has_native_listener(config):
+    server = config.get("server", {})
+    listeners = array(server.get("listeners", []))
+    return not listeners or any(item.get("transport", "mtproxy") != "web" for item in listeners)
+
+
+def follow_native_settings(config, baseline, generated):
+    # Port and bind address changes also apply to listeners that used the old ones
+    old, new = baseline.get("server", {}), generated.get("server", {})
+    kept = []
+    for listener in array(config.get("server", {}).get("listeners", [])):
+        if listener.get("transport", "mtproxy") != "web":
+            if "port" in listener and listener["port"] == old.get("port"):
+                listener = {**listener, "port": new.get("port", listener["port"])}
+            for field in ("listen_addr_ipv4", "listen_addr_ipv6"):
+                if listener.get("ip") == old.get(field) and old.get(field) != new.get(field):
+                    listener = {**listener, "ip": new.get(field)} if new.get(field) else None
+                    break
+        if listener:
+            kept.append(listener)
+    if kept:
+        config["server"]["listeners"] = kept
+
+
+def apply_prepared(live, candidate, native_db, writer):
+    # Take only the WEB parts of the candidate: users and settings can have changed since
+    users = web_users(candidate)
+    if live.get("web") or any(item.get("transport") == "web"
+                              for item in array(live.get("server", {}).get("listeners", []))):
+        raise ConfigError("This configuration already contains WEB. Use the WEB import flow.")
+    access = live.setdefault("access", {}).setdefault("users", {})
+    native = set(access)
+    if native_db.is_file():
+        native.update(line.partition("|")[0] for line in native_db.read_text(encoding="utf-8").splitlines()
+                      if not line.startswith("#"))
+    if native & users.keys():
+        raise ConfigError("A user with the name of the prepared WEB user exists now. Prepare again with another name.")
+    server = live.setdefault("server", {})
+    if not server.get("listeners"):
+        server["listeners"] = native_listeners(server)
+    web = [item for item in candidate["server"]["listeners"] if item.get("transport") == "web"]
+    used = {item.get("port", server.get("port", 443)) for item in server["listeners"]}
+    if used & {item.get("port") for item in web}:
+        raise ConfigError("The WEB listener port is now used by the proxy itself. Prepare again with another --port.")
+    server["listeners"] = [*web, *server["listeners"]]
+    live["web"] = candidate["web"]
+    access.update(users)
+    rendered = writer.dumps(live)
+    web_users(load_config(rendered))
+    return rendered
+
+
 def prepare_endpoint(config, config_path, native_db, cli_args, writer):
     parser = argparse.ArgumentParser(prog="mtproxymax web prepare")
     for field in ("domain", "public_ip", "bind_ip", "proxy_ip", "decoy_url", "user"):
@@ -24613,8 +24783,10 @@ def prepare_endpoint(config, config_path, native_db, cli_args, writer):
 
     key = secrets.token_bytes(16)
     users[args.user] = key.hex()
+    native = [] if listeners else native_listeners(server)
     listeners.append({"ip": str(bind), "port": args.port, "transport": "web", "proxy_protocol": False,
                       "web_client_ip_source": "x_forwarded_for", "web_trusted_proxy_cidrs": [f"{proxy}/{proxy.max_prefixlen}"]})
+    listeners.extend(native)
     public_addr = f"[{public}]:443" if public.version == 6 else f"{public}:443"
     vhost = {"host": domain, "public_addr": public_addr,
              "decoy": {"mode": "http_upstream", "upstream": args.decoy_url},
@@ -24648,6 +24820,7 @@ def prepare_endpoint(config, config_path, native_db, cli_args, writer):
     print(f"HTTPS frontend: https://{domain}{route} -> http://{upstream}")
     print("Frontend examples: nginx-http.conf, nginx-server.conf, caddy-site.conf, haproxy-frontend.cfg, haproxy-backend.cfg")
     print("Applying a new WEB listener requires a planned Telemt restart.")
+    print(f"When your HTTPS frontend is ready: mtproxymax web apply {destination}")
 
 
 def run(action, config_path, *args):
@@ -24730,6 +24903,11 @@ def run(action, config_path, *args):
         prepare_endpoint(config, config_path, Path(args[0]), args[1:], tomli_w)
         return
 
+    if action == "apply":
+        live = load_config(Path(args[0]).read_text(encoding="utf-8"))
+        Path(args[2]).write_text(apply_prepared(live, config, Path(args[1]), tomli_w), encoding="utf-8")
+        return
+
     if action in mutations:
         if action == "add":
             add_web_user(config, user, args[4] if len(args) > 4 else "", native)
@@ -24782,6 +24960,7 @@ def run(action, config_path, *args):
                 raise ConfigError("A native configuration change conflicts with a WEB username.")
             for field in fields:
                 set_web_user_value(merged_access, field, user, current_access.get(field, {}).get(user))
+        follow_native_settings(merged, baseline, config)
         # The engine API has no password and shows every key. An imported config may have it on.
         merged.setdefault("server", {})["api"] = {**merged["server"].get("api", {}), "enabled": False}
         rendered = tomli_w.dumps(merged)
@@ -24795,6 +24974,15 @@ def run(action, config_path, *args):
     baseline = Path(args[1]).read_text(encoding="utf-8")
     load_config(baseline)
     load_config(tomli_w.dumps(config))
+    if not has_native_listener(config):
+        port = load_config(baseline).get("server", {}).get("port", 443)
+        problem = (f"This config has only a WEB listener, so the engine does not open port {port} for normal users.\n"
+                   "To keep that port open, add this to config.toml first:\n\n"
+                   '[[server.listeners]]\nip = "0.0.0.0"\n\n'
+                   "For an endpoint from 'web prepare', use 'mtproxymax web apply <folder>', which does that for you.")
+        if action == "import" and args[2:] == ["native-open"]:
+            raise ConfigError(f"Not imported: port {port} is open now and would close at the next restart.\n{problem}")
+        print(f"WARNING: {problem}", file=sys.stderr)
     if action == "preview":
         print("\n".join(describe(config)))
         print("Import will preserve the existing WEB configuration and credentials.")
