@@ -1911,7 +1911,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - `secret add` refuses names that start with `-`; `secret import` still takes them from old servers. For such a user write `--` first: `secret remove -- <label>`.
 - **Install, update & restore:**
   - Running the installer again keeps users and settings; deleting everything needs the typed word `delete`.
-  - One `mtproxymax update` updates script, bot and engine, and refuses incomplete downloads. New: `update --check` and `update --yes`. The auto-update setting never installed anything and is now called *Update notice*.
+  - One `mtproxymax update` updates script, bot and engine, and refuses incomplete downloads. New: `update --check` and `update --yes`. Coming from v1.4.2, run `mtproxymax update` twice: the first run is still the old updater, which does not fetch the new engine. The auto-update setting never installed anything and is now called *Update notice*.
   - A start uses the engine that the server has, until `update` has fetched the pinned one. Only a server without any engine downloads or builds one at start.
   - If a restored or imported bind address does not exist on the server, the proxy listens on all addresses and says so.
   - `restore` removes extra ports that are not in the backup. In menus, Ctrl-D cancels, and Enter keeps the current value or takes the default that is shown.
