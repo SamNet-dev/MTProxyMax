@@ -2921,13 +2921,16 @@ secret_enforce_limits() {
     local -a _before=() _after=()
     local -A _pools_hit=() _log=()
     local _tg="${TELEGRAM_ENABLED:-false}" _e _u _of
+    [ ! -s "${INSTALL_DIR}/webhooks.conf" ] || _tg=true
 
     load_secrets
     flush_traffic_to_disk 2>/dev/null || true
+    # The users of a replication slave belong to the master, which knows the whole usage.
+    # Nothing can be changed here (see _refuse_on_slave).
+    [ "${REPLICATION_ROLE:-standalone}" != slave ] || return 0
     _load_limit_state
-    # Without live counters the usage is only a lower bound. On a replication slave the
-    # users belong to the master, which knows the whole usage.
-    [ "$_batch_live_ok" = true ] && [ "${REPLICATION_ROLE:-standalone}" != slave ] || _may_turn_on=false
+    # Without live counters the usage is only a lower bound
+    [ "$_batch_live_ok" = true ] || _may_turn_on=false
 
     for _i in "${!SECRETS_LABELS[@]}"; do
         _l="${SECRETS_LABELS[$_i]}"
@@ -2938,7 +2941,7 @@ secret_enforce_limits() {
                 _flags+="${_l}|80"$'\n'
                 if [ "$_tg" = true ] && [ -z "$_HIT" ] && [ "${SECRETS_ENABLED[$_i]}" = true ] && [ -z "${_LIMIT_FLAGS["${_l}|80"]:-}" ]; then
                     _pct=$(awk -v u="$_USED" -v q="$_q" 'BEGIN { printf "%d", u * 100 / q }')
-                    _t_warn+="• *$(escape_md "$_l")* has used $(format_bytes "$_USED") of $(format_bytes "$_q") (${_pct}%)\n"
+                    _t_warn+="• *${_l}* has used $(format_bytes "$_USED") of $(format_bytes "$_q") (${_pct}%)\n"
                 fi
             fi
         fi
@@ -2954,10 +2957,10 @@ secret_enforce_limits() {
             # "_" is the only character of a label that Markdown reads
             _e="${_l//_/\\_}"
             case "$_HIT" in
-                expiry) _n_exp=$((_n_exp + 1)); _t_exp+="• *${_e}* (exp: ${SECRETS_EXPIRES[$_i]%%T*})\n" ;;
+                expiry) _n_exp=$((_n_exp + 1)); _t_exp+="• *${_l}* (exp: ${SECRETS_EXPIRES[$_i]%%T*})\n" ;;
                 quota)
                     _format_bytes_to _u "$_USED"; _format_bytes_to _of "$_q"
-                    _t_quota+="• *${_e}* used ${_u} of ${_of}\n"
+                    _t_quota+="• *${_l}* used ${_u} of ${_of}\n"
                     ;;
                 pool) _pools_hit["${_POOL_FULL["$_l"]}"]+=" ${_e}" ;;
             esac
@@ -2974,7 +2977,7 @@ secret_enforce_limits() {
             _changed=true
             _after+=("$_l" "")
             _log[on]+=" ${_l}"
-            _t_on+="• *${_l//_/\\_}*\n"
+            _t_on+="• *${_l}*\n"
         fi
     done
 
@@ -2994,14 +2997,15 @@ secret_enforce_limits() {
         log_info "$_e"
     done
 
-    [ "$_tg" = "true" ] || return 0
-    [ -z "$_t_exp" ] || telegram_send_message "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${_n_exp} user secret(s) whose expiration date passed:\n$(_short_list "$_t_exp")" || true
-    [ -z "$_t_quota" ] || telegram_send_message "🔴 *Quota Exceeded — Auto-disabled*\n\n$(_short_list "$_t_quota")\nBack on after a traffic reset or a higher quota: \`mtproxymax secret reset-traffic <label>\`" || true
+    # The bot sends its own alert for every expired user
+    [ -z "$_t_exp" ] || { [ "${TELEGRAM_ENABLED:-false}" = true ] && [ "${TELEGRAM_ALERTS_ENABLED:-true}" = true ]; } ||
+        _alert "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${_n_exp} user secret(s) whose expiration date passed:\n$(_short_list "$_t_exp")"
+    [ -z "$_t_quota" ] || _alert "🔴 *Quota Exceeded — Auto-disabled*\n\n$(_short_list "$_t_quota")\nBack on after a traffic reset or a higher quota: \`mtproxymax secret reset-traffic <label>\`"
     for _m in "${!_pools_hit[@]}"; do
-        telegram_send_message "⚠️ *Shared Quota Pool Exceeded*\n\nPool *$(escape_md "$_m")* used ${_POOL_TEXT["$_m"]}. Paused:${_pools_hit["$_m"]}" || true
+        _alert "⚠️ *Shared Quota Pool Exceeded*\n\nPool *${_m}* used ${_POOL_TEXT["$_m"]}. Paused:${_pools_hit["$_m"]}"
     done
-    [ -z "$_t_warn" ] || telegram_send_message "⚠️ *Quota Warning*\n\n$(_short_list "$_t_warn")" || true
-    [ -z "$_t_on" ] || telegram_send_message "✅ *Access Restored*\n\nWithin their limits again:\n$(_short_list "$_t_on")" || true
+    [ -z "$_t_warn" ] || _alert "⚠️ *Quota Warning*\n\n$(_short_list "$_t_warn")"
+    [ -z "$_t_on" ] || _alert "✅ *Access Restored*\n\nWithin their limits again:\n$(_short_list "$_t_on")"
 }
 
 # ── Data that belongs to a label ──
@@ -9878,6 +9882,12 @@ webhook_send() {
     done < "$wh_file"
 }
 
+# Event alert, like tg_send in the bot script: to the admin chat and the webhooks
+_alert() {
+    [ "${TELEGRAM_ENABLED:-false}" != "true" ] || telegram_send_message "$1" || true
+    webhook_send "$(printf '%b' "$1")" 2>/dev/null || true
+}
+
 run_webhooks() {
     local action="${1:-status}"
     local wh_file="${INSTALL_DIR}/webhooks.conf"
@@ -9976,8 +9986,8 @@ failover_check() {
         done
         if [ -z "$_standby" ]; then
             # Told once, not every 5 minutes
-            if printf '%s' "$_text" | grep -cE '\|3$' >/dev/null && [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                tg_send "⚠️ *Upstream failure*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row, and no other upstream works. Nothing was changed." >/dev/null 2>&1 || true
+            if printf '%s' "$_text" | grep -cE '\|3$' >/dev/null; then
+                _alert "⚠️ *Upstream failure*\n\n*${_dead% }* failed 3 checks in a row, and no other upstream works. Nothing was changed." >/dev/null 2>&1
             fi
             return 0
         fi
@@ -9996,11 +10006,9 @@ failover_check() {
     apply_engine_settings "Failover: ${_dead% } disabled, ${_standby:-$_good} carries the traffic" || return 1
     _replace_file_checked "$_file" "" || true
     audit_log "failover: disabled ${_dead% }, using ${_standby:-$_good}"
-    if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-        _msg="🔄 *Upstream failover*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row and is now disabled."
-        _msg+="\n\n✅ Traffic goes through *$(_esc "${_standby:-$_good}")*. The old upstream is not enabled again by itself."
-        tg_send "$_msg" >/dev/null 2>&1 || true
-    fi
+    _msg="🔄 *Upstream failover*\n\n*${_dead% }* failed 3 checks in a row and is now disabled."
+    _msg+="\n\n✅ Traffic goes through *${_standby:-$_good}*. The old upstream is not enabled again by itself."
+    _alert "$_msg" >/dev/null 2>&1
 }
 
 run_auto_failover() {
@@ -21283,13 +21291,9 @@ _last_enforcement=$(( $(date +%s) - 150 ))
 # near-empty bucket for the seconds since the process started.
 _last_hist_sample=$(date +%s)
 _last_hist_prune=$(date +%s)
-# Seeded with the saved counters, or every restart would log all traffic again
+# Like the counters they are compared with (_seen_user_*), these start at 0 with the service
 declare -A _prev_log_in=()
 declare -A _prev_log_out=()
-for label in "${!_cum_user_in[@]}"; do
-    _prev_log_in["$label"]=${_cum_user_in["$label"]:-0}
-    _prev_log_out["$label"]=${_cum_user_out["$label"]:-0}
-done
 
 while true; do
     load_tg_settings
@@ -21816,7 +21820,7 @@ replication_list() {
 # A new file that slaves need must be added here.
 _REPLICATED_FILES=(
     mtproxymax secrets.conf upstreams.conf instances.conf tunings.conf templates.conf
-    secrets_tags.conf secrets_archive.conf secrets_quota_reset.conf vouchers.conf pools.conf
+    secrets_tags.conf secrets_archive.conf secrets_quota_reset.conf secrets_disabled.conf vouchers.conf pools.conf
     banlist.conf speed_limits.conf calendar.conf webhooks.conf geofence.conf decoy.conf
     failover.conf eco_mode.conf
 )
@@ -23220,22 +23224,9 @@ _host_tuning() {
 
 # Take away everything outside INSTALL_DIR that changes how this server treats traffic
 _remove_host_state() {
-    # First the features that remember what the server had before
-    _host_tuning off
-    [ ! -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf ] || (run_ssh_shield off) >/dev/null 2>&1 || true
-    # Switching one firewall feature off can apply the others again, so the full clean-up
-    # comes after it
-    (scanner_shield_off) >/dev/null 2>&1 || true
-    geoblock_remove_all
-    traffic_tracking_teardown
-    speed_limit_clear >/dev/null 2>&1 || true
-    _firewall_remove_all 2>/dev/null || true
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_scanners 2>/dev/null || true
-        nft delete table inet mtproxymax_geo 2>/dev/null || true
-    fi
-    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* /etc/mtproxymax/cpu-tune.sh 2>/dev/null || true
-    rmdir /etc/mtproxymax 2>/dev/null || true
+    _firewall_remove_all || true
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_geo 2>/dev/null || true; fi
+    rm -f /etc/cron.d/mtproxymax* 2>/dev/null || true
 }
 
 # A reinstall from scratch: remove users, settings and everything they caused. Backups,
