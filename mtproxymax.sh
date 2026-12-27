@@ -4660,12 +4660,19 @@ profile_save() {
     [ -z "$name" ] && { log_error "Usage: mtproxymax profile save <name>"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Profile name must be alphanumeric"; return 1; }
 
-    local dir="${PROFILES_DIR}/${name}"
-    mkdir -p "$dir"
+    local dir="${PROFILES_DIR}/${name}" tmp f
+    mkdir -p "$PROFILES_DIR" && tmp=$(mktemp -d "${PROFILES_DIR}/.new.XXXXXX") || {
+        log_error "Cannot write to ${PROFILES_DIR}"; return 1; }
     for f in "${MIGRATION_FILES[@]}"; do
-        [ -f "$f" ] && cp "$f" "${dir}/$(basename "$f")" 2>/dev/null || true
+        [ -f "$f" ] || continue
+        cp "$f" "$tmp/" && cmp -s "$f" "${tmp}/$(basename "$f")" || {
+            rm -rf "$tmp"; log_error "Could not copy $(basename "$f") (is the disk full?). The profile was not saved."; return 1; }
     done
-    echo "$(date +%s)" > "${dir}/.timestamp"
+    # A new folder, so that nothing of an earlier save with this name is left in it
+    if ! _write_managed_list "$tmp" "${MIGRATION_FILES[@]}" || ! date +%s > "${tmp}/.timestamp" ||
+       ! rm -rf "$dir" || ! mv "$tmp" "$dir"; then
+        rm -rf "$tmp"; log_error "Could not save the profile"; return 1
+    fi
     log_success "Profile '${name}' saved"
 }
 
@@ -4677,21 +4684,13 @@ profile_load() {
     local dir="${PROFILES_DIR}/${name}"
     [ -d "$dir" ] || { log_error "Profile '${name}' not found"; return 1; }
 
-    local f b
-    for f in "${MIGRATION_FILES[@]}"; do
-        b=$(basename "$f")
-        [ -f "${dir}/${b}" ] && { cp "${dir}/${b}" "$f" && chmod 600 "$f"; } 2>/dev/null || true
-    done
-
-    load_settings
-    load_secrets
-    load_upstreams 2>/dev/null || true
-
-    if is_proxy_running; then
-        restart_proxy_container
-    else
-        reload_proxy_config
-    fi
+    local _force=false
+    [ "${2:-}" != "--force" ] || _force=true
+    _safety_backup profile "$_force" || return 1
+    [ -f "${dir}/MANAGED_FILES" ] ||
+        log_info "This profile is from an older version: files added since then (upstreams, bans, ...) stay as they are. Save it again to change that."
+    _install_state_files "$dir" || return 1
+    _activate_restored_state || return 1
 
     log_success "Profile '${name}' loaded and applied"
 }
@@ -4980,6 +4979,138 @@ secret_logs() {
 # ── Server migration: export/import ──
 MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
 
+# Not configuration but records that cannot be made again. Loading a save from before they
+# existed never deletes them.
+_KEPT_RECORDS=" vouchers.conf admins.conf secrets_archive.conf "
+
+# Note in folder $1 which files (the other arguments) a save covers. One that is listed but
+# not in the save did not exist at that time, so loading the save removes it again.
+_write_managed_list() {
+    local _dir="$1" _f
+    shift
+    for _f in "$@"; do printf '%s\n' "${_f##*/}"; done > "${_dir}/MANAGED_FILES"
+}
+
+# Did file $2 not exist when the save in folder $1 was made?
+_absent_when_saved() {
+    [ ! -e "$1/$2" ] && [[ "$_KEPT_RECORDS" != *" $2 "* ]] &&
+        grep -Fxc -- "$2" "$1/MANAGED_FILES" >/dev/null 2>&1
+}
+
+# Put the managed files of a save (folder $1) into place. Everything is copied first, so a
+# full disk stops here with nothing changed; then the files are swapped. Sets
+# _RESTORED_COUNT. Returns 1 when the old files are still there.
+_install_state_files() {
+    local _dir="$1" _f _b _tmp _i _lock _rc=0
+    local -a _tmps=() _targets=()
+    _RESTORED_COUNT=0
+    for _f in "${MIGRATION_FILES[@]}"; do
+        _b="${_f##*/}"
+        [ -f "${_dir}/${_b}" ] || continue
+        _tmp=$(_mktemp "$(dirname "$_f")") || { _rc=1; break; }
+        _tmps+=("$_tmp") _targets+=("$_f")
+        cat "${_dir}/${_b}" 2>/dev/null > "$_tmp" && cmp -s "${_dir}/${_b}" "$_tmp" || { _rc=1; break; }
+    done
+    if [ "$_rc" -ne 0 ]; then
+        rm -f "${_tmps[@]}"
+        log_error "Could not copy the files (is the disk full?). Nothing was changed."
+        return 1
+    fi
+    _take_file_lock "${INSTALL_DIR}/.secrets.lock" || {
+        rm -f "${_tmps[@]}"
+        log_error "The user list is in use by another command. Nothing was changed. Try again."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    for _i in "${!_tmps[@]}"; do
+        mv -f "${_tmps[$_i]}" "${_targets[$_i]}" && _RESTORED_COUNT=$((_RESTORED_COUNT + 1)) || _rc=1
+    done
+    for _f in "${MIGRATION_FILES[@]}"; do
+        [ -f "$_f" ] && _absent_when_saved "$_dir" "${_f##*/}" || continue
+        rm -f "$_f" || _rc=1
+    done
+    _release_file_lock "$_lock"
+    [ "$_rc" -eq 0 ] || log_error "Some files could not be replaced${_SAFETY_BACKUP:+. The earlier state is in ${_SAFETY_BACKUP}}"
+    return "$_rc"
+}
+
+# Save the current state before something replaces it. $1: a word for the file name, $2:
+# true when the user passed --force. Sets _SAFETY_BACKUP, empty when there was nothing to
+# save. Returns 1 when it did not work; the caller must stop then.
+_SAFETY_BACKUP=""
+_safety_backup() {
+    local _file _base _n=0
+    _SAFETY_BACKUP=""
+    [ -f "$SETTINGS_FILE" ] || [ -f "$SECRETS_FILE" ] || return 0
+    _base="${BACKUP_DIR}/mtproxymax-before-${1}-$(date +%Y%m%d-%H%M%S)"
+    _file="${_base}.tar.gz"
+    while [ -e "$_file" ]; do _n=$((_n + 1)); _file="${_base}-${_n}.tar.gz"; done
+    if migrate_export "$_file" >/dev/null && [ -s "$_file" ]; then
+        _SAFETY_BACKUP="$_file"
+        log_info "Current state backed up to: ${_file}"
+        return 0
+    fi
+    if [ "${2:-false}" = true ]; then
+        log_warn "Could not back up the current state. Going on without a backup because of --force."
+        return 0
+    fi
+    log_error "Could not back up the current state in ${BACKUP_DIR}, so nothing was changed"
+    log_info "Solve that and try again, or add --force to go on without a backup."
+    return 1
+}
+
+# A settings.conf from another server must not change the place of this one in the
+# replication. $1: the file that is about to be installed.
+_keep_local_replication() {
+    [ -f "$1" ] || return 0
+    local _text
+    _text=$(grep -v '^REPLICATION_' "$1"; grep '^REPLICATION_' "$SETTINGS_FILE" 2>/dev/null || true)
+    _replace_file_checked "$1" "${_text}"$'\n' || { log_error "Could not prepare the settings"; return 1; }
+}
+
+# Make the system follow the managed files that were just replaced: engine, extra
+# instances, bans and geo-blocking. Returns 1, with a message, when the proxy does not
+# serve with them.
+_activate_restored_state() {
+    local _name _code _ok=true
+    local -a _codes=()
+    load_settings || return 1
+    load_secrets
+    load_upstreams
+    load_instances
+    # Containers of instances that the restored state does not have
+    while IFS= read -r _name; do
+        [ -n "$_name" ] || continue
+        [[ " ${INSTANCE_PORTS[*]} " != *" ${_name##*-} "* ]] || continue
+        docker rm -f "$_name" >/dev/null 2>&1 || true
+        rm -f "${CONFIG_DIR}/config-${_name##*-}.toml"
+    done <<< "$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}-[0-9]+\$" || true)"
+    # Starting only adds rules, so the old ones have to go first
+    _ipt_delete_by_comment 'mtproxymax-ban' || true
+    geoblock_remove_all
+    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
+    for _code in "${_codes[@]}"; do
+        [ -n "$_code" ] && [ ! -f "${GEOBLOCK_CACHE_DIR}/${_code}.zone" ] || continue
+        # The lists are not part of a save; on a new server they are missing
+        _ensure_ipset && _download_country_cidrs "$_code" ||
+            log_warn "Geo-blocking for ${_code^^} is set but not active: its IP list could not be loaded"
+    done
+    if is_proxy_running; then
+        restart_proxy_container || _ok=false
+    elif generate_telemt_config; then
+        bans_reapply 2>/dev/null || true
+        geoblock_reapply_all || true
+        apply_firewall_rules 2>/dev/null || true
+        log_info "The proxy is not running; this applies when it starts"
+    else
+        _ok=false
+    fi
+    [ "$_ok" = false ] || return 0
+    log_error "The files are in place, but the proxy does not work with them"
+    [ -z "$_SAFETY_BACKUP" ] || log_info "To go back: mtproxymax migrate import ${_SAFETY_BACKUP}"
+    return 1
+}
+
 _stage_archive_credentials() (
     local stage="$1" state="${CONFIG_DIR}/.web-import.json"
     local config="${CONFIG_DIR}/config.toml" secrets="${stage}/$(basename "$SECRETS_FILE")"
@@ -5029,6 +5160,7 @@ _stage_archive_files() {
         [ "$file" != "$SECRETS_FILE" ] && [ -e "$file" ] || continue
         cp -pR "$file" "$stage/" || return 1
     done
+    _write_managed_list "$stage" "${MIGRATION_FILES[@]}"
 }
 
 migrate_export() (
@@ -5166,6 +5298,7 @@ _apply_web_archive() (
     local _WEB_RESTORE_LOCK_HELD=true
     local merge_dirs=false was_running=false activating=false failed=false recovered=true
     [ "$mode" != restore ] || merge_dirs=true
+    [ "$mode" != migrate ] || _keep_local_replication "$stage/$(basename "$SETTINGS_FILE")" || return 1
     mkdir -p -- "$CONFIG_DIR" "$BACKUP_DIR" || return 1
     _take_file_lock "${INSTALL_DIR}/.secrets.lock" || { log_error "The user list is in use by another command. Try again."; return 1; }
     exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
@@ -5176,8 +5309,9 @@ _apply_web_archive() (
         if [ "$target" = "$SECRETS_FILE" ]; then
             continue
         fi
-        [ -e "$source" ] || continue
-        [ -f "$source" ] || { log_error "Expected a file in the WEB archive."; return 1; }
+        # A target without a source is removed below, and comes back with a rollback
+        [ -e "$source" ] || { [ -e "$target" ] && _absent_when_saved "$stage" "$(basename "$target")"; } || continue
+        [ -f "$source" ] || [ ! -e "$source" ] || { log_error "Expected a file in the WEB archive."; return 1; }
         targets+=("$target")
         sources+=("$source")
     done
@@ -5302,7 +5436,9 @@ _restore_archived_web() (
 migrate_import() {
     check_root
     local file="$1"
-    [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz>"; return 1; }
+    local _force=false _dir _target
+    [ "${2:-}" != "--force" ] || _force=true
+    [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz> [--force]"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
 
     local web_rc=0
@@ -5314,12 +5450,6 @@ migrate_import() {
         return 1
     fi
 
-    # Backup current state before overwriting
-    local backup_before="${BACKUP_DIR}/pre-migrate-$(date +%s).tar.gz"
-    mkdir -p "$BACKUP_DIR"
-    migrate_export "$backup_before" 2>/dev/null || true
-    log_info "Current state backed up to: ${backup_before}"
-
     local tmp; tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
     chmod 700 "$tmp"
     _TEMP_FILES+=("$tmp")
@@ -5330,30 +5460,25 @@ migrate_import() {
         return 1
     fi
 
-    # Copy each file back (but not replication.conf to preserve role)
-    local restored=0 f base
-    for f in "${MIGRATION_FILES[@]}"; do
-        base=$(basename "$f")
-        [ -f "${tmp}/${base}" ] && { cp "${tmp}/${base}" "$f" && chmod 600 "$f" && restored=$((restored + 1)); }
-    done
+    # Backup current state before overwriting
+    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")" ||
+       ! _install_state_files "$tmp"; then
+        rm -rf "$tmp"
+        return 1
+    fi
     # Restore profiles and v1.4 directories if present
-    [ -d "${tmp}/profiles" ] && { rm -rf "${INSTALL_DIR}/profiles"; cp -r "${tmp}/profiles" "${INSTALL_DIR}/"; }
-    [ -d "${tmp}/ssl" ] && { rm -rf "$SSL_DIR"; cp -r "${tmp}/ssl" "$SSL_DIR" 2>/dev/null; }
-    [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
-    [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
-    [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
-    [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
+    for _target in "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
+        _dir="${tmp}/$(basename "$_target")"
+        [ -d "$_dir" ] || continue
+        rm -rf "$_target" && cp -r "$_dir" "$_target" || log_warn "Could not import the folder $(basename "$_target")"
+    done
+    [ ! -f "${tmp}/connection.log" ] || cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" ||
+        log_warn "Could not import connection.log"
+    [ ! -d "$STATS_DIR" ] || echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
 
     rm -rf "$tmp"
-    load_settings
-    load_secrets
-    load_upstreams 2>/dev/null || true
-    log_success "Imported ${restored} file(s) from ${file}"
-    if is_proxy_running; then
-        restart_proxy_container
-    else
-        reload_proxy_config
-    fi
+    _activate_restored_state || return 1
+    log_success "Imported ${_RESTORED_COUNT} file(s) from ${file}"
 }
 
 # ── Encrypted backups (openssl AES-256) ──
@@ -5418,7 +5543,7 @@ backup_restore_encrypted() {
     unset pw MTPMXPW
     if [ "$_rc" -eq 0 ]; then
         local import_rc=0
-        migrate_import "$plain" || import_rc=$?
+        migrate_import "$plain" "${2:-}" || import_rc=$?
         rm -f "$plain"
         return "$import_rc"
     else
@@ -6455,7 +6580,7 @@ _apply_firewall_rules_locked() {
 
     # By tag, so that the rules of an earlier port or a removed instance go as well. The
     # loops below find the rules of old versions, which had no tag.
-    _ipt_delete_by_comment 'mtproxymax_(shield|mss)' || true
+    _ipt_delete_by_comment 'mtproxymax_(shield|mss|antidpi)' || true
     if command -v iptables >/dev/null 2>&1; then
         for _p in "${_all_ports[@]}"; do
             while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name mtproxy_syn_in --hashlimit-mode srcip --hashlimit-above 25/sec --hashlimit-burst 60 -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
@@ -7537,6 +7662,8 @@ run_diag_dump() {
 run_snapshot() {
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
+    local -a _managed=(settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf
+        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf)
     mkdir -p "$snap_dir" 2>/dev/null && chmod 700 "$snap_dir" 2>/dev/null || true
     
     case "$action" in
@@ -7546,7 +7673,8 @@ run_snapshot() {
             [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid snapshot name (use a-z, 0-9, _, -)"; return 1; }
             local target="${snap_dir}/${name}.tar.gz"
             local -a _snap_files=()
-            for _f in settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf ssl.conf cloud_backup.conf; do
+            local _f _list
+            for _f in "${_managed[@]}"; do
                 [ -f "${INSTALL_DIR}/${_f}" ] && _snap_files+=("$_f")
             done
             [ -d "${INSTALL_DIR}/profiles" ] && _snap_files+=("profiles")
@@ -7555,7 +7683,13 @@ run_snapshot() {
                 log_error "No configuration files found to snapshot."
                 return 1
             fi
-            (umask 077 && tar -czf "$target" -C "$INSTALL_DIR" "${_snap_files[@]}" 2>/dev/null) && chmod 600 "$target" || { log_error "Failed to create snapshot"; return 1; }
+            _list=$(mktemp -d) || return 1
+            _TEMP_FILES+=("$_list")
+            _write_managed_list "$_list" "${_managed[@]}" &&
+                (umask 077 && tar -czf "${target}.new" -C "$INSTALL_DIR" "${_snap_files[@]}" -C "$_list" MANAGED_FILES 2>/dev/null) &&
+                chmod 600 "${target}.new" && mv -f "${target}.new" "$target" || {
+                    rm -rf "$_list" "${target}.new"; log_error "Failed to create snapshot"; return 1; }
+            rm -rf "$_list"
             log_success "Config snapshot created: ${CYAN}${target}${NC}"
             ;;
         list|"")
@@ -7580,12 +7714,24 @@ run_snapshot() {
                 return 1
             fi
             log_info "Restoring configuration from ${target}..."
-            tar -xzf "$target" -C "$INSTALL_DIR" 2>/dev/null || { log_error "Failed to extract snapshot"; return 1; }
-            load_settings
-            load_secrets
-            load_upstreams 2>/dev/null || true
-            log_success "Snapshot restored successfully. Reloading proxy..."
-            reload_proxy_config
+            local _force=false _stage _dir
+            [ "${3:-}" != "--force" ] || _force=true
+            _stage=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
+            if ! tar -xzf "$target" -C "$_stage" 2>/dev/null; then
+                rm -rf "$_stage"; log_error "Failed to extract snapshot"; return 1
+            fi
+            if ! _safety_backup snapshot "$_force" || ! _install_state_files "$_stage"; then
+                rm -rf "$_stage"; return 1
+            fi
+            [ -f "${_stage}/MANAGED_FILES" ] ||
+                log_info "This snapshot is from an older version: files added since then (upstreams, bans, ...) stay as they are."
+            for _dir in profiles ssl; do
+                [ ! -d "${_stage}/${_dir}" ] || cp -a "${_stage}/${_dir}" "$INSTALL_DIR/" ||
+                    log_warn "Could not restore the ${_dir} folder"
+            done
+            rm -rf "$_stage"
+            _activate_restored_state || return 1
+            log_success "Snapshot '${name}' restored"
             ;;
         *)
             log_error "Usage: mtproxymax snapshot [create <name>|restore <name>|list]"
@@ -20502,7 +20648,9 @@ create_backup() (
 
 restore_backup() {
     local backup_file="$1"
-    [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file>"; return 1; }
+    local _force=false _mf
+    [ "${2:-}" != "--force" ] || _force=true
+    [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file> [--force]"; return 1; }
     [ ! -f "$backup_file" ] && { log_error "File not found: ${backup_file}"; return 1; }
 
     # Validate backup paths and required metadata
@@ -20532,10 +20680,6 @@ restore_backup() {
     _restore_archived_web "$backup_file" restore || web_rc=$?
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
-    # Create backup of current state first
-    log_info "Backing up current state..."
-    create_backup &>/dev/null || true
-
     # Extract safely into staging directory first
     local rtmp; rtmp=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
     chmod 700 "$rtmp"
@@ -20550,12 +20694,18 @@ restore_backup() {
         return 1
     fi
 
-    cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null || cp -r "${rtmp}/"* "$INSTALL_DIR/" 2>/dev/null || true
+    if ! _safety_backup restore "$_force" || ! _install_state_files "$rtmp"; then
+        rm -rf "$rtmp"
+        return 1
+    fi
+    for _mf in "${MIGRATION_FILES[@]}"; do rm -f "${rtmp}/${_mf##*/}"; done
+    rm -f "${rtmp}/MANAGED_FILES" "${rtmp}/MIGRATE_VERSION"
+    if ! cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null && ! cp -r "${rtmp}/." "$INSTALL_DIR/"; then
+        rm -rf "$rtmp"
+        log_error "Users and settings are restored, but some other files (statistics, certificates) are not"
+        return 1
+    fi
     rm -rf "$rtmp"
-    local mf
-    for mf in "${MIGRATION_FILES[@]}"; do
-        [ -f "$mf" ] && chmod 600 "$mf" 2>/dev/null || true
-    done
     [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
 
     log_success "Backup restored from: ${backup_file}"
@@ -21669,7 +21819,7 @@ cli_main() {
             load_secrets
             case "${1:-}" in
                 export) migrate_export "$2" ;;
-                import) migrate_import "$2" ;;
+                import) migrate_import "$2" "$3" ;;
                 *) log_error "Usage: mtproxymax migrate export [file] | import <file>"; return 1 ;;
             esac
             ;;
@@ -22393,7 +22543,7 @@ cli_main() {
             shift 2>/dev/null || true
             case "$subcmd" in
                 save)   check_root; profile_save "$1" ;;
-                load)   check_root; profile_load "$1" ;;
+                load)   check_root; profile_load "$1" "$2" ;;
                 list)   profile_list ;;
                 delete) check_root; profile_delete "$1" ;;
                 *)      log_error "Usage: mtproxymax profile save|load|list|delete <name>"; return 1 ;;
@@ -22456,7 +22606,7 @@ cli_main() {
             load_secrets
             case "${1:-}" in
                 --encrypt|encrypt) backup_create_encrypted ;;
-                restore-encrypted) backup_restore_encrypted "$2" ;;
+                restore-encrypted) backup_restore_encrypted "$2" "$3" ;;
                 autoclean)         backup_autoclean "${2:-${BACKUP_RETENTION_DAYS:-30}}" ;;
                 send-tg)           run_backup_send_tg "$2" ;;
                 *) create_backup ;;
@@ -22467,9 +22617,9 @@ cli_main() {
             check_root
             load_settings
             if [ "${1:-}" = "--encrypted" ] && [ -n "${2:-}" ]; then
-                backup_restore_encrypted "$2"
+                backup_restore_encrypted "$2" "$3"
             else
-                restore_backup "$1"
+                restore_backup "$1" "$2"
             fi
             ;;
 
