@@ -7162,6 +7162,12 @@ _mtproxymax_completion() {
         quota-mode)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "manager engine status" -- "${cur}") )
             ;;
+        clone-link)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "--with-passwords" -- "${cur}") )
+            ;;
+        update)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "--check --yes" -- "${cur}") )
+            ;;
         ddns)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set run update off disable status" -- "${cur}") )
             ;;
@@ -7196,10 +7202,10 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status rebuild" -- "${cur}") )
             ;;
         geofence)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "allow block status off" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "allow block add remove status off" -- "${cur}") )
             ;;
         decoy)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup status off" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off" -- "${cur}") )
             ;;
         auto-sni)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "test apply status" -- "${cur}") )
@@ -7214,7 +7220,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list test" -- "${cur}") )
             ;;
         pool)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create add delete list" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create add remove delete list" -- "${cur}") )
             ;;
         calendar)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "weekend-pass holiday-bonus status off" -- "${cur}") )
@@ -18410,7 +18416,7 @@ _process_cmd() {
                 fi
                 tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
-            elif [[ "$vout" == *"stays valid"* ]]; then
+            elif [[ "$vout" == *"stays valid"* || "$vout" == *"replication slave"* ]]; then
                 tg_send_to "$chat_id" "❌ This voucher was not used and stays valid, but your account cannot be renewed right now. Please contact the administrator: /support <message>"
             elif [[ "$vout" == *"is busy"* ]]; then
                 tg_send_to "$chat_id" "⏳ The server is busy. Your voucher was not used, please try again in a minute."
@@ -23853,7 +23859,7 @@ show_cli_help() {
     echo -e "    ${GREEN}calendar${NC} [weekend-pass <on|off>|holiday-bonus <on|off>|status|off]  Dynamic weekend free pass & holiday bonus scheduler"
     echo ""
     echo -e "  ${BOLD}Advanced Network Defense & Anti-DPI Suite:${NC}"
-    echo -e "    ${GREEN}geofence${NC} [allow|block|status|off] <CC,..>  Country filter: only these, or all but these (= geoblock)"
+    echo -e "    ${GREEN}geofence${NC} [allow|block|add|remove|status|off] <CC,..>  Country filter: only these, or all but these (= geoblock)"
     echo -e "    ${GREEN}decoy${NC} [status|off]          Show what scanners get as an answer (see cover-shield)"
     echo -e "    ${GREEN}auto-sni${NC} [test|apply|status]  Measure cover domains and switch to the fastest"
     echo -e "    ${GREEN}dc-optimize${NC} [benchmark|apply|status]  Measure the latency to the Telegram datacenters"

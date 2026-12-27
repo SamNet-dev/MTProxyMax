@@ -335,7 +335,7 @@ Lockdown switches on the **Kernel SYN Shield**, the **ultra** stealth preset and
 
 - **Eco-Mode (`mtproxymax eco-mode [on|off|status]`):** Limits the kernel socket buffers (`rmem_max`/`wmem_max` to `131072`) to save memory on 256MB/512MB servers.
 - **Decoy (`mtproxymax decoy [status|off]`):** Shows what scanners without a valid secret get as an answer. MTProxyMax has no decoy website of its own; use `mtproxymax cover-shield` to send probes to a real one.
-- **Country Geo-Fencing (`mtproxymax geofence [allow|block|status|off] <codes>`):** `geofence allow DE,FR` lets only these countries in, `geofence block CN` lets all but these in. It uses the same firewall lists as [Geo-Blocking](#-geo-blocking).
+- **Country Geo-Fencing (`mtproxymax geofence [allow|block|add|remove|status|off] <codes>`):** `geofence allow DE,FR` lets only these countries in, `geofence block CN` lets all but these in. It uses the same firewall lists as [Geo-Blocking](#-geo-blocking).
 - **Network Fault Test (`mtproxymax chaos-test [drop|latency|restore|status]`):** Adds 5% packet loss or 100 ms latency to the loopback interface with Linux `tc netem`. Only for test servers; `chaos-test restore` removes it.
 - **IP Reputation (`mtproxymax ip-score [check|status]`):** Asks the Spamhaus blocklist about the server's public IPv4 address and shows whether the proxy port is open. It cannot tell whether a country blocks the address.
 
@@ -1718,7 +1718,7 @@ mtproxymax port-hop [add|remove|list]   # Dynamic multi-port NAT range redirecti
 mtproxymax cpu-tune [on|off|status]     # Multi-core IRQ packet spreading (RPS/RFS)
 mtproxymax eco-mode [on|off|status]     # Smaller socket buffers for micro-servers
 mtproxymax decoy [status|off]           # Show what scanners get as an answer
-mtproxymax geofence [allow|block|status|off] <CC,CC>  # Only these countries, or all but these
+mtproxymax geofence [allow|block|add|remove|status|off] <CC,CC>  # Only these countries, or all but these
 mtproxymax chaos-test [drop|latency|restore|status]   # Packet loss or latency on loopback, for tests
 mtproxymax ip-score [check|status]      # Ask the Spamhaus blocklist about this server
 mtproxymax pool [create|add|remove|delete|list]       # One traffic limit for several users
