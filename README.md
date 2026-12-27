@@ -53,6 +53,12 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SamNet-dev/MTProxyM
 Most MTProxy tools give you a proxy and a link. That's it. MTProxyMax gives you the **absolute maximum of features possible** from a proxy manager with a Rust engine (`telemt`) — providing **everything you need** in one single script:
 
 - 🖥️ **Token-Protected Admin Web UI (`webui`) & Self-Service Portal v2 (`portal`)** — Manage MTProto and Telemt WEB users, inspect live audit logs, and export HTML/CSV reports from a local web console, paired with a zero-enumeration SHA-256 user lookup portal and QR cards.
+- 🎟️ **Charts, vouchers and backups in the Web UI (`webui`)** — Live connections and speed, traffic of the last 30 days, create and revoke vouchers, create and download backups.
+- 🔎 **Reach check from other countries (`reach`)** — Asks test servers in Iran, Russia or other countries whether they can open your proxy port, and can alert you when that changes. Uses the outside service check-host.net, only after you agree.
+- 📈 **Traffic per day (`traffic daily`)** — Up to 90 days for the server and each user, with a bar chart in the terminal or as JSON.
+- 🌍 **Portal and bot for customers in English, Persian and Russian (`language`)** — Customers get the language of their browser or Telegram app and can switch.
+- 🔔 **Reminders for customers (`remind`)** — The bot tells customers who used `/redeem` before their data or time runs out. Off by default.
+- 🧪 **Faster anti-DPI packets (`client-mss tspu-fast`)** — Experimental: only the first answer of the server is cut into small packets.
 - 🌐 **Telemt WEB Proxy Manager & Verified Backups (`web`)** — Opt-in discovery and 3-way TOML preservation for `[[web.vhosts]]` and `[web]` listeners, NGINX/Caddy/HAProxy snippet generation, Telegram/CLI user controls, and SHA-256 verified rollback-safe backup/restore.
 - 🏎️ **QoS Bandwidth Shaping (`speed-limit`)** — Linux kernel `tc` and `htb` rate limits for the server or for single ports, without container restarts.
 - 🌐 **Multi-Server Fleet Federation (`fleet`)** — Centralized Master-Slave telemetry aggregation, global concurrent connection health, and pooled Gbps/TB bandwidth tracking across your entire server mesh.
@@ -1325,6 +1331,7 @@ button. An unanswered prompt expires after five minutes.
 | **Live Traffic View (`top`)** | ✅ | ❌ | ❌ | ❌ |
 | **Network Fault Test (`chaos-test`)** | ✅ (Linux `tc netem`) | ❌ | ❌ | ❌ |
 | **IP Reputation Check (`ip-score`)** | ✅ (Spamhaus) | ❌ | ❌ | ❌ |
+| **Port Check from Other Countries (`reach`)** | ✅ (check-host.net) | ❌ | ❌ | ❌ |
 | **FakeTLS V2** | ✅ | ✅ | ❌ (needs patches) | Varies |
 | **Hardening Check (`dpi-inspect`)** | ✅ (Score /100) | ❌ | ❌ | ❌ |
 | **Cover Domain Watchdog** | ✅ | ❌ | ❌ | ❌ |
@@ -1335,6 +1342,7 @@ button. An unanswered prompt expires after five minutes.
 | **Multi-Port Pool Listeners** | ✅ (Kernel NAT) | ❌ | Multi-process | Varies |
 | **Multi-Domain SNI Pools** | ✅ | ❌ | ❌ | ❌ |
 | **TCP MSS Clamping** | ✅ | ❌ | ❌ | ❌ |
+| **Small Packets Only for the First Answer (`client-mss tspu-fast`)** | ✅ (experimental) | ❌ | ❌ | ❌ |
 | **Layer-4 LB Exporter (HAProxy/Nginx)** | ✅ | ❌ | ❌ | ❌ |
 | **Cloudflare Dynamic DNS (DDNS)** | ✅ | ❌ | ❌ | ❌ |
 | **Configuration Snapshots** | ✅ | ❌ | ❌ | ❌ |
@@ -1342,7 +1350,11 @@ button. An unanswered prompt expires after five minutes.
 | **Multi-User Secrets** | ✅ (unlimited) | ❌ (1 secret) | Multi-secret | Usually 1 |
 | **Per-User Limits** | ✅ (conns, IPs, quota, expiry) | ❌ | ❌ | ❌ |
 | **Per-User Traffic Stats** | ✅ (Prometheus) | ❌ | ❌ | ❌ |
+| **Traffic per Day (`traffic daily`)** | ✅ (90 days) | ❌ | ❌ | ❌ |
 | **Telegram Bot** | ✅ (29 commands) | ❌ | ❌ | ❌ |
+| **Customer Reminders in Telegram (`remind`)** | ✅ (opt-in) | ❌ | ❌ | ❌ |
+| **Customer Pages & Bot in EN / FA / RU** | ✅ | ❌ | ❌ | ❌ |
+| **Admin Web UI (Charts, Users, Vouchers, Backups)** | ✅ | ❌ | ❌ | ❌ |
 | **Interactive TUI** | ✅ | ❌ | ❌ | ❌ |
 | **Proxy Chaining** | ✅ (SOCKS5/4, weighted) | ✅ (SOCKS5) | ❌ | ❌ |
 | **Master-Slave Replication** | ✅ (rsync+SSH, systemd) | ❌ | ❌ | ❌ |
@@ -1941,9 +1953,18 @@ mtproxymax update --check               # Only report whether there is an update
 
 ## 📋 Changelog
 
-### v1.5.1-LTS — Quotas Without the Bot, Safer Updates & Restores, Security Hardening
+### v1.5.1-LTS — Reach Check, Traffic per Day, Customer Languages, Security Hardening
 
-A repair release after a full review of the script. The engine is unchanged (`3.5.17-66708d2`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
+New features, and many repairs after a full review of the script. The engine is unchanged (`3.5.17-66708d2`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
+
+- **New features** (what contacts an outside service or writes to customers is off until you switch it on):
+  - **`mtproxymax reach [ir|ru|tr|all|<country codes>]`** asks test servers of check-host.net in other countries whether they can open your proxy port, and compares with two more countries, so a closed firewall is not mistaken for a block. It sends the address and port of the proxy to check-host.net and asks before the first time (`--yes` for scripts). Also in the menu (Proxy Management → 6) and in the bot (`/mp_reach`, superadmin only).
+  - **`mtproxymax reach watch on [hours]`** checks from Iran and Russia regularly. Telegram and webhooks get an alert when two checks in a row show that a country cannot connect any more, or can again. If geo-blocking on the server lets in no other country to compare with, the alert says that it can be a block or a closed port. `migrate import` never turns this check on for the new server; `restore`, `profile load` and `snapshot restore` do so only if you have already said yes to `reach` there.
+  - **`mtproxymax client-mss tspu-fast`** (experimental) cuts only the first answer of the server into small packets and then uses normal ones. In our test it was about as fast as `off`, while `tspu` had a third of the speed. The first packet of the client is not cut, so it can fail where `tspu` works. `off` and `tspu` are unchanged.
+  - **`mtproxymax traffic daily [user] [--days N] [--json]`** shows download and upload per day for the server and each user, with a bar chart, for up to 90 days. Also in the traffic menu. Recording starts with this update. Resets, restarts and renames do not change the days.
+  - **Admin Web UI** with tabs: *Overview* (connections and speed of the last 15 minutes while the page is open, traffic of the last 30 days for the server or one user), *Vouchers* (list, filter, create up to 50 at once, copy, revoke) and *Backups* (list, create, download; restoring stays on the server). The user list, WEB status and audit log moved to their own tabs. The browser runs only the page's own script (Content-Security-Policy).
+  - **Customers can use English, Persian and Russian.** The self-service portal and the bot's answers to customers (`/start`, `/my_status`, `/redeem`, `/support`) follow the language of the browser or the Telegram app. Customers can switch on the page or with the new `/language` command. `mtproxymax language en|fa|ru` sets the default for everybody else. Admin texts stay English.
+  - **`mtproxymax remind on`** lets the bot write to customers who used `/redeem`: at 80% and 95% of their data, 3 days and 1 day before the end, and when their access ended. Each message is sent once, and turning it on sends nothing about the past.
 
 - **Read this first — what behaves differently:**
   - **Restart once.** The engine reads its new configuration only at start. The restart drops connections for a few seconds.
@@ -1967,6 +1988,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - Happy hours, weekend pass and holidays now really do not count. The holiday bonus is free traffic on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec, not extra gigabytes. `happy-hours set` refuses a window with equal start and end.
   - Engine quota mode remembers usage after a restart. `pool remove <pool> <user>` removes one member. Templates take an expiry in days, and `import` reports invalid rows.
   - Traffic after a restart of the engine is counted in full, also when the restart happens between two readings.
+  - The traffic total of the server no longer gets too high when users were idle for more than 24 hours, and an incomplete answer of the engine is not counted. Quotas of single users were not affected by idle users. A total that is already too high is not corrected; `mtproxymax traffic reset-global` starts it again.
   - Vouchers that were redeemed with v1.5 are marked as used. Codes that v1.5 applied to an existing account cannot be recognised; check `voucher list active` and revoke what was used.
   - Users with an unreadable expiry date are off, and `status` names them.
   - Quotas, traffic counting and auto-restart go on when the clock of the server is corrected, for example shortly after a boot.
@@ -1981,7 +2003,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - Ctrl-C or a lost SSH connection no longer cuts a start, stop, restart, `instance add`, rename or voucher in half: it is finished, or nothing has changed yet. The same goes for the step of `migrate import`, `snapshot restore` and `profile load` that replaces the files and restarts the proxy. After a killed restart, the regular check starts the proxy and its extra ports again within 5 minutes.
   - Commands that start or stop the proxy at the same time wait for each other, up to one minute, instead of reporting a failure.
   - `restart` keeps the old engine running when the disk is too full for a new container. `start` on a running proxy restarts the engine when it does not serve the saved port, for example after a power cut.
-  - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). This also covers servers with a WEB endpoint. Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server, and names the commands that start the portal and the Web UI when they were on.
+  - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). This also covers servers with a WEB endpoint. Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server, and names the commands that start the portal and the Web UI when they were on; so does `restore`. `restore` with an encrypted backup (`.tar.gz.enc`) names the right command, `mtproxymax backup restore-encrypted <file>`.
   - `restore` and `migrate import` take over only known data files, and refuse archives with links.
   - Uninstall also removes its firewall rules and kernel settings, also on a full disk, and first waits for other commands that still run. The installer accepts AlmaLinux, Oracle Linux and Raspbian.
 - **Firewall, network & tuning:**
@@ -1991,16 +2013,17 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - Boosters survive a reboot, and `off` restores the previous kernel values. `tune` checks values against the engine's ranges; parameters that the engine never knew are gone, and `conntrack_control` is refused.
   - `heal` keeps stricter kernel values, and `auto-heal off` and uninstall put the earlier ones back. Values that v1.5 changed were not noted; they stay until a reboot.
   - Maintenance mode is visible in `status`, `status --json` (new field `maintenance`), `health`, `doctor`, `verify`, `digest`, the main menu and the bot. `info` and `sni-policy` show what is really in force, and `verify` checks every domain of a pool. When Docker is stopped, `start`, `health`, `doctor` and `verify` say so.
-- **Telegram bot:** Setup with a one-time code. Expiry alerts once each at 7 days, 3 days, 24 hours and after the end. The daily report is really sent. `/mp_update` can install updates. Long replies arrive complete, and broadcasts report how many were delivered and whether they were cut off. `/redeem` takes only the code, and its answer says whether the code is still valid. A refused command shows the reason, for example on a slave. `/mp_link <label>` sends the link of one user. The periodic report no longer counts users who have expired already as expiring soon.
+- **Telegram bot:** Setup with a one-time code. Expiry alerts once each at 7 days, 3 days, 24 hours and after the end. The daily report is really sent. `/mp_update` can install updates. Long replies arrive complete, and broadcasts report how many were delivered and whether they were cut off. `/redeem` takes only the code, and its answer says whether the code is still valid. A refused command shows the reason, for example on a slave. `/mp_link <label>` sends the link of one user. The periodic report no longer counts users who have expired already as expiring soon. `/my_status` shows the end date as `2027-01-30 23:59 UTC`.
 - **WEB, portal, replication & backups:**
   - New `web apply <folder>` puts a prepared WEB endpoint into service and keeps the normal proxy port open. Importing an endpoint with v1.5 closed that port: `status` and links now say so, and `web open-port` opens it again.
   - Removing the last WEB user turns the WEB endpoint off, and normal links keep working; the next `web add` turns it on again. With v1.5 the proxy did not start any more after that: `mtproxymax start` repairs it. The engine checks each WEB change first, and WEB users can also be changed while the proxy is stopped.
   - Portal and Web UI are services that survive a reboot. `portal disable` deletes all user pages; `portal serve --bind <ip>` (setting `PORTAL_BIND`) chooses the address.
   - Slaves apply user changes without a restart and keep their own settings, WEB endpoints, admins and logs. `replication promote` locks out the old master. An SSH user other than root works if it has `sudo` without a password on the slave.
-  - DDNS (every 5 minutes) and cloud backups (once a day) now run by themselves and show the last result in `status`. `backup-cloud telegram` takes a chat number or an `@name`.
+  - The portal page says when the server does not answer instead of "not found", and *Copy Link* also works on plain HTTP pages. `voucher revoke` is in the audit log.
+  - DDNS (every 5 minutes) and cloud backups (once a day) now run by themselves and show the last result in `status`. `backup-cloud telegram` takes a chat number or an `@name`, `rclone` and `s3` take a remote from `rclone config`, for example `myremote:backups`.
   - An extra port with the same number as the main port of a slave is left out there; the main proxy serves its users.
 - **Commands that promised too much now say what they do:** `ssl` makes a self-signed certificate only. `geofence` controls the real geo-blocking. `decoy` has no website of its own, and `honeypot` is traffic masking. `shield` only makes packets smaller, and `tls-pad` sets the fallback certificate length. `leak-scan` counts IP addresses, and `scanner-shield` uses a built-in list.
-- **Tests:** New suites for quotas, firewall, Telegram, replication, WEB and the install life cycle. CI also starts the pinned engine and makes a real FakeTLS handshake.
+- **Tests:** New suites for the new features, quotas, firewall, Telegram, replication, WEB and the install life cycle. CI also starts the pinned engine and makes a real FakeTLS handshake.
 
 ### v1.5-LTS — Telemt 3.5.17, Admin Web UI, Portal v2, Telemt WEB Proxy & Full-Codebase Hardening
 
