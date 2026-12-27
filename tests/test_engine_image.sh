@@ -33,7 +33,11 @@ reset_case() {
     : > "$tmp/calls"
 }
 assert_marker() { test "$(cat "$INSTALL_DIR/.telemt_version")" = "$1"; }
-assert_no_latest_pull() { ! grep -q "pull ${REGISTRY_IMAGE}:latest" "$tmp/calls"; }
+# `! grep` alone never stops a script that uses set -e, so say it and leave
+assert_no_call() {
+    if grep -Eq "$1" "$tmp/calls"; then echo "FAIL: Docker was called with: $1"; exit 1; fi
+}
+assert_no_latest_pull() { assert_no_call "pull ${REGISTRY_IMAGE}:latest"; }
 
 reset_case
 cached=0
@@ -45,7 +49,7 @@ reset_case
 pull_result=0
 build_telemt_image
 grep -q "pull ${REGISTRY_IMAGE}:${version}" "$tmp/calls"
-! grep -q '^build ' "$tmp/calls"
+assert_no_call '^build '
 assert_marker "$version"
 
 reset_case
@@ -59,21 +63,21 @@ grep -Fq 'cargo build --release --locked' "$tmp/Dockerfile"
 reset_case
 cached=0 pull_result=0
 build_telemt_image source
-! grep -Eq '^(image|pull) ' "$tmp/calls"
+assert_no_call '^(image|pull) '
 grep -q '^build ' "$tmp/calls"
 assert_marker "$version"
 
 reset_case
 cached=0 pull_result=0
 build_telemt_image true
-! grep -q '^image ' "$tmp/calls"
+assert_no_call '^image '
 assert_marker "$version"
 
 reset_case
 build_result=1
 if build_telemt_image; then echo 'FAIL: build failure accepted'; exit 1; fi
 assert_marker previous
-! grep -q '^tag ' "$tmp/calls"
+assert_no_call '^tag '
 assert_no_latest_pull
 
 reset_case

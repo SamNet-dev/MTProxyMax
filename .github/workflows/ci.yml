@@ -144,3 +144,21 @@ jobs:
             apk add --no-cache bash openrc
             bash tests/integration/autostart_openrc.sh
           '
+
+  engine-handshake:
+    name: Engine handshake (pinned image)
+    # The generated config is only right when the engine accepts it. This starts the exact
+    # image that users get and lets a FakeTLS client connect. Like every job here it runs
+    # code from pull requests, so it gets no secrets and only a read token; the image is
+    # public and needs no login.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Connect to the pinned engine
+        run: sudo bash tests/integration/engine_handshake.sh

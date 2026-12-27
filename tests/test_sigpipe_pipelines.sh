@@ -27,8 +27,9 @@ TEST_TMPDIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'mtp_sigpipe_XXXXXX')
 INSTALL_DIR="$TEST_TMPDIR/install"
 mkdir -p "$INSTALL_DIR"
 
-# A netstat that emits far more than one pipe-buffer's worth of output, with the match on
-# the very first line — the shape that makes `grep -q` exit early and the producer die.
+# An ss and a netstat that emit far more than one pipe-buffer's worth of output, with the match on
+# the very first line — the shape that makes `grep -q` exit early and the producer die. The script prefers ss, so without
+# a fake one the answers below would depend on the ports of the machine that runs the test.
 FAKEBIN="$TEST_TMPDIR/bin"
 mkdir -p "$FAKEBIN"
 cat >"$FAKEBIN/netstat" <<'NETSTAT_EOF'
@@ -36,7 +37,12 @@ cat >"$FAKEBIN/netstat" <<'NETSTAT_EOF'
 echo "tcp 0 0 127.0.0.1:443 0.0.0.0:* LISTEN"
 awk 'BEGIN { for (i = 0; i < 120000; i++) print "tcp 0 0 10.0.0.9:" (40000 + i) " 0.0.0.0:* TIME_WAIT" }'
 NETSTAT_EOF
-chmod +x "$FAKEBIN/netstat"
+cat >"$FAKEBIN/ss" <<'SS_EOF'
+#!/bin/bash
+echo "LISTEN 0 4096 127.0.0.1:443 0.0.0.0:*"
+awk 'BEGIN { for (i = 0; i < 120000; i++) print "LISTEN 0 4096 10.0.0.9:" (40000 + i) " 0.0.0.0:*" }'
+SS_EOF
+chmod +x "$FAKEBIN/netstat" "$FAKEBIN/ss"
 PATH="$FAKEBIN:$PATH"
 export PATH
 
@@ -61,8 +67,13 @@ echo "SIGPIPE pipeline tests"
 
 # The class fix. Every occurrence of the idiom has to go, because which producers are
 # "small enough" is a property of runtime data, not of the source.
+# The -q can also come after other options (`grep -E -q`) or inside a group (`grep -iq`).
+QUIET_GREP='\|[[:space:]]*grep[[:space:]]+(-[A-Za-z]+[[:space:]]+)*-[A-Za-z]*q'
 assert_eq "no '| grep -q' pipeline remains in the script" "0" \
-    "$(grep -cE '\|[[:space:]]*grep[[:space:]]+-q' "$REPO_ROOT/mtproxymax.sh")"
+    "$(grep -cE "$QUIET_GREP" "$REPO_ROOT/mtproxymax.sh")"
+assert_eq "the guard sees -q in every place" "4" \
+    "$(printf '%s\n' 'x | grep -q y' 'x | grep -E -q y' 'x | grep -E -iq y' 'x |grep -qE y' 'x | grep -c y' 'grep -q y z' |
+        grep -cE "$QUIET_GREP")"
 
 # Demonstrate the fault itself, so the guard above is not just a style rule.
 assert_eq "a pipeline over a large producer reports SIGPIPE, not the match" "141" \
