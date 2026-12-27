@@ -15923,6 +15923,7 @@ voucher_revoke() {
         return 1
     fi
     exec 8>&-
+    audit_log "voucher revoke ${target}"
     log_success "Voucher '${target}' revoked"
 }
 
@@ -17024,14 +17025,19 @@ _webui_write_server() {
     umask 077
     cat > "$dest" <<'PY'
 #!/usr/bin/env python3
+import base64
+import hashlib
 import hmac
 import html as html_mod
+import http.client
 import http.server
 import json
 import os
 import re
+import shutil
 import socket
 import socketserver
+import stat
 import subprocess
 import tempfile
 import threading
@@ -17053,6 +17059,8 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 NEW_LABEL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 LIMIT_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+VOUCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}$")
+BACKUP_RE = re.compile(r"^mtproxymax-[A-Za-z0-9._-]{1,120}\.tar\.gz(\.enc)?$")
 MAX_BODY = 16384
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -17067,6 +17075,7 @@ def cfg_env():
         "secrets_file": Path(os.environ.get("MTPROXYMAX_SECRETS_FILE", str(install_dir / "secrets.conf"))),
         "audit_log": Path(os.environ.get("MTPROXYMAX_AUDIT_LOG", str(install_dir / "audit.log"))),
         "token_file": Path(os.environ.get("MTPROXYMAX_WEBUI_TOKEN_FILE", str(install_dir / ".webui_token"))),
+        "backup_dir": Path(os.environ.get("MTPROXYMAX_BACKUP_DIR", str(install_dir / "backups"))),
         "container": os.environ.get("MTPROXYMAX_CONTAINER_NAME", "mtproxymax"),
         "version": os.environ.get("MTPROXYMAX_VERSION", "1.5.1-LTS"),
     }
@@ -17124,10 +17133,14 @@ def note_failed_login(address):
         if now - _failed_logins.get(address, -60) < 60:
             return
         _failed_logins[address] = now
+    audit(f"SECURITY: wrong admin token from {address}")
+
+
+def audit(text):
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with cfg_env()["audit_log"].open("a", encoding="utf-8") as log:
-            log.write(f"{stamp} UTC | webui | SECURITY: wrong admin token from {address}\n")
+            log.write(f"{stamp} UTC | webui | {text}\n")
     except OSError:
         pass
 
@@ -17248,161 +17261,737 @@ def run_cli_action(env, args, timeout=60):
         return subprocess.CompletedProcess(args, 1, "", str(e))
 
 
-ADMIN_HTML = """<!DOCTYPE html>
+def cli_message(r, default):
+    # The text of a failed command without its "[x]" in front
+    text = (r.stderr or r.stdout).strip()
+    return re.sub(r"(?m)^\s*\[\S{1,3}\]\s*", "", text) or default
+
+
+_live = (0.0, None)
+_live_lock = threading.Lock()
+METRIC_RE = re.compile(r"^telemt_user_(octets_from_client_total|octets_to_client_total|connections_current)\{[^\n]*\}\s+([0-9.eE+-]+)\s*$", re.M)
+
+
+def read_engine(port):
+    # Only this machine, and never through a proxy
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/metrics")
+        answer = conn.getresponse()
+        text = answer.read().decode("utf-8", errors="replace")
+        if answer.status != 200 or "telemt_uptime_seconds" not in text:
+            return None
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+    sums = {"octets_from_client_total": 0.0, "octets_to_client_total": 0.0, "connections_current": 0.0}
+    for name, value in METRIC_RE.findall(text):
+        try:
+            sums[name] += float(value)
+        except ValueError:
+            pass
+    return {"in": int(sums["octets_from_client_total"]), "out": int(sums["octets_to_client_total"]), "conns": int(sums["connections_current"])}
+
+
+def live_numbers(env, settings):
+    # What the engines count now, for each metrics port. Several open pages share an answer.
+    global _live
+    with _live_lock:
+        if _live[1] is not None and time.monotonic() - _live[0] < 2:
+            return _live[1]
+        ports = [settings.get("PROXY_METRICS_PORT") or "9090"]
+        try:
+            for line in (env["install_dir"] / "instances.conf").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split("|")
+                if parts[0].isdigit():
+                    ports.append((parts[1] if len(parts) > 1 else "") or "9091")
+        except OSError:
+            pass
+        engines = {}
+        for port in ports:
+            numbers = read_engine(int(port)) if re.fullmatch(r"[0-9]{1,5}", port) and int(port) < 65536 else None
+            if numbers:
+                engines[port] = numbers
+        now = time.monotonic()
+        _live = (now, {"t": now, "engines": engines})
+        return _live[1]
+
+
+def list_vouchers(env):
+    def number(text):
+        return int(text) if text.isascii() and text.isdigit() else 0
+
+    vouchers = []
+    try:
+        lines = (env["install_dir"] / "vouchers.conf").read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        parts = line.split("|")
+        if line.startswith("#") or len(parts) < 7 or not parts[0]:
+            continue
+        parts += [""] * (10 - len(parts))
+        vouchers.append({
+            "code": parts[0],
+            "quota": number(parts[1]),
+            "days": number(parts[2]),
+            "conns": number(parts[3]),
+            "ips": number(parts[4]),
+            "tier": parts[5],
+            "state": parts[6],
+            "created": parts[7],
+            "used_by": "" if parts[8] == "-" else parts[8],
+            "used_at": "" if parts[9] == "-" else parts[9],
+        })
+    return vouchers
+
+
+_backup_lock = threading.Lock()
+
+
+def list_backups(env):
+    found = []
+    try:
+        with os.scandir(env["backup_dir"]) as entries:
+            for entry in entries:
+                if BACKUP_RE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    found.append({"name": entry.name, "size": info.st_size, "time": int(info.st_mtime)})
+    except FileNotFoundError:
+        pass
+    return sorted(found, key=lambda b: (b["time"], b["name"]), reverse=True)
+
+
+ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MTProxyMax Admin Web UI</title>
 <style>
-:root { --bg: #070b12; --card: #0f172a; --panel: #020617; --border: #1e293b; --accent: #0ea5e9; --ok: #22c55e; --bad: #f43f5e; --text: #f1f5f9; --dim: #94a3b8; }
+:root { --bg: #070b12; --card: #0f172a; --panel: #020617; --border: #1e293b; --accent: #0ea5e9; --up: #d97706; --ok: #22c55e; --bad: #f43f5e; --text: #f1f5f9; --dim: #94a3b8; color-scheme: dark; }
 * { box-sizing: border-box; }
 body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
 .top { background: var(--card); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
-.pill { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: rgba(14,165,233,0.15); color: #38bdf8; border: 1px solid rgba(14,165,233,0.3); }
-.container { max-width: 1120px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+.tools, .group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pill { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: rgba(14,165,233,0.15); color: #38bdf8; border: 1px solid rgba(14,165,233,0.3); white-space: nowrap; }
+.tabs { background: var(--card); border-bottom: 1px solid var(--border); padding: 0 24px; display: flex; gap: 4px; overflow-x: auto; }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--dim); padding: 11px 12px; font-size: 0.88rem; }
+.tabs button[aria-current] { color: var(--text); border-bottom-color: var(--accent); }
+.container { max-width: 1120px; margin: 0 auto; padding: 20px; }
+section { display: grid; gap: 18px; }
+section > * { min-width: 0; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
 .kpi-l { color: var(--dim); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }
-.kpi-v { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+.kpi-v { font-size: 1.35rem; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-input, select { background: var(--panel); color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; font-size: 0.85rem; }
+.dim { color: var(--dim); font-size: 0.82rem; }
+.dim code { white-space: nowrap; }
+input, select { background: var(--panel); color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; font-size: 0.85rem; max-width: 100%; }
 button { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: 0.55; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.danger { color: #fb7185; border-color: rgba(244,63,94,0.4); }
+:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 0.85rem; }
 th { color: var(--dim); font-size: 0.75rem; text-transform: uppercase; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.acts { display: flex; flex-wrap: wrap; gap: 4px; }
+.scroll { overflow-x: auto; }
 .st-on { color: #4ade80; font-weight: 700; }
 .st-off { color: #fb7185; font-weight: 700; }
+.st-used { color: var(--dim); font-weight: 700; }
 .bar { background: #1e293b; height: 5px; border-radius: 3px; width: 90px; overflow: hidden; margin-top: 4px; }
 .bar > div { background: linear-gradient(90deg, #0ea5e9, #22c55e); height: 100%; }
-pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.8rem; color: #cbd5e1; max-height: 240px; }
+pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.8rem; color: #cbd5e1; max-height: 240px; margin: 0; }
+pre.long { max-height: 480px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .auth-overlay { position: fixed; inset: 0; background: rgba(7,11,18,0.92); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
 .auth-box { max-width: 400px; width: 100%; background: var(--card); border: 1px solid #334155; border-radius: 14px; padding: 24px; }
 .hidden { display: none !important; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; }
+.charts > * { min-width: 0; }
+.chart { position: relative; min-height: 40px; }
+.chart.loading { opacity: 0.5; }
+.chart svg { display: block; width: 100%; touch-action: pan-y; }
+.chart text { fill: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+.now { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; margin-bottom: 6px; font-size: 0.85rem; }
+.now b { font-size: 1.15rem; }
+.key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+.key.box { height: 10px; width: 10px; }
+.tip { position: absolute; top: 0; pointer-events: none; background: #020617; border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; font-size: 0.78rem; white-space: nowrap; z-index: 5; }
+.tip b { font-variant-numeric: tabular-nums; }
+details { margin-top: 12px; }
+summary { cursor: pointer; color: var(--dim); font-size: 0.82rem; }
+.form { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; align-items: end; }
+.form label { display: grid; gap: 5px; font-size: 0.78rem; color: var(--dim); }
+.form input, .form select, .form button { width: 100%; height: 34px; }
+.pair { display: flex; gap: 6px; }
+.pair select { width: auto; }
+.codes { margin-top: 14px; }
+.msg { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: min(620px, calc(100vw - 24px)); width: max-content; background: #1e293b; border: 1px solid #475569; border-left: 4px solid var(--ok); border-radius: 10px; padding: 11px 14px; font-size: 0.85rem; z-index: 60; display: flex; gap: 12px; align-items: center; }
+.msg.bad { border-left-color: var(--bad); }
+.msg span { white-space: pre-line; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; }
+@media (max-width: 640px) {
+  .top { padding: 12px 14px; }
+  .tabs { padding: 0 6px; }
+  .tabs button { padding: 11px 9px; }
+  .container { padding: 14px 12px; }
+  .card { padding: 14px 12px; }
+  /* Every row becomes a block: name of the column, value */
+  .stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .stack, .stack tbody, .stack tr { display: block; }
+  .stack tr { border-bottom: 1px solid var(--border); padding: 10px 0; }
+  .stack td { display: flex; justify-content: space-between; gap: 14px; border: 0; padding: 4px 2px; text-align: right; overflow-wrap: anywhere; }
+  .stack td::before { content: attr(data-l); color: var(--dim); text-align: left; flex: none; }
+  .stack td:not([data-l])::before { content: none; }
+  .stack td:not([data-l]) { justify-content: flex-end; }
+  .stack .acts { justify-content: flex-end; }
+  .group { width: 100%; }
+  .group input { flex: 1 1 150px; min-width: 0; }
+  .stack td.empty { justify-content: center; }
+}
 </style>
 </head>
 <body>
 <div id="authModal" class="auth-overlay">
-  <form class="auth-box" onsubmit="event.preventDefault(); saveToken();">
+  <form class="auth-box" id="authForm">
     <h2 style="margin:0 0 6px 0;font-size:1.2rem;">MTProxyMax Admin Console</h2>
     <p style="margin:0 0 14px 0;font-size:0.84rem;color:var(--dim);">Enter the Admin WebUI token from <code>mtproxymax webui token</code></p>
-    <input id="tokInput" type="password" placeholder="Paste admin token..." style="width:100%;margin-bottom:12px;" required />
+    <input id="tokInput" type="password" aria-label="Admin token" placeholder="Paste admin token..." style="width:100%;margin-bottom:12px;" required />
     <button type="submit" class="primary" style="width:100%;">Unlock Console</button>
-    <div id="authErr" style="color:#fb7185;font-size:0.8rem;margin-top:8px;"></div>
+    <div id="authErr" role="alert" style="color:#fb7185;font-size:0.8rem;margin-top:8px;"></div>
   </form>
 </div>
 <div class="top">
   <div class="brand">MTProxyMax Admin <span class="pill" id="verPill">...</span></div>
-  <div style="display:flex;gap:8px;align-items:center;">
-    <button onclick="downloadReport('html')">Export HTML</button>
-    <button onclick="downloadReport('csv')">Export CSV</button>
-    <button onclick="refreshAll()" class="primary">Refresh</button>
-    <button onclick="logout()">Lock</button>
+  <div class="tools">
+    <button data-report="html">Export HTML</button>
+    <button data-report="csv">Export CSV</button>
+    <button id="refreshBtn" class="primary">Refresh</button>
+    <button id="lockBtn">Lock</button>
   </div>
 </div>
+<nav class="tabs" aria-label="Pages">
+  <button data-tab="overview">Overview</button>
+  <button data-tab="users">Users</button>
+  <button data-tab="vouchers">Vouchers</button>
+  <button data-tab="backups">Backups</button>
+  <button data-tab="system">System</button>
+</nav>
 <div class="container">
-  <div class="kpis" id="kpis"></div>
-  <div class="card">
-    <div class="toolbar">
-      <strong>Users (MTProto &amp; Telemt WEB)</strong>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;">
-        <input id="searchInput" type="text" placeholder="Filter users..." oninput="renderUsers()" />
-        <input id="newUserLabel" type="text" placeholder="New user name..." />
-        <select id="newUserType"><option value="native">MTProto</option><option value="web">Telemt WEB</option></select>
-        <button class="primary" onclick="addUser()">+ Add User</button>
+  <section id="tab-overview">
+    <div class="kpis" id="kpis"></div>
+    <div class="card">
+      <div class="toolbar"><strong>Live, last 15 minutes</strong><span class="dim">Collected while this page is open</span></div>
+      <div class="charts">
+        <div>
+          <div class="now"><span>Connections <b id="nowConns">–</b></span></div>
+          <div class="chart" id="connChart"></div>
+        </div>
+        <div>
+          <div class="now">
+            <span><i class="key" style="background:var(--accent)"></i>Download <b id="nowDown">–</b></span>
+            <span><i class="key" style="background:var(--up)"></i>Upload <b id="nowUp">–</b></span>
+          </div>
+          <div class="chart" id="rateChart"></div>
+        </div>
       </div>
     </div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead><tr><th>User</th><th>Type</th><th>Status</th><th>Traffic / Quota</th><th>Expires</th><th>Actions</th></tr></thead>
-        <tbody id="usersBody"></tbody>
-      </table>
+    <div class="card">
+      <div class="toolbar">
+        <strong>Traffic, last 30 days</strong>
+        <select id="dayUser" aria-label="Whose traffic"><option value="">All users</option></select>
+      </div>
+      <div class="now">
+        <span><i class="key box" style="background:var(--accent)"></i>Download <b id="sumDown">–</b></span>
+        <span><i class="key box" style="background:var(--up)"></i>Upload <b id="sumUp">–</b></span>
+      </div>
+      <div class="chart" id="dayChart"></div>
+      <div class="dim" id="dayNote" style="margin-top:8px;"></div>
+      <details>
+        <summary>Show as a table</summary>
+        <div class="scroll"><table><thead><tr><th>Day</th><th class="num">Download</th><th class="num">Upload</th><th class="num">Total</th></tr></thead><tbody id="dayBody"></tbody></table></div>
+      </details>
     </div>
-  </div>
-  <div class="card">
-    <div class="toolbar"><strong>Telemt WEB Status &amp; Listeners</strong></div>
-    <pre id="webBox">Loading...</pre>
-  </div>
-  <div class="card">
-    <div class="toolbar"><strong>Recent Audit Log</strong></div>
-    <pre id="auditBox">Loading...</pre>
-  </div>
+    <div class="card" id="topCard">
+      <div class="toolbar"><strong>Most traffic, last 30 days</strong></div>
+      <table><thead><tr><th>User</th><th class="num">Download</th><th class="num">Upload</th></tr></thead><tbody id="topBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-users" class="hidden">
+    <div class="card">
+      <div class="toolbar">
+        <strong>Users (MTProto &amp; Telemt WEB)</strong>
+        <div class="group">
+          <input id="searchInput" type="text" aria-label="Filter users" placeholder="Filter users..." />
+          <input id="newUserLabel" type="text" aria-label="Name of the new user" placeholder="New user name..." />
+          <select id="newUserType" aria-label="Type of the new user"><option value="native">MTProto</option><option value="web">Telemt WEB</option></select>
+          <button class="primary" id="addUserBtn">+ Add User</button>
+        </div>
+      </div>
+      <div class="scroll">
+        <table class="stack">
+          <thead><tr><th>User</th><th>Type</th><th>Status</th><th>Traffic / Quota</th><th>Expires</th><th>Actions</th></tr></thead>
+          <tbody id="usersBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-vouchers" class="hidden">
+    <div class="card">
+      <div class="toolbar"><strong>New vouchers</strong><span class="dim">0 means no limit</span></div>
+      <form class="form" id="voucherForm">
+        <label>How many (1-50)<input name="count" type="number" min="1" max="50" step="1" value="1" required /></label>
+        <label>Quota<span class="pair"><input name="quota" type="number" min="0" max="999999" step="any" value="10" required /><select name="unit" aria-label="Unit of the quota"><option value="M">MB</option><option value="G" selected>GB</option><option value="T">TB</option></select></span></label>
+        <label>Days<input name="days" type="number" min="0" max="36500" step="1" value="30" required /></label>
+        <label>Connections<input name="conns" type="number" min="0" max="1000000" step="1" value="15" required /></label>
+        <label>IP addresses<input name="ips" type="number" min="0" max="1000000" step="1" value="5" required /></label>
+        <button type="submit" class="primary">Create</button>
+      </form>
+      <div class="codes hidden" id="newCodes">
+        <div class="toolbar"><strong id="newCodesTitle"></strong><button id="copyCodes">Copy all</button></div>
+        <pre id="newCodesBox"></pre>
+      </div>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <strong>Vouchers</strong>
+        <div class="group">
+          <select id="voucherState" aria-label="State"></select>
+          <input id="voucherSearch" type="text" aria-label="Search code or user" placeholder="Code or user..." />
+        </div>
+      </div>
+      <div class="scroll">
+        <table class="stack">
+          <thead><tr><th>Code</th><th>State</th><th>Quota</th><th>Days</th><th>Conns / IPs</th><th>Created</th><th>Used by</th><th>Actions</th></tr></thead>
+          <tbody id="voucherBody"></tbody>
+        </table>
+      </div>
+      <button id="voucherMore" class="hidden" style="margin-top:12px;">Show more</button>
+    </div>
+  </section>
+
+  <section id="tab-backups" class="hidden">
+    <div class="card">
+      <div class="toolbar"><strong>Backups on this server</strong><button class="primary" id="backupBtn">Create backup</button></div>
+      <p class="dim" style="margin:0 0 12px 0;">A <code>.tar.gz</code> backup is not encrypted. It holds all user keys and the Telegram bot token, so keep downloads in a safe place. To restore one, use the server: <code>mtproxymax restore &lt;file&gt;</code></p>
+      <div class="scroll">
+        <table class="stack">
+          <thead><tr><th>File</th><th>Made</th><th class="num">Size</th><th>Actions</th></tr></thead>
+          <tbody id="backupBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-system" class="hidden">
+    <div class="card">
+      <div class="toolbar"><strong>Telemt WEB Status &amp; Listeners</strong></div>
+      <pre id="webBox">Loading...</pre>
+    </div>
+    <div class="card">
+      <div class="toolbar"><strong>Recent Audit Log</strong></div>
+      <pre id="auditBox" class="long">Loading...</pre>
+    </div>
+  </section>
 </div>
+<div id="msg" class="msg hidden" role="status"><span></span><button id="msgClose" aria-label="Close message">Close</button></div>
 <script>
+const $ = id => document.getElementById(id);
 let TOKEN = sessionStorage.getItem('mtpmx_token') || '';
-let ALL_USERS = [];
+let UNLOCKED = false;
+let ALL_USERS = [], VOUCHERS = [], VOUCHERS_SHOWN = 100, TAB = 'overview';
 
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtBytes(n) {
   n = Number(n || 0);
-  if (n < 1024) return n + ' B';
+  if (n < 1024) return Math.round(n) + ' B';
   if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
   if (n < 1073741824) return (n/1048576).toFixed(2) + ' MB';
-  return (n/1073741824).toFixed(2) + ' GB';
+  if (n < 1099511627776) return (n/1073741824).toFixed(2) + ' GB';
+  return (n/1099511627776).toFixed(2) + ' TB';
+}
+const fmtRate = n => fmtBytes(n) + '/s';
+const fmtInt = n => Number(n).toLocaleString('en');
+const fmtDay = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+let msgTimer = 0;
+function say(text, bad) {
+  $('msg').className = bad ? 'msg bad' : 'msg';
+  $('msg').setAttribute('role', bad ? 'alert' : 'status');
+  $('msg').firstElementChild.textContent = text;
+  clearTimeout(msgTimer);
+  if (!bad) msgTimer = setTimeout(() => $('msg').classList.add('hidden'), 6000);
 }
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { 'X-MTProxyMax-Token': TOKEN, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
   if (res.status === 401) {
-    document.getElementById('authModal').classList.remove('hidden');
+    lock();
     throw new Error('Unauthorized');
   }
   return res;
 }
 
+async function getJson(path) {
+  const res = await api(path);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'The server answered with an error');
+  return data;
+}
+
+async function act(action, args) {
+  const res = await api('/api/action', { method: 'POST', body: JSON.stringify({ action, ...args }) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Action failed');
+  return data;
+}
+
+function lock() {
+  UNLOCKED = false;
+  $('authModal').classList.remove('hidden');
+}
+
+function unlock() {
+  UNLOCKED = true;
+  $('authModal').classList.add('hidden');
+  $('authErr').textContent = '';
+  refreshAll();
+  pollLive();
+}
+
 async function saveToken() {
-  TOKEN = document.getElementById('tokInput').value.trim();
+  TOKEN = $('tokInput').value.trim();
   if (!TOKEN) return;
   try {
     const r = await api('/api/summary');
     if (r.ok) {
       sessionStorage.setItem('mtpmx_token', TOKEN);
-      document.getElementById('authModal').classList.add('hidden');
-      document.getElementById('authErr').textContent = '';
-      refreshAll();
+      $('tokInput').value = '';
+      unlock();
+    } else {
+      $('authErr').textContent = 'The server answered with an error.';
     }
-  } catch (_) {
-    document.getElementById('authErr').textContent = 'Invalid admin token.';
+  } catch (e) {
+    $('authErr').textContent = e.message === 'Unauthorized' ? 'Invalid admin token.' : 'The server does not answer.';
   }
 }
 
 function logout() {
   TOKEN = '';
   sessionStorage.removeItem('mtpmx_token');
-  document.getElementById('authModal').classList.remove('hidden');
+  // Nothing may stay readable behind the login
+  location.reload();
+}
+
+// ── Pages ──
+const LOADERS = { overview: () => loadDays(), users: () => {}, vouchers: loadVouchers, backups: loadBackups, system: loadSystem };
+
+function showTab(name) {
+  TAB = LOADERS[name] ? name : 'overview';
+  for (const b of document.querySelectorAll('.tabs button')) {
+    if (b.dataset.tab === TAB) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  for (const s of document.querySelectorAll('section')) s.classList.toggle('hidden', s.id !== 'tab-' + TAB);
+  drawLive();
+  drawDays();
+}
+
+async function loadTab() {
+  if (!UNLOCKED) return;
+  try { await LOADERS[TAB](); } catch (e) { if (UNLOCKED) say(e.message, true); }
+}
+
+async function loadUsers() {
+  const [sum, usr] = await Promise.all([getJson('/api/summary'), getJson('/api/users')]);
+  $('verPill').textContent = 'v' + sum.version + ' · Engine ' + sum.engine_version;
+  $('kpis').innerHTML = `
+    <div class="card"><div class="kpi-l">Server</div><div class="kpi-v">${esc(sum.server_label)}</div></div>
+    <div class="card"><div class="kpi-l">Proxy Status</div><div class="kpi-v" style="color:${sum.proxy_running?'#4ade80':'#facc15'}">${sum.proxy_running?'RUNNING':'STOPPED'}</div></div>
+    <div class="card"><div class="kpi-l">Port</div><div class="kpi-v">${esc(sum.port)}</div></div>
+    <div class="card"><div class="kpi-l">Users (Native / WEB)</div><div class="kpi-v">${usr.native.length} / ${usr.web.length}</div></div>
+    <div class="card"><div class="kpi-l">Portal v2</div><div class="kpi-v">${sum.portal_enabled?'Enabled':'Disabled'}</div></div>
+  `;
+  ALL_USERS = [
+    ...usr.native.map(u => ({ ...u, name: u.label, scope: 'native' })),
+    ...usr.web.map(u => ({ ...u, name: u.user, kind: 'Telemt WEB', scope: 'web', link: (u.links && u.links[0]) || '' }))
+  ];
+  renderUsers();
+  const chosen = $('dayUser').value;
+  $('dayUser').replaceChildren(new Option('All users', ''), ...ALL_USERS.map(u => new Option(u.name, u.name)));
+  $('dayUser').value = chosen;
+  if ($('dayUser').selectedIndex < 0) $('dayUser').value = '';
 }
 
 async function refreshAll() {
-  try {
-    const [sumRes, usrRes, webRes, audRes] = await Promise.all([api('/api/summary'), api('/api/users'), api('/api/web-status'), api('/api/audit')]);
-    const sum = await sumRes.json();
-    const usr = await usrRes.json();
-    const web = await webRes.json();
-    const aud = await audRes.json();
-    document.getElementById('verPill').textContent = 'v' + sum.version + ' · Engine ' + sum.engine_version;
-    document.getElementById('kpis').innerHTML = `
-      <div class="card"><div class="kpi-l">Server</div><div class="kpi-v">${esc(sum.server_label)}</div></div>
-      <div class="card"><div class="kpi-l">Proxy Status</div><div class="kpi-v" style="color:${sum.proxy_running?'#4ade80':'#facc15'}">${sum.proxy_running?'RUNNING':'STOPPED'}</div></div>
-      <div class="card"><div class="kpi-l">Port / Domain</div><div class="kpi-v">${sum.port}</div></div>
-      <div class="card"><div class="kpi-l">Users (Native / WEB)</div><div class="kpi-v">${usr.native.length} / ${usr.web.length}</div></div>
-      <div class="card"><div class="kpi-l">Portal v2</div><div class="kpi-v">${sum.portal_enabled?'Enabled':'Disabled'}</div></div>
-    `;
-    ALL_USERS = [
-      ...usr.native.map(u => ({ ...u, name: u.label, scope: 'native' })),
-      ...usr.web.map(u => ({ ...u, name: u.user, kind: 'Telemt WEB', scope: 'web', link: (u.links && u.links[0]) || '' }))
-    ];
-    renderUsers();
-    document.getElementById('webBox').textContent = web.summary || 'WEB not configured.';
-    document.getElementById('auditBox').textContent = (aud.lines || []).join('\\n') || 'No audit entries yet.';
-  } catch (_) {}
+  if (!UNLOCKED) return;
+  $('refreshBtn').disabled = true;
+  try { await loadUsers(); } catch (e) { if (UNLOCKED) say(e.message, true); }
+  await loadTab();
+  $('refreshBtn').disabled = false;
 }
 
+async function loadSystem() {
+  const [web, aud] = await Promise.all([getJson('/api/web-status'), getJson('/api/audit')]);
+  $('webBox').textContent = web.summary || 'WEB not configured.';
+  $('auditBox').textContent = (aud.lines || []).slice().reverse().join('\n') || 'No audit entries yet.';
+}
+
+// ── Charts ──
+const SVG = 'http://www.w3.org/2000/svg';
+function mark(parent, name, attrs, text) {
+  const node = document.createElementNS(SVG, name);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text !== undefined) node.textContent = text;
+  parent.appendChild(node);
+  return node;
+}
+
+// The scale from 0 for a largest value: { top, ticks, text }. Bytes get steps of their own unit.
+function scale(max, bytes, suffix = '') {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let unit = 0, size = 1;
+  if (bytes) while (max / size >= 1024 && unit < 5) { size *= 1024; unit++; }
+  const m = max / size;
+  let step = 1;
+  if (m > 0) {
+    const ten = Math.pow(10, Math.floor(Math.log10(m / 4)));
+    step = [1, 2, 5, 10].map(x => x * ten).find(x => m / x <= 4);
+  }
+  if (step < 1 && (!bytes || unit === 0)) step = 1;
+  const count = Math.max(1, Math.ceil(m / step - 1e-9)), ticks = [];
+  for (let i = 0; i <= count; i++) ticks.push(i * step * size);
+  return { top: count * step * size, ticks, text: v => v === 0 ? '0' : fmtInt(+(v / size).toFixed(2)) + (bytes ? ' ' + units[unit] + suffix : '') };
+}
+
+// Empty the box and draw the frame. Returns the drawing and the places in it.
+function frame(box, height, s, label) {
+  const width = Math.max(240, box.clientWidth), left = 62, right = width - 8, up = 8, down = height - 22;
+  box.replaceChildren();
+  const svg = mark(box, 'svg', { viewBox: `0 0 ${width} ${height}`, height, role: 'img', tabindex: 0, 'aria-label': label });
+  const y = v => down - (down - up) * v / s.top;
+  for (const t of s.ticks) {
+    mark(svg, 'line', { x1: left, x2: right, y1: y(t), y2: y(t), stroke: t === 0 ? '#475569' : '#1e293b', 'stroke-width': 1 });
+    mark(svg, 'text', { x: left - 8, y: y(t) + 4, 'text-anchor': 'end' }, s.text(t));
+  }
+  return { svg, width, left, right, up, down, y };
+}
+
+// Mouse, touch and arrow keys show the values at one of the places xs. rows(i) gives
+// { title, rows: [[color, name, value]] }. pick(i, on) marks the place in the drawing.
+function hover(box, f, xs, rows, pick) {
+  const tip = document.createElement('div');
+  tip.className = 'tip hidden';
+  box.appendChild(tip);
+  let at = -1;
+  const hide = () => { if (at >= 0) pick(at, false); at = -1; box.hoverX = null; tip.classList.add('hidden'); };
+  const show = i => {
+    if (at >= 0) pick(at, false);
+    at = i;
+    pick(i, true);
+    box.hoverX = xs[i];
+    const info = rows(i), title = document.createElement('div');
+    title.className = 'dim';
+    title.textContent = info.title;
+    tip.replaceChildren(title, ...info.rows.map(([color, name, value]) => {
+      const row = document.createElement('div'), key = document.createElement('i'), strong = document.createElement('b');
+      key.className = 'key';
+      key.style.background = color;
+      strong.textContent = value;
+      row.append(key, strong, ' ' + name);
+      return row;
+    }));
+    tip.classList.remove('hidden');
+    const zoom = box.clientWidth / f.width, x = xs[i] * zoom, w = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(box.clientWidth - w, x + 12 + w > box.clientWidth ? x - w - 12 : x + 12)) + 'px';
+  };
+  const nearest = x => xs.reduce((best, v, i) => Math.abs(v - x) < Math.abs(xs[best] - x) ? i : best, 0);
+  const move = ev => {
+    const r = f.svg.getBoundingClientRect();
+    if (xs.length) show(nearest((ev.clientX - r.left) * f.width / r.width));
+  };
+  f.svg.addEventListener('pointermove', move);
+  f.svg.addEventListener('pointerdown', move);
+  f.svg.addEventListener('pointerleave', hide);
+  f.svg.addEventListener('blur', hide);
+  f.svg.addEventListener('keydown', ev => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+    if (ev.key === 'Escape') hide();
+    if (!step || !xs.length) return;
+    ev.preventDefault();
+    show(at < 0 ? xs.length - 1 : Math.max(0, Math.min(xs.length - 1, at + step)));
+  });
+  // Drawn again under the mouse
+  if (typeof box.hoverX === 'number' && xs.length) show(nearest(box.hoverX));
+}
+
+// ── Live ──
+const SPAN = 15 * 60000, EVERY = 5000;
+let LIVE = [], lastLive = null, polling = false;
+
+async function pollLive() {
+  if (polling) return;
+  polling = true;
+  while (UNLOCKED) {
+    let now = null;
+    try { now = await getJson('/api/live'); } catch (_) {}
+    if (!UNLOCKED) break;
+    addLive(now, Date.now());
+    drawLive();
+    await new Promise(done => setTimeout(done, EVERY));
+  }
+  polling = false;
+}
+
+function addLive(now, time) {
+  const point = { time, conns: null, down: null, up: null };
+  const ports = now ? Object.keys(now.engines) : [];
+  if (ports.length) {
+    point.conns = ports.reduce((sum, p) => sum + now.engines[p].conns, 0);
+    const secs = lastLive ? now.t - lastLive.t : 0;
+    if (secs > 0) {
+      // Every port has an engine of its own. One that restarted counts from 0 again.
+      for (const p of ports) {
+        const a = lastLive.engines[p], b = now.engines[p];
+        if (!a || b.in < a.in || b.out < a.out) continue;
+        point.down = (point.down || 0) + (b.out - a.out) / secs;
+        point.up = (point.up || 0) + (b.in - a.in) / secs;
+      }
+    } else if (lastLive && LIVE.length) {
+      return; // the same answer as before, from the cache of the server
+    }
+  }
+  // Without an answer the old counters stay, so the next rate is the average over the gap
+  if (ports.length) lastLive = now;
+  LIVE.push(point);
+  LIVE = LIVE.filter(p => time - p.time <= SPAN + EVERY);
+}
+
+function lineChart(box, series, bytes, name) {
+  // Somebody reads it with the keyboard: hold still
+  if (box.querySelector('svg:focus-visible')) return;
+  const end = LIVE.length ? LIVE[LIVE.length - 1].time : Date.now();
+  const all = series.flatMap(s => LIVE.map(p => p[s.key]).filter(v => v !== null));
+  const max = all.reduce((a, b) => Math.max(a, b), 0), s = scale(max, bytes, bytes ? '/s' : ''), show = bytes ? fmtRate : fmtInt;
+  const last = LIVE[LIVE.length - 1] || {};
+  const f = frame(box, 170, s, all.length
+    ? name + ', last 15 minutes. ' + series.map(x => `${x.name}: now ${last[x.key] == null ? 'unknown' : show(last[x.key])}, highest ${show(LIVE.reduce((a, p) => Math.max(a, p[x.key] || 0), 0))}`).join('. ')
+    : name + ', last 15 minutes. No values yet.');
+  const x = t => f.right - (f.right - f.left) * (end - t) / SPAN;
+  for (const m of [15, 10, 5, 0]) {
+    mark(f.svg, 'text', { x: x(end - m * 60000), y: f.down + 16, 'text-anchor': m === 15 ? 'start' : m ? 'middle' : 'end' }, m ? `-${m} min` : 'now');
+  }
+  for (const one of series) {
+    let run = [], before = null;
+    const flush = () => {
+      if (run.length > 1) mark(f.svg, 'polyline', { points: run.map(p => p.join(',')).join(' '), fill: 'none', stroke: one.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      else if (run.length) mark(f.svg, 'circle', { cx: run[0][0], cy: run[0][1], r: 2, fill: one.color });
+      run = [];
+    };
+    for (const p of LIVE) {
+      if (p[one.key] === null || (before && p.time - before > 90000)) flush();
+      if (p[one.key] !== null && x(p.time) >= f.left - 1) run.push([x(p.time).toFixed(1), f.y(p[one.key]).toFixed(1)]);
+      before = p.time;
+    }
+    flush();
+  }
+  const shown = LIVE.filter(p => x(p.time) >= f.left - 1 && series.some(v => p[v.key] !== null)), line = mark(f.svg, 'line', { y1: f.up, y2: f.down, stroke: '#94a3b8', 'stroke-width': 1, visibility: 'hidden' });
+  const dots = series.map(v => mark(f.svg, 'circle', { r: 4, fill: v.color, stroke: '#0f172a', 'stroke-width': 2, visibility: 'hidden' }));
+  hover(box, f, shown.map(p => x(p.time)),
+    i => ({ title: new Date(shown[i].time).toLocaleTimeString('en-GB'), rows: series.map(v => [v.color, v.name, shown[i][v.key] === null ? '–' : show(shown[i][v.key])]) }),
+    (i, on) => {
+      line.setAttribute('visibility', on ? 'visible' : 'hidden');
+      line.setAttribute('x1', x(shown[i].time));
+      line.setAttribute('x2', x(shown[i].time));
+      series.forEach((v, n) => {
+        const value = shown[i][v.key];
+        dots[n].setAttribute('visibility', on && value !== null ? 'visible' : 'hidden');
+        dots[n].setAttribute('cx', x(shown[i].time));
+        dots[n].setAttribute('cy', f.y(value || 0));
+      });
+    });
+}
+
+function drawLive() {
+  if (TAB !== 'overview') return;
+  const last = LIVE[LIVE.length - 1] || {}, text = (v, show) => v == null ? '–' : show(v);
+  $('nowConns').textContent = text(last.conns, fmtInt);
+  $('nowDown').textContent = text(last.down, fmtRate);
+  $('nowUp').textContent = text(last.up, fmtRate);
+  lineChart($('connChart'), [{ key: 'conns', name: 'Connections', color: '#0ea5e9' }], false, 'Connections');
+  lineChart($('rateChart'), [{ key: 'down', name: 'Download', color: '#0ea5e9' }, { key: 'up', name: 'Upload', color: '#d97706' }], true, 'Throughput');
+}
+
+// ── Days ──
+let DAYS = null, daysAsked = 0;
+
+async function loadDays() {
+  const user = $('dayUser').value, turn = ++daysAsked;
+  $('dayChart').classList.add('loading');
+  try {
+    const data = await getJson('/api/traffic?days=30' + (user ? '&user=' + encodeURIComponent(user) : ''));
+    if (turn !== daysAsked) return;
+    DAYS = data;
+    if (!user) {
+      $('topBody').innerHTML = data.users.slice(0, 10).map(u => `<tr><td><strong>${esc(u.user)}</strong></td><td class="num">${fmtBytes(u.download)}</td><td class="num">${fmtBytes(u.upload)}</td></tr>`).join('')
+        || '<tr><td colspan="3" class="dim">No traffic yet.</td></tr>';
+    }
+    drawDays();
+  } finally {
+    if (turn === daysAsked) $('dayChart').classList.remove('loading');
+  }
+}
+
+function drawDays() {
+  if (TAB !== 'overview' || !DAYS) return;
+  const box = $('dayChart'), days = DAYS.daily, who = DAYS.user || 'all users';
+  $('sumDown').textContent = fmtBytes(DAYS.download);
+  $('sumUp').textContent = fmtBytes(DAYS.upload);
+  $('dayNote').textContent = DAYS.recorded_since
+    ? `Counted since ${DAYS.recorded_since}, by the clock of the server. Resets do not change these numbers and free hours count too, so they can be higher than the quota shows.`
+    : 'No numbers yet. The first ones appear within a minute while the proxy runs.';
+  $('dayBody').innerHTML = days.slice().reverse().map(d => `<tr><td>${esc(d.date)}</td>` + (d.download === null
+    ? '<td class="num dim" colspan="3">no data</td></tr>'
+    : `<td class="num">${fmtBytes(d.download)}</td><td class="num">${fmtBytes(d.upload)}</td><td class="num">${fmtBytes(d.download + d.upload)}</td></tr>`)).join('');
+  const max = days.reduce((a, d) => Math.max(a, d.download + d.upload), 0), s = scale(max, true);
+  const f = frame(box, 210, s, `Traffic of ${who} per day, last 30 days. Download ${fmtBytes(DAYS.download)}, upload ${fmtBytes(DAYS.upload)}, busiest day ${fmtBytes(max)}. The table below has all values.`);
+  // Always 30 places; today is the last one
+  const slot = (f.right - f.left) / 30, wide = Math.min(24, slot - 2), x = i => f.left + (30 - days.length + i + 0.5) * slot, marks = [];
+  days.forEach((d, i) => {
+    const group = mark(f.svg, 'g', {}), a = x(i) - wide / 2;
+    marks.push(group);
+    // Download stands on the line, upload on top of it with a gap of 2. Without the room for
+    // that, one low bar stands for both.
+    const tall = v => (f.down - f.up) * v / s.top;
+    let base = f.down, parts = [[d.download, '#0ea5e9'], [d.upload, '#d97706']].filter(p => p[0] > 0);
+    if (tall(d.download + d.upload) < 5) parts = parts.length ? [[d.download + d.upload, parts[0][1]]] : [];
+    parts.forEach(([value, color], n) => {
+      const lastPart = n === parts.length - 1, high = Math.max(n ? 1 : 2, tall(value) - (n ? 2 : 0)), r = lastPart ? Math.min(4, wide / 3, high) : 0;
+      if (n) base -= 2;
+      mark(group, 'path', { fill: color, d: `M${a} ${base}V${base - high + r}Q${a} ${base - high} ${a + r} ${base - high}H${a + wide - r}Q${a + wide} ${base - high} ${a + wide} ${base - high + r}V${base}Z` });
+      base -= high;
+    });
+  });
+  days.forEach((d, i) => {
+    const back = days.length - 1 - i;
+    if (back % (f.width < 480 ? 10 : 5) === 0) mark(f.svg, 'text', { x: back ? x(i) : f.right, y: f.down + 16, 'text-anchor': back ? 'middle' : 'end' }, back ? fmtDay(d.date) : 'today');
+  });
+  hover(box, f, days.map((d, i) => x(i)),
+    i => ({ title: days[i].date, rows: days[i].download === null ? [['transparent', '', 'no data']] : [['#0ea5e9', 'Download', fmtBytes(days[i].download)], ['#d97706', 'Upload', fmtBytes(days[i].upload)]] }),
+    (i, on) => marks[i].setAttribute('style', on ? 'filter:brightness(1.35)' : ''));
+}
+
+// ── Users ──
 function renderUsers() {
-  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const q = $('searchInput').value.trim().toLowerCase();
   const rows = ALL_USERS.filter(u => !q || u.name.toLowerCase().includes(q) || u.kind.toLowerCase().includes(q));
-  document.getElementById('usersBody').innerHTML = rows.map(u => {
+  $('usersBody').innerHTML = rows.map(u => {
     const quota = u.quota > 0 ? fmtBytes(u.quota) : 'Unmetered';
     const pct = u.quota > 0 ? Math.min(100, Math.round(u.used * 100 / u.quota)) : 0;
     const bar = u.quota > 0 ? `<div class="bar"><div style="width:${pct}%"></div></div>` : '';
@@ -17410,22 +17999,22 @@ function renderUsers() {
     const rotAct = u.scope === 'native' ? 'native_rotate' : 'web_rotate';
     const remAct = u.scope === 'native' ? 'native_remove' : 'web_remove';
     return `<tr>
-      <td><strong>${esc(u.name)}</strong></td>
-      <td><span class="pill">${esc(u.kind)}</span></td>
-      <td><span class="${u.status==='Active'?'st-on':'st-off'}">${esc(u.status)}</span></td>
-      <td>${fmtBytes(u.used)} / ${quota}${bar}</td>
-      <td>${esc(u.expires || 'never')}</td>
-      <td style="display:flex;flex-wrap:wrap;gap:4px;">
+      <td data-l="User"><strong>${esc(u.name)}</strong></td>
+      <td data-l="Type"><span class="pill">${esc(u.kind)}</span></td>
+      <td data-l="Status"><span class="${u.status==='Active'?'st-on':'st-off'}">${esc(u.status)}</span></td>
+      <td data-l="Traffic / Quota"><div>${fmtBytes(u.used)} / ${quota}${bar}</div></td>
+      <td data-l="Expires">${esc(u.expires || 'never')}</td>
+      <td><div class="acts">
         ${u.link ? `<button data-kind="copy" data-link="${esc(u.link)}">Copy Link</button>` : ''}
         <button data-kind="act" data-act="${esc(toggleAct)}" data-user="${esc(u.name)}">${u.enabled?'Disable':'Enable'}</button>
         <button data-kind="act" data-act="${esc(rotAct)}" data-user="${esc(u.name)}">Rotate</button>
         <button class="danger" data-kind="rem" data-act="${esc(remAct)}" data-user="${esc(u.name)}">Remove</button>
-      </td>
+      </div></td>
     </tr>`;
-  }).join('') || '<tr><td colspan="6" style="color:var(--dim);text-align:center;">No matching users.</td></tr>';
+  }).join('') || '<tr><td colspan="6" class="dim empty" style="text-align:center;">No matching users.</td></tr>';
 }
 
-document.getElementById('usersBody').addEventListener('click', (ev) => {
+$('usersBody').addEventListener('click', (ev) => {
   const btn = ev.target.closest('button[data-kind]');
   if (!btn) return;
   const kind = btn.dataset.kind;
@@ -17440,41 +18029,185 @@ document.getElementById('usersBody').addEventListener('click', (ev) => {
   }
 });
 
-function copyTxt(t, btn) {
-  navigator.clipboard?.writeText(t);
-  const old = btn.textContent;
+async function copyTxt(t, btn) {
+  let done = false;
+  try {
+    await navigator.clipboard.writeText(t);
+    done = true;
+  } catch (_) {
+    // Browsers have no clipboard for pages without HTTPS, except on 127.0.0.1
+    const area = document.createElement('textarea');
+    area.value = t;
+    area.style.cssText = 'position:fixed;opacity:0;';
+    document.body.appendChild(area);
+    area.select();
+    done = document.execCommand('copy');
+    area.remove();
+  }
+  if (!done) { say('This browser does not allow copying here:\n' + t, true); return; }
+  const old = btn.dataset.text || btn.textContent;
+  btn.dataset.text = old;
   btn.textContent = 'Copied!';
   setTimeout(() => { btn.textContent = old; }, 1200);
 }
 
 async function addUser() {
-  const name = document.getElementById('newUserLabel').value.trim();
-  const kind = document.getElementById('newUserType').value;
+  const name = $('newUserLabel').value.trim();
+  const kind = $('newUserType').value;
   if (!name) return;
-  await doAction(kind === 'web' ? 'web_add' : 'native_add', name);
-  document.getElementById('newUserLabel').value = '';
+  if (await doAction(kind === 'web' ? 'web_add' : 'native_add', name)) $('newUserLabel').value = '';
 }
 
 async function doAction(action, user) {
-  const res = await api('/api/action', { method: 'POST', body: JSON.stringify({ action, user }) });
-  const data = await res.json();
-  if (!res.ok) alert(data.error || 'Action failed');
-  refreshAll();
+  let ok = false;
+  try {
+    await act(action, { user });
+    ok = true;
+  } catch (e) {
+    if (UNLOCKED) say(e.message, true);
+  }
+  await refreshAll();
+  return ok;
 }
 
-async function downloadReport(fmt) {
-  const res = await api('/api/export?format=' + encodeURIComponent(fmt));
-  const blob = await res.blob();
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'mtproxymax_report.' + fmt;
-  a.click();
+// ── Vouchers ──
+const STATES = { ACTIVE: ['Active', 'st-on'], REDEEMED: ['Used', 'st-used'], REVOKED: ['Revoked', 'st-off'] };
+
+async function loadVouchers() {
+  VOUCHERS = (await getJson('/api/vouchers')).vouchers.reverse(); // the newest first
+  const chosen = $('voucherState').value, count = s => VOUCHERS.filter(v => v.state === s).length;
+  $('voucherState').replaceChildren(new Option(`All (${VOUCHERS.length})`, ''), ...Object.keys(STATES).map(s => new Option(`${STATES[s][0]} (${count(s)})`, s)));
+  $('voucherState').value = chosen;
+  renderVouchers();
 }
 
-if (TOKEN) { document.getElementById('authModal').classList.add('hidden'); refreshAll(); }
+function renderVouchers() {
+  const state = $('voucherState').value, q = $('voucherSearch').value.trim().toLowerCase();
+  const rows = VOUCHERS.filter(v => (!state || v.state === state) && (!q || v.code.toLowerCase().includes(q) || v.used_by.toLowerCase().includes(q)));
+  const limit = n => n > 0 ? fmtInt(n) : 'no limit';
+  $('voucherBody').innerHTML = rows.slice(0, VOUCHERS_SHOWN).map(v => {
+    const [text, look] = STATES[v.state] || [v.state, 'st-used'];
+    return `<tr>
+      <td data-l="Code"><code>${esc(v.code)}</code></td>
+      <td data-l="State"><span class="${look}">${esc(text)}</span></td>
+      <td data-l="Quota">${v.quota > 0 ? fmtBytes(v.quota) : 'no limit'}</td>
+      <td data-l="Days">${limit(v.days)}</td>
+      <td data-l="Conns / IPs">${limit(v.conns)} / ${limit(v.ips)}</td>
+      <td data-l="Created">${esc(v.created)}</td>
+      <td data-l="Used by">${v.used_by ? esc(v.used_by) + (v.used_at ? `<div class="dim">${esc(v.used_at)}</div>` : '') : '–'}</td>
+      <td><div class="acts"><button data-copy="${esc(v.code)}">Copy</button>${v.state === 'ACTIVE' ? `<button class="danger" data-revoke="${esc(v.code)}">Revoke</button>` : ''}</div></td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="8" class="dim empty" style="text-align:center;">${VOUCHERS.length ? 'No matching vouchers.' : 'No vouchers yet.'}</td></tr>`;
+  $('voucherMore').classList.toggle('hidden', rows.length <= VOUCHERS_SHOWN);
+  $('voucherMore').textContent = `Show more (${rows.length - VOUCHERS_SHOWN} left)`;
+}
+
+$('voucherBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.copy) { copyTxt(btn.dataset.copy, btn); return; }
+  const code = btn.dataset.revoke;
+  if (!code || !confirm(`Revoke voucher ${code}? Nobody can use it afterwards. This cannot be undone.`)) return;
+  btn.disabled = true;
+  try { await act('voucher_revoke', { code }); say(`Voucher ${code} is revoked`); } catch (e) { if (UNLOCKED) say(e.message, true); }
+  loadTab();
+});
+
+$('voucherForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const form = ev.target, value = n => form.elements[n].value.trim(), btn = form.querySelector('button');
+  btn.disabled = true;
+  try {
+    const quota = value('quota');
+    const made = await act('voucher_create', { count: value('count'), quota: Number(quota) > 0 ? quota + value('unit') : '0', days: value('days'), conns: value('conns'), ips: value('ips') });
+    $('newCodesTitle').textContent = made.codes.length === 1 ? 'Your new voucher' : `Your ${made.codes.length} new vouchers`;
+    $('newCodesBox').textContent = made.codes.join('\n');
+    $('newCodes').classList.remove('hidden');
+    await loadTab();
+  } catch (e) {
+    if (UNLOCKED) say(e.message, true);
+  }
+  btn.disabled = false;
+});
+
+// ── Backups ──
+async function loadBackups() {
+  const list = (await getJson('/api/backups')).backups;
+  $('backupBody').innerHTML = list.map(b => `<tr>
+      <td data-l="File"><code>${esc(b.name)}</code></td>
+      <td data-l="Made">${esc(new Date(b.time * 1000).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }))}</td>
+      <td data-l="Size" class="num">${fmtBytes(b.size)}</td>
+      <td><div class="acts"><button data-file="${esc(b.name)}">Download</button></div></td>
+    </tr>`).join('') || '<tr><td colspan="4" class="dim empty" style="text-align:center;">No backups yet.</td></tr>';
+}
+
+$('backupBtn').addEventListener('click', async () => {
+  const btn = $('backupBtn');
+  btn.disabled = true;
+  btn.textContent = 'Working...';
+  try {
+    const made = await act('backup_create', {});
+    say(made.note ? 'Backup created.\n' + made.note : 'Backup created', !!made.note);
+  } catch (e) {
+    if (UNLOCKED) say(e.message, true);
+  }
+  btn.disabled = false;
+  btn.textContent = 'Create backup';
+  loadTab();
+});
+
+$('backupBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button[data-file]');
+  if (!btn) return;
+  btn.disabled = true;
+  await download('/api/backup?name=' + encodeURIComponent(btn.dataset.file), btn.dataset.file);
+  btn.disabled = false;
+});
+
+async function download(path, name) {
+  try {
+    const res = await api(path);
+    if (!res.ok) throw new Error((await res.json()).error || 'Download failed');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(await res.blob());
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch (e) {
+    if (UNLOCKED) say(e.message, true);
+  }
+}
+
+// ── Controls ──
+$('authForm').addEventListener('submit', ev => { ev.preventDefault(); saveToken(); });
+$('refreshBtn').addEventListener('click', refreshAll);
+$('lockBtn').addEventListener('click', logout);
+for (const b of document.querySelectorAll('[data-report]')) b.addEventListener('click', async () => {
+  b.disabled = true;
+  await download('/api/export?format=' + b.dataset.report, 'mtproxymax_report.' + b.dataset.report);
+  b.disabled = false;
+});
+for (const b of document.querySelectorAll('.tabs button')) b.addEventListener('click', () => { location.hash = b.dataset.tab; });
+window.addEventListener('hashchange', () => { showTab(location.hash.slice(1)); loadTab(); });
+$('msgClose').addEventListener('click', () => $('msg').classList.add('hidden'));
+$('searchInput').addEventListener('input', renderUsers);
+$('addUserBtn').addEventListener('click', addUser);
+$('dayUser').addEventListener('change', loadTab);
+$('voucherState').addEventListener('change', () => { VOUCHERS_SHOWN = 100; renderVouchers(); });
+$('voucherSearch').addEventListener('input', () => { VOUCHERS_SHOWN = 100; renderVouchers(); });
+$('voucherMore').addEventListener('click', () => { VOUCHERS_SHOWN += 200; renderVouchers(); });
+$('copyCodes').addEventListener('click', ev => copyTxt($('newCodesBox').textContent, ev.target));
+let resizeTimer = 0;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { drawLive(); drawDays(); }, 100); });
+
+showTab(location.hash.slice(1));
+if (TOKEN) unlock();
 </script>
 </body>
 </html>"""
+# The page is complete: nothing from outside, and no other script than its own
+PAGE_CSP = "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'sha256-%s'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (
+    base64.b64encode(hashlib.sha256(ADMIN_HTML.split("<script>")[1].split("</script>")[0].encode("utf-8")).digest()).decode("ascii"))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -17483,9 +18216,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra_headers=None):
         raw = body.encode("utf-8") if isinstance(body, str) else body
+        self._send_head(code, len(raw), ctype, extra_headers)
+        self.wfile.write(raw)
+
+    def _send_head(self, code, length, ctype, extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -17494,7 +18231,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(raw)
+
+    def _send_backup(self, env, name):
+        # The name only chooses from the list, so it cannot be a path
+        if name not in [b["name"] for b in list_backups(env)]:
+            self._send(404, json.dumps({"error": "There is no such backup"}))
+            return
+        try:
+            source = os.fdopen(os.open(env["backup_dir"] / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+        except OSError:
+            self._send(404, json.dumps({"error": "The backup cannot be read"}))
+            return
+        with source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                self._send(404, json.dumps({"error": "The backup cannot be read"}))
+                return
+            audit(f"backup {name} downloaded by {self.client_address[0]}")
+            self._send_head(200, info.st_size, "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'})
+            try:
+                shutil.copyfileobj(source, self.wfile, 262144)
+            except OSError:
+                self.close_connection = True  # the browser went away
 
     def _authed(self):
         provided = self.headers.get("X-MTProxyMax-Token", "")
@@ -17509,7 +18267,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         env = cfg_env()
         if parsed.path == "/":
-            self._send(200, ADMIN_HTML, "text/html; charset=utf-8")
+            self._send(200, ADMIN_HTML, "text/html; charset=utf-8", {"Content-Security-Policy": PAGE_CSP})
             return
         if not parsed.path.startswith("/api/"):
             self._send(404, json.dumps({"error": "Not found"}))
@@ -17541,6 +18299,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }))
         elif parsed.path == "/api/users":
             self._send(200, json.dumps({"native": build_native_users(env, settings), "web": build_web_users(env)}))
+        elif parsed.path == "/api/live":
+            self._send(200, json.dumps(live_numbers(env, settings)))
+        elif parsed.path == "/api/traffic":
+            q = parse_qs(parsed.query, keep_blank_values=True)
+            days = (q.get("days") or ["30"])[0]
+            user = (q.get("user") or [""])[0]
+            if not re.fullmatch(r"[0-9]{1,2}", days) or (user and not LABEL_RE.fullmatch(user)):
+                self._send(400, json.dumps({"error": "Invalid days or user"}))
+                return
+            r = run_cli_action(env, ["traffic", "daily", "--json", "--days", days, "--"] + ([user] if user else []))
+            if r.returncode != 0:
+                self._send(400, json.dumps({"error": cli_message(r, "Could not read the traffic")}))
+                return
+            self._send(200, r.stdout)
+        elif parsed.path == "/api/vouchers":
+            try:
+                self._send(200, json.dumps({"vouchers": list_vouchers(env)}))
+            except OSError:
+                self._send(500, json.dumps({"error": "Could not read the vouchers"}))
+        elif parsed.path == "/api/backups":
+            try:
+                self._send(200, json.dumps({"backups": list_backups(env)}))
+            except OSError:
+                self._send(500, json.dumps({"error": "Could not read the backup folder"}))
+        elif parsed.path == "/api/backup":
+            self._send_backup(env, (parse_qs(parsed.query).get("name") or [""])[0])
         elif parsed.path == "/api/web-status":
             r = run_cli_action(env, ["web", "status"])
             self._send(200, json.dumps({"summary": (r.stdout + r.stderr).strip() or "WEB proxy is not configured."}))
@@ -17615,15 +18399,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cmd = ["web", sub, user]
         elif action == "portal_generate":
             cmd = ["portal", "generate"]
+        elif action == "voucher_create":
+            values = [str(body.get(k, "")).strip() for k in ("count", "quota", "days", "conns", "ips")]
+            count, quota = values[0], values[1]
+            if not re.fullmatch(r"[0-9]{1,3}", count, re.A) or not 1 <= int(count) <= 50:
+                self._send(400, json.dumps({"error": "Create 1 to 50 vouchers at once"}))
+                return
+            if not re.fullmatch(r"[0-9]{1,19}(\.[0-9]{1,6})?[KMGT]?B?", quota, re.A | re.I) or not all(re.fullmatch(r"[0-9]{1,7}", v, re.A) for v in values[2:]):
+                self._send(400, json.dumps({"error": "Quota, days, connections and IP addresses must be numbers (quota like 10G)"}))
+                return
+            # The command checks the ranges
+            cmd = ["voucher", "create", *values]
+        elif action == "voucher_revoke":
+            code = str(body.get("code", "") or "")
+            if not VOUCHER_RE.fullmatch(code):
+                self._send(400, json.dumps({"error": "Invalid voucher code"}))
+                return
+            cmd = ["voucher", "revoke", code]
+        elif action == "backup_create":
+            if not _backup_lock.acquire(blocking=False):
+                self._send(409, json.dumps({"error": "A backup is being made already"}))
+                return
+            try:
+                r = run_cli_action(env, ["backup", "create"], 600)
+            finally:
+                _backup_lock.release()
+            if r.returncode != 0:
+                self._send(400, json.dumps({"error": cli_message(r, "The backup failed")}))
+                return
+            audit(f"backup created by {self.client_address[0]}")
+            # Something can be wrong although the backup is there: the copy to another place
+            self._send(200, json.dumps({"ok": True, "note": cli_message(r, "") if r.stderr.strip() else ""}))
+            return
         else:
             self._send(400, json.dumps({"error": "Unsupported action"}))
             return
 
         r = run_cli_action(env, cmd, 300 if action == "portal_generate" else 60)
         if r.returncode != 0:
-            self._send(400, json.dumps({"error": (r.stderr or r.stdout).strip() or "Command failed"}))
+            self._send(400, json.dumps({"error": cli_message(r, "Command failed")}))
             return
-        self._send(200, json.dumps({"ok": True, "output": r.stdout.strip()}))
+        answer = {"ok": True, "output": r.stdout.strip()}
+        if action == "voucher_create":
+            answer["codes"] = re.findall(r"\bMTP-[0-9A-F]{8}-[0-9A-F]{8}\b", r.stdout)
+        self._send(200, json.dumps(answer))
 
 
 class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -17674,6 +18493,7 @@ _webui_run() {
         MTPROXYMAX_SETTINGS_FILE="$SETTINGS_FILE" \
         MTPROXYMAX_SECRETS_FILE="$SECRETS_FILE" \
         MTPROXYMAX_AUDIT_LOG="$_AUDIT_LOG" \
+        MTPROXYMAX_BACKUP_DIR="$BACKUP_DIR" \
         MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
         MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
         MTPROXYMAX_VERSION="$VERSION" \
