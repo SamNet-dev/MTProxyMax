@@ -170,7 +170,7 @@ check "an instance in a port-hop range is refused" 1 "$(status instance_add 8001
 check "a port next to the range is fine" 0 "$(status instance_add 8101)"
 portal_generate() { :; }; webui_ensure_token() { :; }
 _web_service_start() { :; }; _web_server_wait() { return 0; }; _web_server_kill() { :; }; _server_address() { echo 203.0.113.1; }
-_web_port_taken() { return 1; }; portal_is_running() { return 1; }; webui_is_running() { return 1; }
+_web_bind_check() { return 0; }; portal_is_running() { return 1; }; webui_is_running() { return 1; }
 if command -v python3 >/dev/null 2>&1; then
     check "the portal does not start inside the range" 1 "$(status portal_serve 8080)"
     check "and the range is named" 1 "$(portal_serve 8080 2>&1 | grep -c '8000:8100: ')"

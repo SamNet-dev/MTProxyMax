@@ -209,7 +209,7 @@ pass() {
     rm -f "$INSTALL_DIR/relay_stats/.expiry_alerts_sent"; : > "$T/hook"; : > "$T/calls"
     {
         cat "$T/functions.sh"
-        echo 'is_running() { return 1; }; curl() { return 1; }; sleep() { exit 0; }'
+        echo 'is_running() { return 1; }; curl() { return 1; }; sleep() { [ "$1" = 10 ] || exit 0; }'
         echo '_tg_send_pieces() { echo telegram >> "$T/hook"; }; process_commands() { echo poll >> "$T/hook"; }'
         echo 'webhook_send() { printf "%s\n" "$1" >> "$T/hook"; }'
         sed -n '/^exec 7>/,$p' "$BOT" | sed 's/_last_enforcement)) -ge 300 \]/_last_enforcement)) -ge 0 ]/; s/_last_health)) -ge 300 \]/_last_health)) -ge 0 ]/'

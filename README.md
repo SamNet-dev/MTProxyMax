@@ -1878,12 +1878,16 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - **In an admin group, only group administrators and people in `admins.conf` control the bot.** Add others with `mtproxymax admin add <id> superadmin`.
   - **Webhooks get alerts only**, no bot replies or reports. They also get them (and auto-restart works) when no Telegram bot is set up.
   - **Replication slaves refuse changes** to users, upstreams, extra ports, and to vouchers, bans, tags and other lists that came from the master. Make them on the master. Update the master first; it brings its version to the slaves.
-  - **Scripts:** `--help` never runs a command, and many commands that returned 0 after a failure now return 1. This includes `link`, `qr` and the exports when the address of the server is unknown. `uptime` can also print `starting` or `crash loop`. Download and upload were swapped in most views and are correct now; JSON fields are unchanged.
+  - **A used voucher code never makes a second account**, also when its account was removed, purged or archived.
+  - **A slave whose proxy is down is started by the next sync**, unless it was stopped with `mtproxymax stop`.
+  - **Scripts:** `--help` never runs a command, and many commands that returned 0 after a failure now return 1. This includes `link`, `qr` and the exports when the address of the server is unknown, a mistyped option of `secret remove`, `secret rotate` and `backup`, a missing `on` or `off` for `calendar`, and `doctor` in maintenance mode. `uptime` can also print `starting` or `crash loop`. Download and upload were swapped in most views and are correct now; JSON fields are unchanged.
 - **Security hardening:** Access to the engine's internal interface, bot roles and bot setup, webhook content, portal, encrypted `evacuate` archives, and `clone-link` (leaves passwords out unless you add `--with-passwords`). If the PROXY protocol is on, open the Settings menu and set the addresses of your load balancer as trusted.
 - **Users, quotas & vouchers:**
-  - Commands that run at the same time, a full disk or an invalid limit no longer lose users, settings, tags, pools, vouchers or traffic counters.
+  - Commands that run at the same time, a full disk or an invalid limit no longer lose users, settings, tags, pools, vouchers or traffic counters. A new user, setting or ban also survives a power cut right after the command.
+  - A saved change that did not reach the engine, for example because the command was killed, is applied within 5 minutes. This includes changes made with `--no-restart`.
+  - `secret add-batch`, `remove-batch` and `purge-disabled` save once for all users and are 3 to 4 times faster. `secret top` ranks by the stored traffic, so a restart does not empty it.
   - A voucher renewal adds the days to the days left and keeps unused quota and the larger device limits, as long as the account has not expired. `voucher revoke` works only on unused codes.
-  - Happy hours, weekend pass and holidays now really do not count. The holiday bonus is free traffic on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec, not extra gigabytes.
+  - Happy hours, weekend pass and holidays now really do not count. The holiday bonus is free traffic on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec, not extra gigabytes. `happy-hours set` refuses a window with equal start and end.
   - Engine quota mode remembers usage after a restart. `pool remove <pool> <user>` removes one member. Templates take an expiry in days, and `import` reports invalid rows.
   - Traffic after a restart of the engine is counted in full, also when the restart happens between two readings.
   - Vouchers that were redeemed with v1.5 are marked as used. Codes that v1.5 applied to an existing account cannot be recognised; check `voucher list active` and revoke what was used.
@@ -1894,20 +1898,24 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - One `mtproxymax update` updates script, bot and engine, and refuses incomplete downloads. New: `update --check` and `update --yes`. The auto-update setting never installed anything and is now called *Update notice*.
   - A start never compiles the engine. Until `update` has fetched the pinned engine, the proxy runs with the one it has.
   - If a restored or imported bind address does not exist on the server, the proxy listens on all addresses and says so.
-  - `restore` removes extra ports that are not in the backup. In menus, Enter or Ctrl-D changes nothing.
-  - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server.
+  - `restore` removes extra ports that are not in the backup. In menus, Ctrl-D cancels, and Enter keeps the current value or takes the default that is shown.
+  - Ctrl-C or a lost SSH connection no longer cuts a start, stop or restart in half. An extra port that is down while the proxy runs is started again within 5 minutes.
+  - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). This also covers servers with a WEB endpoint. Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server.
   - Uninstall also removes its firewall rules and kernel settings. The installer accepts AlmaLinux, Oracle Linux and Raspbian.
 - **Firewall, network & tuning:**
-  - Extra port instances start again, and their traffic now counts towards quotas, pools and reports. Bans, geo-blocking, shields and speed limits come back after a reboot, follow port changes and cover all proxy ports. Removing the last country from a geo-blocking whitelist goes back to blacklist mode, so nobody is locked out.
-  - `port-pool` and `port-hop` refuse SSH ports and ports in use. `ssh-shield off` keeps fail2ban if something else uses it. `speed-limit` works per port or for all proxy ports together, and leaves foreign traffic shaping alone.
+  - Extra port instances start again, and their traffic now counts towards quotas, pools and reports. Bans, geo-blocking, shields and speed limits come back after a reboot, follow port changes and cover all proxy ports. Removing the last country from a geo-blocking whitelist goes back to blacklist mode, so nobody is locked out. A ban that you lifted does not come back with rules saved by iptables-persistent.
+  - `port-pool` and `port-hop` refuse SSH ports and ports in use. The other way round, extra ports, portal, Web UI and `web apply` refuse a port that the pool or a port-hop range sends to the proxy. `ssh-shield off` keeps fail2ban if something else uses it. `speed-limit` works per port or for all proxy ports together, and leaves foreign traffic shaping alone.
   - `failover` switches to another upstream after 3 failed checks (about 10 to 15 minutes). `auto-sni apply` keeps your old domains valid. `lockdown off` and `cover-shield off` bring back the earlier settings.
   - Boosters survive a reboot, and `off` restores the previous kernel values. `tune` checks values against the engine's ranges; parameters that the engine never knew are gone, and `conntrack_control` is refused.
-- **Telegram bot:** Setup with a one-time code. Expiry alerts once each at 7 days, 3 days, 24 hours and after the end. The daily report is really sent. `/mp_update` can install updates. Long replies arrive complete, and broadcasts report how many were delivered and whether they were cut off. `/redeem` takes only the code.
+  - `heal` keeps stricter kernel values, and `auto-heal off` and uninstall put the earlier ones back. Values that v1.5 changed were not noted; they stay until a reboot.
+  - Maintenance mode is visible in `status`, `status --json` (new field `maintenance`), `health`, `doctor`, `verify`, `digest`, the main menu and the bot.
+- **Telegram bot:** Setup with a one-time code. Expiry alerts once each at 7 days, 3 days, 24 hours and after the end. The daily report is really sent. `/mp_update` can install updates. Long replies arrive complete, and broadcasts report how many were delivered and whether they were cut off. `/redeem` takes only the code, and its answer says whether the code is still valid. A refused command shows the reason, for example on a slave.
 - **WEB, portal, replication & backups:**
   - New `web apply <folder>` puts a prepared WEB endpoint into service and keeps the normal proxy port open. Importing an endpoint with v1.5 closed that port: `status` and links now say so, and `web open-port` opens it again.
   - Portal and Web UI are services that survive a reboot. `portal disable` deletes all user pages; `portal serve --bind <ip>` (setting `PORTAL_BIND`) chooses the address.
   - Slaves apply user changes without a restart and keep their own settings, WEB endpoints, admins and logs. `replication promote` locks out the old master.
-  - DDNS (every 5 minutes) and cloud backups (once a day) now run by themselves and show the last result in `status`.
+  - DDNS (every 5 minutes) and cloud backups (once a day) now run by themselves and show the last result in `status`. `backup-cloud telegram` takes a chat number or an `@name`.
+  - An extra port with the same number as the main port of a slave is left out there; the main proxy serves its users.
 - **Commands that promised too much now say what they do:** `ssl` makes a self-signed certificate only. `geofence` controls the real geo-blocking. `decoy` has no website of its own, and `honeypot` is traffic masking. `shield` only makes packets smaller, and `tls-pad` sets the fallback certificate length. `leak-scan` counts IP addresses, and `scanner-shield` uses a built-in list.
 - **Tests:** New suites for quotas, firewall, Telegram, replication, WEB and the install life cycle. CI also starts the pinned engine and makes a real FakeTLS handshake.
 

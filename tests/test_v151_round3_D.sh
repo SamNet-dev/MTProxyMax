@@ -263,7 +263,7 @@ has "says what is possible" "00:00-23:59" "$OUT"
 cli happy-hours set 22:00-04:00; check "over midnight is fine" 0 "$RC"
 
 # ── Wrong arguments ──────────────────────────────────────────
-_fetch_all_metrics() { :; }
+_fetch_all_metrics() { :; }; _fetch_metrics() { :; }
 engine_settings_begin() { :; }
 apply_engine_settings() { save_settings; }
 users ann bob carl

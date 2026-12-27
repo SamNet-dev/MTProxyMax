@@ -1512,12 +1512,12 @@ _save_secrets_locked() {
             umask 077
             _lock_config_for_publish || exit 1
             _telemt_web_config check-native "$tmp" "$web_state" "${CONFIG_DIR}/config.toml" &&
-                mv -f "$tmp" "$SECRETS_FILE"
+                _move_file_synced "$tmp" "$SECRETS_FILE"
         ); then
             rm -f "$tmp"
             return 1
         fi
-    elif ! mv -f "$tmp" "$SECRETS_FILE"; then
+    elif ! _move_file_synced "$tmp" "$SECRETS_FILE"; then
         rm -f "$tmp"
         log_error "Could not replace the user list. It was not changed."
         return 1
@@ -13963,6 +13963,10 @@ _launch_instance_container() {
 }
 
 start_proxy_container() {
+    # A restart by somebody else takes the engine away for a moment. Wait until it is over,
+    # or both would start the proxy.
+    if _take_file_lock "${INSTALL_DIR}/.start.lock" 60; then _release_file_lock "$_LOCK_FD"; fi
+
     # Clear intentional-stop flag
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null
 
@@ -22846,7 +22850,8 @@ while true; do
     # Health check every 5 minutes
     if [ $((_now - _last_health)) -ge 300 ]; then
         _last_health=$_now
-        if [ "$_alerts" = "true" ] && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
+        # Asked twice: during a restart the proxy is away for a few seconds
+        if [ "$_alerts" = "true" ] && ! is_running && sleep 10 && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
             tg_send "🔴 *Alert*: Proxy is down! Attempting auto-restart..."
             # start returns only when the port is open, or with an error
             if "${INSTALL_DIR}/mtproxymax" start &>/dev/null; then
@@ -23421,7 +23426,7 @@ INSTALL_DIR="${INSTALL_DIR}"
 REPLICATED_FILES=(${_REPLICATED_FILES[*]})
 SYNC_HDR_EOF
     # The list of slaves is written completely or not at all, as in the manager
-    declare -f _mktemp _write_file_checked _replace_file_checked >> "$script_path"
+    declare -f _mktemp _write_file_checked _move_file_synced _replace_file_checked >> "$script_path"
     cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
@@ -28634,13 +28639,16 @@ import_web_config() (
 # and restart the engine. The previous config comes back when the engine does not open the
 # normal port and the WEB port.
 apply_web_config() {
-    local dir="${1%/}" state="${CONFIG_DIR}/.web-import.json" config="${CONFIG_DIR}/config.toml" original port pid ok=true
+    local dir="${1%/}" state="${CONFIG_DIR}/.web-import.json" config="${CONFIG_DIR}/config.toml" original port ip pid ok=true
     [ -f "${dir}/config.toml" ] || { log_error "No prepared endpoint in ${dir}. Create one first: mtproxymax web prepare"; return 1; }
     if [ -e "$state" ] || [ -L "$state" ]; then
         log_error "A WEB configuration is imported already. Add users with: mtproxymax web add"
         return 1
     fi
     load_settings
+    while read -r port _ ip; do
+        _check_not_redirected "$port" "$ip" || return 1
+    done < <(CONFIG_DIR="$dir"; _engine_listeners | grep ' web ')
     original=$(_mktemp "$CONFIG_DIR") || return 1
     _install_prepared_web "$dir" "$original" || { rm -f "$original"; return 1; }
     load_secrets
