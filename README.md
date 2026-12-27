@@ -1921,7 +1921,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
 
 ### v1.4.2-LTS — Telemt 3.5.9, Safe Self-Healing & Alpine Matrix CI
 
-- **Telemt Engine 3.5.9 / 3.5.8:** Multi-call firewall binary `argv[0]` support (`xtables-nft-multi`), transactional conntrack reconciler with rollback, fenced ME lifecycle, per-incarnation user admission authority, and `direct_relay_buffer_budget_max_bytes` / `conntrack_control` tunables.
+- **Telemt Engine 3.5.9 / 3.5.8:** Multi-call firewall binary `argv[0]` support (`xtables-nft-multi`), transactional conntrack reconciler with rollback, fenced ME lifecycle, per-incarnation user admission authority, and the `direct_relay_buffer_budget_max_bytes` tunable.
 - **Self-Healing & Portability ([#146](https://github.com/SamNet-dev/MTProxyMax/pull/146)–[#156](https://github.com/SamNet-dev/MTProxyMax/pull/156)):** Non-destructive retryable `run_heal` liveness probes (#152), BusyBox FD `flock` locking & 100% green Alpine Linux support (#146), atomic voucher state transitions & aliases (#155/#156), `SIGPIPE` pipeline hardening (#151), pure-bash civil calendar arithmetic (#148/#150), Prometheus `telemt_user_octets_*_total` scraper fix (#149), accurate init detection (#147), multi-distro CI matrix (#153), and native Telegram `setMyCommands` inline menus (#140–#143).
 
 <details>
