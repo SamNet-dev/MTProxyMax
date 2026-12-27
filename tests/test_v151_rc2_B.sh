@@ -120,16 +120,16 @@ has "with a warning" "Probes go to bad.example:443, which refuses" "$OUT"
 settings "MASKING_ENABLED='false'" "MASKING_HOST='bad.example'"; cli cover-shield status
 hasnt "no warning while nothing is forwarded" "gives the proxy away" "$OUT"
 
-echo "Web UI: the address"
-_web_bind_check() { :; }; _check_not_redirected() { :; }; _web_server_kill() { :; }; _web_service_start() { :; }; _web_server_wait() { :; }
-settings; OUT=$(webui_start --bind ::1 --port 8440 2>&1)
-has "IPv6 has brackets" "http://[::1]:8440 " "$OUT"
-has "and a tunnel" "ssh -N -L 8440:[::1]:8440 root@" "$OUT"
-OUT=$(webui_start --bind 127.0.0.1 --port 8440 2>&1)
-has "IPv4 has none" "http://127.0.0.1:8440 " "$OUT"
-has "and its tunnel" "ssh -N -L 8440:127.0.0.1:8440 root@" "$OUT"
-
 if command -v python3 >/dev/null 2>&1; then
+    echo "Web UI: the address"
+    _web_bind_check() { :; }; _check_not_redirected() { :; }; _web_server_kill() { :; }; _web_service_start() { :; }; _web_server_wait() { :; }
+    settings; OUT=$(webui_start --bind ::1 --port 8440 2>&1)
+    has "IPv6 has brackets" "http://[::1]:8440 " "$OUT"
+    has "and a tunnel" "ssh -N -L 8440:[::1]:8440 root@" "$OUT"
+    OUT=$(webui_start --bind 127.0.0.1 --port 8440 2>&1)
+    has "IPv4 has none" "http://127.0.0.1:8440 " "$OUT"
+    has "and its tunnel" "ssh -N -L 8440:127.0.0.1:8440 root@" "$OUT"
+
     echo "Web UI: the page and the full disk"
     _webui_write_server
     printf '%064d' 7 > "$T/token"; chmod 600 "$T/token"
@@ -216,7 +216,7 @@ telegram_generate_service_script
     printf '%s\n' "TELEGRAM_CHAT_ID='$G'" "TELEGRAM_BOT_TOKEN='1:x'" "TELEGRAM_ENABLED='true'" > "$SETTINGS_FILE"
     load_tg_settings
     _TG_GROUP_ADMINS["$G"]=" 111 "
-    tg_send_to_kb() { printf 'text %s\nkeyboard <%s>\n' "${2:0:60}" "$3"; }
+    tg_send_to_kb() { printf 'text %s\nkeyboard <%s>\n' "${2:0:200}" "$3"; }
     welcome() { _TG_FROM="$2" _TG_LANG=fa; echo "$3"; _process_cmd 1 "$1" "/start"; }
     welcome $G 444 member; welcome $G 111 administrator; welcome -100888 444 elsewhere; welcome 444 444 private
 ) > "$T/bot" 2>/dev/null

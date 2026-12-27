@@ -1666,7 +1666,7 @@ mtproxymax migrate export [file]        # Export all state to a tarball
 mtproxymax migrate import <file> [--force] # Import a tarball (safety backup first)
 ```
 
-The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled. The same goes for `reach watch`.
+The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled. The same goes for `reach watch`. With DDNS on, the new server points the DNS record to itself within about 5 minutes.
 
 </details>
 
@@ -1993,7 +1993,7 @@ New features, and many repairs after a full review of the script. The engine is 
 
 - **Read this first — what behaves differently:**
   - **Restart once.** The engine reads its new configuration only at start. The restart drops connections for a few seconds.
-  - **Quotas, shared pools and expiry dates are now enforced every 5 minutes, also without the Telegram bot.** Users who are already over their limit are turned off at the first check after the update. Users whose monthly reset was due this month start at 0 before that check.
+  - **Quotas, shared pools and expiry dates are now enforced every 5 minutes, also without the Telegram bot.** Users who are already over their limit are turned off at the first check after the update. Users whose monthly reset was due this month start at 0 before that check; if the reset day is still to come, they stay off until then.
   - **No Telegram bot on this server? The other regular work starts now, too.** In v1.5 and older only the bot did it. Old keys and backups are spared at first:
     - *Auto-rotate* (if set): the age of old keys counts from the update. With `auto-rotate 90`, no key from before the update is rotated for 90 days; then all of them are rotated together. `mtproxymax auto-rotate off` turns it off.
     - *Clean-up of old backups* (30 days unless you changed `BACKUP_RETENTION_DAYS`): nothing is deleted before that time has passed since the update.
