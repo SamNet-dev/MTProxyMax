@@ -15,6 +15,7 @@ SYSTEMD_DIR="$TEST_ROOT/systemd" INITD_DIR="$TEST_ROOT/init.d"
 mkdir -p "$CONFIG_DIR" "$INSTALL_DIR/relay_stats" "$SYSTEMD_DIR" "$INITD_DIR"
 SRC="${SCRIPT_UNDER_TEST:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/mtproxymax.sh}"
 MTPROXYMAX_SOURCE_ONLY=true source "$SRC"
+_HOST_STATE_DIR="$TEST_ROOT/host" # heal notes the old kernel values there
 trap 'rm -rf "$TEST_ROOT"' EXIT
 set +e
 

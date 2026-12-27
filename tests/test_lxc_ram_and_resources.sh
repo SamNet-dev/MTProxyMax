@@ -13,6 +13,7 @@ SETTINGS_FILE="$INSTALL_DIR/settings.conf"
 mkdir -p "$INSTALL_DIR"
 
 MTPROXYMAX_SOURCE_ONLY=true source "$(dirname "${BASH_SOURCE[0]}")/../mtproxymax.sh"
+_HOST_STATE_DIR="$TEST_TMPDIR/host"
 set +e
 trap 'rm -rf "$TEST_TMPDIR"' EXIT
 

@@ -939,12 +939,19 @@ _write_file_checked() {
     [ "$(cat "$_file" 2>/dev/null; echo x)" = "${_text}x" ]
 }
 
+# Rename the written file $1 to $2 and flush that to the disk too. Without the flush, a power
+# cut in the next seconds brings the old file back. The file is open meanwhile, so nothing is
+# made again that another command deletes.
+_move_file_synced() {
+    { mv -f "$1" "$2" && { dd if=/dev/null conv=notrunc,fsync 2>/dev/null || true; }; } >> "$1"
+}
+
 # Replace file $1 with text $2 in one step. Returns 1, with the old file untouched, when
 # the text could not be written completely.
 _replace_file_checked() {
     local _tmp
     _tmp=$(_mktemp "$(dirname "$1")") || return 1
-    if ! _write_file_checked "$_tmp" "$2" || ! chmod 600 "$_tmp" || ! mv -f "$_tmp" "$1"; then
+    if ! _write_file_checked "$_tmp" "$2" || ! chmod 600 "$_tmp" || ! _move_file_synced "$_tmp" "$1"; then
         rm -f "$_tmp"
         return 1
     fi
@@ -1201,7 +1208,7 @@ SETTINGS_EOF
     # The last line proves that the whole file reached the disk.
     dd if=/dev/null of="$tmp" conv=notrunc,fsync 2>/dev/null || true
     if [ "$(tail -n 1 "$tmp" 2>/dev/null)" != "# End of settings" ] ||
-       ! chmod 600 "$tmp" || ! mv -f "$tmp" "$SETTINGS_FILE"; then
+       ! chmod 600 "$tmp" || ! _move_file_synced "$tmp" "$SETTINGS_FILE"; then
         rm -f "$tmp"
         log_error "Could not write ${SETTINGS_FILE} (is the disk full?). Settings were not saved."
         return 1
@@ -5993,7 +6000,7 @@ _banlist_matches() {
 
 ban_ip() { _with_firewall_lock _ban_ip_locked "$@"; }
 _ban_ip_locked() {
-    local ip="$1" _mine
+    local ip="$1" _mine _text=""
     [ -z "$ip" ] && { log_error "Usage: mtproxymax ban <ip|cidr>"; return 1; }
     _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
     if [[ "$ip" == */0 ]]; then
@@ -6021,7 +6028,9 @@ _ban_ip_locked() {
     [[ "$ip" =~ : ]] && cmd=ip6tables
     $cmd -I INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || { log_error "Failed to add iptables rule"; return 1; }
 
-    if ! echo "$ip" >> "$BANLIST_FILE" || ! chmod 600 "$BANLIST_FILE"; then
+    # Without the NUL bytes that a power cut could leave at the end of the list up to v1.5
+    [ ! -f "$BANLIST_FILE" ] || _text=$(tr -d '\000' < "$BANLIST_FILE")
+    if ! _replace_file_checked "$BANLIST_FILE" "${_text:+${_text}$'\n'}${ip}"$'\n'; then
         log_error "${ip} is banned now, but could not be saved in ${BANLIST_FILE}: the ban ends at the next restart"
         return 1
     fi
@@ -6076,9 +6085,28 @@ bans_list() {
     echo ""
 }
 
-# Restore bans from file (called on startup / after reboot)
+# Delete our ban rules whose address is not in the list any more: a rule that somebody saved
+# with iptables-persistent comes back at every boot, also when the ban is over.
+_bans_drop_unlisted() {
+    local _cmd _rule _known=" "
+    if [ -f "$BANLIST_FILE" ]; then
+        while read -r _rule || [ -n "$_rule" ]; do
+            _valid_ip_or_cidr "$_rule" && _known+="$(_canonical_cidr "$_rule") " || true
+        done < "$BANLIST_FILE"
+    fi
+    for _cmd in iptables ip6tables; do
+        command -v "${_cmd}-save" >/dev/null 2>&1 || continue
+        while read -r _rule; do
+            _valid_ip_or_cidr "$_rule" && [[ "$_known" != *" $(_canonical_cidr "$_rule") "* ]] || continue
+            $_cmd -D INPUT -s "$_rule" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || true
+        done < <("${_cmd}-save" 2>/dev/null | awk '/^-A INPUT -s / && / --comment "?mtproxymax-ban"? / { print $4 }')
+    done
+}
+
+# Make the ban rules match the file (called on startup / after reboot)
 bans_reapply() {
     local ip cmd
+    _bans_drop_unlisted
     [ -f "$BANLIST_FILE" ] || return 0
     while read -r ip; do
         [ -z "$ip" ] && continue
@@ -6599,7 +6627,18 @@ _restore_archived_web() (
     fi
     _telemt_web_config check-native "$staged_secrets" "$tmp/archive/web_state/.web-import.json" \
         "$tmp/archive/web_state/config.toml" || return 1
+    # Before the engine starts with these settings: then the lists have to be there
+    if [ -f "$tmp/archive/$(basename "$SETTINGS_FILE")" ]; then
+        ( SETTINGS_FILE="$tmp/archive/$(basename "$SETTINGS_FILE")"; load_settings && _fetch_missing_geo_lists ) || true
+    fi
     _apply_web_archive "$tmp/archive" "$mode" || return 1
+    apply_firewall_rules bans_reapply || true
+    if [ "$mode" = migrate ]; then
+        # A proxy that is stopped did not load them. In a restore the old engine still runs,
+        # and needs its rules until the restart.
+        apply_firewall_rules geoblock_reapply_all || true
+        apply_firewall_rules 2>/dev/null || true
+    fi
     log_success "WEB configuration restored from $file"
     [ "$mode" != restore ] || log_info "Run 'mtproxymax restart' to apply changes"
 )
@@ -6614,6 +6653,10 @@ migrate_import() {
 
     local web_rc=0
     _restore_archived_web "$file" migrate || web_rc=$?
+    if [ "$web_rc" -eq 0 ]; then
+        load_settings || return 1
+        _host_tuning on
+    fi
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
     if tar -tzf "$file" 2>/dev/null | grep -Ec '(^|/)\.\.(/|$)|^/' >/dev/null; then
@@ -8051,6 +8094,28 @@ _redirect_conflicts() {
         for _p in $(_firewall_ports); do echo "$_p (this proxy)"; done
         for _p in $(_listening_ports_between "$1" "$2"); do echo "$_p (used by a program on this server)"; done
     } | awk -v from="$1" -v to="$2" '$1 >= from + 0 && $1 <= to + 0 && !seen[$1]++ { printf "%s%s", (n++ ? ", " : ""), $0 } END { if (n) print "" }'
+}
+
+# Print the entry of the port pool or of the port-hop ranges that sends port $1 to the proxy
+_redirect_of() {
+    local _r
+    for _r in ${PORT_POOL_PORTS//,/ } ${PORT_HOP_RANGES//,/ }; do
+        if [ "$1" -ge "${_r%%:*}" ] && [ "$1" -le "${_r##*:}" ]; then echo "$_r"; return 0; fi
+    done 2>/dev/null
+}
+
+# Can a server that people reach from outside use port $1? Not one whose connections all go
+# to the proxy. Prints the reason. $2: the address it listens on, empty for all.
+_check_not_redirected() {
+    local _r
+    case "${2:-}" in 127.* | ::1 | localhost) return 0 ;; esac
+    _r=$(_redirect_of "$1")
+    case "$_r" in
+        "") return 0 ;;
+        *:*) log_error "Port ${1} is in the port-hop range ${_r}: from outside it leads to the proxy. Choose another port, or run: mtproxymax port-hop remove ${_r}" ;;
+        *) log_error "Port ${1} is in the port pool: from outside it leads to the proxy. Choose another port, or run: mtproxymax port-pool remove ${_r}" ;;
+    esac
+    return 1
 }
 
 apply_port_pool_rules() {
@@ -10569,6 +10634,12 @@ run_auto_failover() {
 }
 
 run_eco_mode() {
+    case "${1:-}" in
+        [oO][nN] | [oO][fF][fF] | [eE][nN][aA][bB][lL][eE] | [dD][iI][sS][aA][bB][lL][eE]) check_root; _with_tuning_lock _run_eco_mode "$@" ;;
+        *) _run_eco_mode "$@" ;;
+    esac
+}
+_run_eco_mode() {
     local action="${1:-status}"
     local eco_file="${INSTALL_DIR}/eco_mode.conf"
     load_settings
@@ -10872,7 +10943,8 @@ run_daily_report() {
 }
 
 _SSH_JAIL_FILE="/etc/fail2ban/jail.d/mtproxymax-ssh.conf"
-# Exists when fail2ban came with ssh-shield, and holds the checksum of its configuration then
+# Exists when fail2ban came with ssh-shield, also while the shield is off, and holds the
+# checksum of its configuration then
 _FAIL2BAN_MARK="/etc/mtproxymax/fail2ban-installed"
 
 # Checksum of the fail2ban configuration without our own file
@@ -10892,8 +10964,8 @@ _ssh_shield_remove() {
     rm -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf
     if [ -f "$_FAIL2BAN_MARK" ]; then
         # Nobody else asked for it, unless its configuration was changed since then
-        [ "$(cat "$_FAIL2BAN_MARK")" != "$(_fail2ban_config_sum)" ] || _unused=true
-        rm -f /etc/mtproxymax/fail2ban-installed
+        if [ "$(cat "$_FAIL2BAN_MARK")" = "$(_fail2ban_config_sum)" ]; then _unused=true
+        else rm -f /etc/mtproxymax/fail2ban-installed; fi
     fi
     if [ "$_unused" = true ]; then
         if command -v systemctl >/dev/null 2>&1; then
@@ -10924,6 +10996,9 @@ run_ssh_shield() {
                 fi
                 mkdir -p "$_HOST_STATE_DIR"
                 _fail2ban_config_sum > "$_FAIL2BAN_MARK"
+            elif [ ! -f "$_SSH_JAIL_FILE" ] && fail2ban-client ping >/dev/null 2>&1; then
+                # We stopped it when the shield went off, so somebody else uses it now
+                rm -f "$_FAIL2BAN_MARK"
             fi
             mkdir -p /etc/fail2ban/jail.d
             _log="logpath = /var/log/auth.log"
@@ -11224,8 +11299,11 @@ _tuning_default() {
 _TUNING_REFUSED=""
 _tuning_sync() {
     local _orig="${_HOST_STATE_DIR:?}/sysctl-original.conf" _f _file _text _line _k _v _cur _notes=""
-    local -A _want=() _used=() _was=()
+    local -A _want=() _used=() _was=() _healed=()
     _TUNING_REFUSED=""
+    while IFS='=' read -r _k _v; do
+        [ -z "$_k" ] || _healed["$_k"]="$_v"
+    done < <(_heal_notes)
 
     for _file in "$_TUNING_DIR"/99-mtproxymax-*.conf; do
         [ -f "$_file" ] || continue
@@ -11256,6 +11334,8 @@ _tuning_sync() {
             _cur=$(_sysctl_value "$_k") || continue
             _texts["$_f"]+="${_line}"$'\n'
             _want["$_k"]="$_v"
+            # Set by heal already: what counts is the value from before that
+            [ "$_cur" != "$_v" ] || _cur="${_healed[$_k]:-$_cur}"
             if [ -z "${_used[$_k]:-}" ] && [ -z "${_was[$_k]:-}" ] && [ "$_cur" != "$_v" ]; then
                 _was["$_k"]="$_cur"
             fi
@@ -11296,8 +11376,23 @@ _tuning_sync() {
     _replace_file_checked "$_orig" "$_notes" || true
 }
 
+# Run function $1 with its arguments while no other command changes the kernel tuning, with
+# the settings as they are on the disk by then
+_with_tuning_lock() {
+    local _tu_lock _tu_rc=0
+    _take_file_lock "${INSTALL_DIR}/.kernel-tuning.lock" 60 || {
+        log_error "Another command is changing the kernel tuning. Nothing was changed. Try again."
+        return 1
+    }
+    _tu_lock="$_LOCK_FD"
+    if load_settings; then "$@" || _tu_rc=$?; else _tu_rc=1; fi
+    _release_file_lock "$_tu_lock"
+    return "$_tu_rc"
+}
+
 # Switch the tuning feature $1 (setting $2) to $3 and print $4 when the kernel took it
-_tuning_switch() {
+_tuning_switch() { _with_tuning_lock _tuning_switch_locked "$@"; }
+_tuning_switch_locked() {
     local _old="${!2-}" _k _n=0 _no=""
     printf -v "$2" '%s' "$3"
     save_settings || return 1
@@ -11321,7 +11416,7 @@ _tuning_switch() {
 # After a boot, or after settings came from another server
 _tuning_reapply() {
     [ "$(id -u)" -eq 0 ] || return 0
-    _tuning_sync || true
+    _with_tuning_lock _tuning_sync || true
     if [ "${CPU_TUNE_ENABLED:-false}" = "true" ]; then
         if [ -f "${_HOST_STATE_DIR}/cpu-tune.sh" ]; then
             bash "${_HOST_STATE_DIR}/cpu-tune.sh" || true
@@ -11576,6 +11671,70 @@ run_bootstrap() {
         log_info "The Telegram bot is off here. One bot token works on one server only; set it up with: mtproxymax telegram setup"
 }
 
+_HEAL_SYSCTLS="net.ipv4.tcp_tw_reuse=1
+net.ipv4.tcp_fin_timeout=15
+net.netfilter.nf_conntrack_max=262144"
+
+# The kernel values that heal changed since the last boot, as "key=value from before"
+_heal_notes() {
+    local _f="${_HOST_STATE_DIR}/sysctl-heal.conf" _boot
+    _boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _boot=""
+    [ -f "$_f" ] && grep -cxF "boot=${_boot}" "$_f" >/dev/null || return 0
+    grep '^net\.' "$_f" || true
+}
+
+# Set the kernel values that help against dead sockets and a full conntrack table. A stricter
+# value stays as it is. The values from before are noted for _heal_sysctls_undo. With "auto"
+# nothing happens when auto-heal was switched off in the meantime.
+_heal_sysctls() {
+    local _k _v _cur _notes _boot
+    [ "${1:-}" != auto ] || [ "${AUTO_HEAL_ENABLED:-false}" = true ] || return 0
+    _notes=$(_heal_notes)
+    while IFS='=' read -r _k _v; do
+        _cur=$(_sysctl_value "$_k") && [[ "$_cur" =~ ^[0-9]+$ ]] || continue
+        case "$_k" in
+            # 0 was the default before kernel 4.19; since then it means that the admin forbids it
+            *tw_reuse) [ "$_cur" -ne 0 ] || uname -r | awk -F'[.-]' '{ exit !($1 < 4 || ($1 == 4 && $2 < 19)) }' || continue ;;
+            *fin_timeout) [ "$_cur" -gt "$_v" ] || continue ;;
+            *) [ "$_cur" -lt "$_v" ] || continue ;;
+        esac
+        [ "$_cur" != "$_v" ] || continue
+        printf '%s\n' "$_notes" | grep -cF "${_k}=" >/dev/null || _notes+="${_notes:+$'\n'}${_k}=${_cur}"
+        # First the note: without it the old value would be lost
+        _boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _boot=""
+        mkdir -p "$_HOST_STATE_DIR" &&
+            _replace_file_checked "${_HOST_STATE_DIR}/sysctl-heal.conf" "boot=${_boot}"$'\n'"${_notes}"$'\n' || return 1
+        sysctl -w "${_k}=${_v}" >/dev/null 2>&1 || true
+    done <<< "$_HEAL_SYSCTLS"
+}
+
+# Put the kernel values back that heal changed, except those that a booster uses now or that
+# somebody else changed since then. Versions up to v1.5 noted nothing: then say so.
+_heal_sysctls_undo() {
+    local _k _v _count _notes _unknown=""
+    _notes=$(_heal_notes)
+    while IFS='=' read -r _k _v; do
+        [ "$(_sysctl_value "$_k")" = "$_v" ] && [ "$(_tuning_default "$_k")" != "$_v" ] || continue
+        ! printf '%s\n' "$_notes" | grep -cF "${_k}=" >/dev/null || continue
+        cat "$_TUNING_DIR"/99-mtproxymax-*.conf 2>/dev/null | grep -cF "${_k} = " >/dev/null || _unknown+=" ${_k}=${_v}"
+    done <<< "$_HEAL_SYSCTLS"
+    [ -z "$_unknown" ] || log_info "These kernel values may come from heal, but the ones from before are not known. They stay until a reboot:${_unknown}"
+    while IFS='=' read -r _k _v; do
+        [ -n "$_k" ] && printf '%s\n' "$_HEAL_SYSCTLS" | grep -cxF "${_k}=$(_sysctl_value "$_k")" >/dev/null || continue
+        ! cat "$_TUNING_DIR"/99-mtproxymax-*.conf 2>/dev/null | grep -cF "${_k} = " >/dev/null || continue
+        if [[ "$_k" == *conntrack_max ]]; then
+            # A limit below what is in use now would refuse new connections
+            _count=$(_sysctl_value net.netfilter.nf_conntrack_count) || _count=0
+            if [ "$_count" -ge "$_v" ]; then
+                log_warn "${_count} connections are tracked now, so ${_k} stays at its higher value until a reboot (before: ${_v})"
+                continue
+            fi
+        fi
+        sysctl -w "${_k}=${_v}" >/dev/null 2>&1 || true
+    done <<< "$_notes"
+    rm -f "${_HOST_STATE_DIR:?}/sysctl-heal.conf"
+}
+
 run_heal() {
     check_root
     echo -e "\n  🏥 ${BOLD}Emergency RAM & Socket Auto-Healer Execution${NC}\n"
@@ -11594,17 +11753,8 @@ run_heal() {
     log_info "Reclaiming OS pagecache & unassigned buffer memory..."
     [ -w /proc/sys/vm/drop_caches ] && { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; }
 
-    log_info "Recycling orphaned TIME_WAIT TCP sockets..."
-    sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
-
-    log_info "Expanding Netfilter conntrack table headroom..."
-    local ct_max
-    ct_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null) || ct_max=""
-    # Only ever raise it: a busy server can have a higher limit already
-    if [[ "$ct_max" =~ ^[0-9]+$ ]] && [ "$ct_max" -lt 262144 ]; then
-        sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
-    fi
+    log_info "Recycling orphaned TIME_WAIT TCP sockets and expanding the conntrack table..."
+    _with_tuning_lock _heal_sysctls "${1:-}" || log_warn "The kernel values were not changed"
 
     local ram_after sockets_after freed_ram
     ram_after=$(free -m 2>/dev/null | awk '/^Mem:/{print $4}' | head -1 | tr -cd '0-9' || echo "0")
@@ -11626,6 +11776,10 @@ run_heal() {
     echo -e "  │  Purged Dead Sockets:    $(printf "%-26s" "${sockets_before} -> ${sockets_after}") │"
     echo -e "  │  Active Users Impacted:  $(printf "%-26s" "0 (Zero Disruption)") │"
     echo -e "  └────────────────────────────────────────────────────────┘\n"
+
+    if [ "${AUTO_HEAL_ENABLED:-false}" != true ] && [ -n "$(_heal_notes)" ]; then
+        log_info "The changed kernel values stay until a reboot. To put them back now: mtproxymax auto-heal off"
+    fi
 
     if ! is_proxy_running; then
         # Transient Docker daemon hiccups (e.g. right after drop_caches) can cause a probe
@@ -11659,7 +11813,8 @@ run_auto_heal() {
         off|disable)
             check_root
             AUTO_HEAL_ENABLED="false"
-            save_settings
+            save_settings || return 1
+            _with_tuning_lock _heal_sysctls_undo || return 1
             log_success "Background Auto-Healer disabled."
             ;;
         status|"")
@@ -14192,6 +14347,7 @@ _firewall_remove_all() {
     fi
     # First the sysctls: the interface gets its default queue back when ours is removed
     _tuning_sync none || _left+="kernel settings, "
+    _heal_sysctls_undo
     speed_limit_clear
     if command -v ipset >/dev/null 2>&1; then
         for _set in $({ ipset list -n 2>/dev/null || true; } | awk -v s="$SCANNER_SHIELD_SET" -v p="$GEOBLOCK_IPSET_PREFIX" '$0 == s || index($0, p) == 1'); do
@@ -14208,7 +14364,7 @@ _firewall_remove_all() {
     if [ -f "${_HOST_STATE_DIR}/cpu-tune.sh" ]; then _cpu_tune_reset; fi
     rm -f /etc/sysctl.d/99-mtproxymax-*.conf
     _ssh_shield_remove
-    rm -f /etc/mtproxymax/cpu-tune.sh /etc/mtproxymax/sysctl-original.conf
+    rm -f /etc/mtproxymax/cpu-tune.sh /etc/mtproxymax/sysctl-original.conf /etc/mtproxymax/fail2ban-installed
     rmdir /etc/mtproxymax 2>/dev/null || true
 
     [ -n "$_left" ] || return 0
@@ -15766,6 +15922,7 @@ portal_serve() {
         log_error "Port ${port} is already in use by another program."
         return 1
     fi
+    _check_not_redirected "$port" "$bind" || return 1
     local old_port="${PORTAL_PORT:-8080}" old_bind="${PORTAL_BIND:-}" was_running=false
     ! portal_is_running || was_running=true
     # The server and the page updates go together
@@ -16517,6 +16674,8 @@ webui_start() {
         return 1
     fi
 
+    _check_not_redirected "$port" "$bind" || return 1
+
     # The service reads these
     WEBUI_PORT="$port"
     WEBUI_BIND="$bind"
@@ -16834,12 +16993,9 @@ _speed_upload_rule() {
 # What a limit for port $1 does: prints "proxy" for a port of the engine, "redirect" for one
 # whose packets go on to PROXY_PORT before they are counted, or "other".
 _speed_port_kind() {
-    local _r
-    if { _firewall_ports; _primary_ports; } | grep -cxF -- "$1" >/dev/null; then echo proxy; return 0; fi
-    for _r in ${PORT_POOL_PORTS//,/ } ${PORT_HOP_RANGES//,/ }; do
-        if [ "$1" -ge "${_r%%:*}" ] && [ "$1" -le "${_r##*:}" ]; then echo redirect; return 0; fi
-    done 2>/dev/null
-    echo other
+    if { _firewall_ports; _primary_ports; } | grep -cxF -- "$1" >/dev/null; then echo proxy
+    elif [ -n "$(_redirect_of "$1")" ]; then echo redirect
+    else echo other; fi
 }
 
 # The primary port was $1 until now: its speed limit goes on to the new one
@@ -22844,8 +23000,7 @@ replication_apply() {
                 docker rm -f "mtproxymax-${INSTANCE_PORTS[$_i]}" >/dev/null 2>&1 || true
         done
     fi
-    # Put back below; addresses that the master unbanned stay out
-    [[ "$_changed" != *" banlist.conf "* ]] || _ipt_delete_by_comment 'mtproxymax-ban' || true
+    [[ "$_changed" != *" banlist.conf "* ]] || apply_firewall_rules bans_reapply || true
 
     if [ "$(proxy_state)" = stopped ]; then
         if _stopped_on_purpose; then
@@ -24393,12 +24548,27 @@ _next_free_metrics_port() {
     return 1
 }
 
-instance_add() {
+# Run function $1 with its arguments while no other command adds or removes an instance.
+# Starting one takes about 15 seconds, so several commands can wait for each other.
+_with_instances_lock() {
+    local _in_lock _in_rc=0
+    _take_file_lock "${INSTANCES_FILE}.lock" 180 || {
+        log_error "Another command is changing the instances. Nothing was changed. Try again."
+        return 1
+    }
+    _in_lock="$_LOCK_FD"
+    [ ! -f "$INSTANCES_FILE" ] || load_instances
+    if load_settings; then "$@" || _in_rc=$?; else _in_rc=1; fi
+    _release_file_lock "$_in_lock"
+    return "$_in_rc"
+}
+
+instance_add() { _with_instances_lock _instance_add_locked "$@"; }
+_instance_add_locked() {
     local port="$1" label="${2:-port-${1}}"
     ! _refuse_on_slave || return 1
     validate_port "$port" || { log_error "Port must be 1-65535"; return 1; }
     [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Instance label must be alphanumeric (max 32 chars)"; return 1; }
-    [ ! -f "$INSTANCES_FILE" ] || load_instances
 
     # Check not same as primary
     [ "$port" = "$PROXY_PORT" ] && { log_error "Port ${port} is already the primary proxy port"; return 1; }
@@ -24408,7 +24578,7 @@ instance_add() {
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && { log_error "Instance on port ${port} already exists"; return 1; }
     done
-    _check_proxy_port "$port" || return 1
+    _check_proxy_port "$port" && _check_not_redirected "$port" || return 1
 
     local mport
     mport=$(_next_free_metrics_port "$port") || {
@@ -24452,11 +24622,13 @@ instance_add() {
     apply_firewall_rules 2>/dev/null || true
     apply_firewall_rules geoblock_reapply_all || true
     apply_firewall_rules maintenance_reapply || true
+    speed_limit_apply || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
     log_info "Traffic on this port counts towards quotas and pools. Connection and IP limits apply to each port separately."
 }
 
-instance_remove() {
+instance_remove() { _with_instances_lock _instance_remove_locked "$@"; }
+_instance_remove_locked() {
     local port="$1"
     local idx=-1 i
     ! _refuse_on_slave || return 1
@@ -24492,6 +24664,7 @@ instance_remove() {
     apply_firewall_rules 2>/dev/null || true
     apply_firewall_rules geoblock_reapply_all || true
     apply_firewall_rules maintenance_reapply || true
+    speed_limit_apply || true
 
     log_success "Instance on port ${port} removed"
 }
@@ -24626,6 +24799,7 @@ restore_backup() {
     _ipt_delete_by_comment 'mtproxymax-ban' || true
     apply_firewall_rules bans_reapply || true
     load_settings && _drop_missing_bind_addresses || return 1
+    _fetch_missing_geo_lists
     # Their users can be gone, so they must not run until somebody restarts the proxy
     _remove_unlisted_instances now || true
 
@@ -25885,7 +26059,7 @@ cli_main() {
             if [ -f "$CONNECTION_LOG" ] && [ "$(wc -c < "$CONNECTION_LOG" 2>/dev/null || echo 0)" -gt 52428800 ]; then
                 tail -n 50000 "$CONNECTION_LOG" > "${CONNECTION_LOG}.tmp" 2>/dev/null && mv "${CONNECTION_LOG}.tmp" "$CONNECTION_LOG" 2>/dev/null || true
             fi
-            [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal >/dev/null 2>&1 || true
+            [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal auto >/dev/null 2>&1 || true
             if _failover_enabled; then failover_check >/dev/null 2>&1 || true; fi
             ;;
 
