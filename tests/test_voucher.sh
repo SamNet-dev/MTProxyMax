@@ -71,13 +71,17 @@ assert_eq "failed reuse creates no user" 0 "$(grep -c '^tg_456|' "$SECRETS_FILE"
 
 # Repair the exact partial state produced by v1.4.1: the voucher says REDEEMED
 # for an account that was never created because secret_add got wrong arguments.
+# From outside it looks like an account that was removed later, so only an administrator
+# can ask for it, with --recreate.
 repair_code="MTP-DEADBEEF-CAFEBABE"
 echo "$repair_code|1073741824|30|15|5|standard|REDEEMED|old|tg_789|old" >> "$VOUCHERS_FILE"
-voucher_redeem "$repair_code" tg_789 >/dev/null
+voucher_redeem "$repair_code" tg_789 >/dev/null 2>&1
+assert_eq "a used code never makes an account by itself" 1 "$?"
+voucher_redeem "$repair_code" tg_789 --recreate >/dev/null
 assert_eq "legacy interrupted redemption is repaired" 0 "$?"
 assert_eq "repair creates the originally assigned account" 1 "$(grep -c '^tg_789|' "$SECRETS_FILE")"
 
-voucher_redeem "$repair_code" tg_790 >/dev/null
+voucher_redeem "$repair_code" tg_790 --recreate >/dev/null
 assert_eq "legacy recovery cannot transfer a voucher" 1 "$?"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"

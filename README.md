@@ -390,6 +390,7 @@ If users report sudden connection drops or severe DPI throttling during internet
   - Users or resellers can redeem vouchers locally via `mtproxymax voucher redeem <code> [label]` or remotely via Telegram bot command `/redeem <code>`, instantly provisioning a dedicated proxy secret with exact quota and device ceilings enforced.
   - Redeeming another code renews the account: the days are added to the days left, unused quota is kept on top of the new quota, and usage starts at 0. Unlimited or never-expiring plans stay so, and the larger device limits win. After the expiry date the account gets exactly what the new code offers. An account that you turned off yourself is not renewed.
   - `voucher revoke` works only on unused codes. To cut off a redeemed one, disable its user.
+  - A used code never makes a second account, also when its account was removed, purged or archived. Only for a code that an old version marked as used without making the account: `mtproxymax voucher redeem <code> <label> --recreate` on the server.
 - **Role-Based Access Control (`mtproxymax admin [add|remove|list]`):** Multi-tier administrative access governance for your Telegram management bot.
   - Configures role hierarchies stored in `${INSTALL_DIR}/admins.conf`:
     - **`superadmin`**: Full access to all administrative commands, including destructive engine restarts (`/mp_restart`), emergency lockdowns (`/mp_lockdown`), bot removals (`/mp_remove`), and self-updates (`/mp_update`).
@@ -529,7 +530,7 @@ Managing many users? These commands scale to hundreds of secrets:
 ```bash
 mtproxymax secret info <label>              # Full view of one user
 mtproxymax secret search <query>            # Find by label or notes
-mtproxymax secret top [traffic|conns]       # Top 5 users right now
+mtproxymax secret top [traffic|conns]       # Top 5 by stored traffic, or by connections now
 mtproxymax secret sort [traffic|conns|date|name]  # Reorder list
 mtproxymax secret stats                     # Compact overview: traffic/quota/expiry %
 mtproxymax secret generate-links [txt|html] # Bulk export all links (HTML includes QR codes)

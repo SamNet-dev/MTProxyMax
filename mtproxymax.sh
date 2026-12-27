@@ -950,24 +950,42 @@ _replace_file_checked() {
     fi
 }
 
-# Replace files that belong together: file, text, file, text ... All new texts are on the
-# disk before the first file is swapped, so a full disk changes none of them. Returns 1
-# then. The background service gets a copy of this function.
+# Replace files of one folder that belong together: file, text, file, text ... All new
+# texts are on the disk before the first file is swapped, so a full disk changes none of
+# them. Returns 1 then. When the command is killed between two swaps, the list
+# .replace_files says what is left, and _finish_replacing does it. The background service
+# gets a copy of both functions.
 _replace_files_checked() {
-    local _i _t _ok=true
+    local _i _t _ok=true _list="${1%/*}/.replace_files" _text=""
     local -a _targets=() _temps=()
     while [ "$#" -ge 2 ]; do
         _t=$(mktemp "${1%/*}/.mtproxymax.XXXXXX" 2>/dev/null) || { _ok=false; break; }
         _targets+=("$1") _temps+=("$_t")
         chmod 600 "$_t" && _write_file_checked "$_t" "$2" || { _ok=false; break; }
+        _text+="${_t##*/}|${1##*/}"$'\n'
         shift 2
     done
     if [ "$_ok" = true ]; then
+        _write_file_checked "${_list}.new" "$_text" && mv -f "${_list}.new" "$_list" || _ok=false
+    fi
+    if [ "$_ok" = true ]; then
         for _i in "${!_temps[@]}"; do mv -f "${_temps[$_i]}" "${_targets[$_i]}" || _ok=false; done
     fi
+    rm -f "$_list" "${_list}.new"
     [ "$_ok" = false ] || return 0
     rm -f "${_temps[@]}"
     return 1
+}
+
+# Finish what a killed _replace_files_checked left in folder $1. Call it with the lock of
+# these files, before you read them.
+_finish_replacing() {
+    local _t _f
+    [ -e "$1/.replace_files" ] || return 0
+    while IFS='|' read -r _t _f; do
+        [ -z "$_f" ] || [ ! -f "$1/$_t" ] || mv -f "$1/$_t" "$1/$_f" || true
+    done < "$1/.replace_files"
+    rm -f "$1/.replace_files"
 }
 
 # Change one of the small state files (tags, pools, templates, reset days, vouchers ...).
@@ -2022,6 +2040,55 @@ _trusted_cidrs_toml() {
     printf '%s' "$_out"
 }
 
+# Print what follows [access.users] in the engine config: the enabled users, and the
+# tables with their limits.
+_render_user_tables() {
+    local i label value users="" conns="" ips="" quota="" expires="" adtags=""
+    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" != "engine" ] || _engine_quota_values
+    for i in "${!SECRETS_LABELS[@]}"; do
+        label="${SECRETS_LABELS[$i]}"
+        value="${SECRETS_EXPIRES[$i]:-0}"
+        if ! _valid_expiry "$value"; then
+            log_warn "User '${label}' is off: its expiry date '${value}' cannot be read. Set a new one (mtproxymax secret setlimit ${label} expires YYYY-MM-DD), then run: mtproxymax secret enable ${label}"
+            continue
+        fi
+        [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
+        users+="${label} = \"${SECRETS_KEYS[$i]}\""$'\n'
+        [ "$_VALID_VALUE" = "0" ] || expires+="${label} = \"${_VALID_VALUE}\""$'\n'
+        if _valid_uint_limit "${SECRETS_MAX_CONNS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            conns+="${label} = ${_VALID_VALUE}"$'\n'
+        fi
+        if _valid_uint_limit "${SECRETS_MAX_IPS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            ips+="${label} = ${_VALID_VALUE}"$'\n'
+        fi
+        if _valid_uint_limit "${SECRETS_QUOTA[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            quota+="${label} = ${_EQ["$label"]:-$_VALID_VALUE}"$'\n'
+        fi
+        value="${SECRETS_AD_TAGS[$i]:-}"
+        value="${value//[[:space:]]/}"
+        value="${value,,}"
+        [[ "$value" =~ ^[0-9a-f]{32}$ ]] && adtags+="${label} = \"${value}\""$'\n'
+    done
+    if [ -z "$users" ]; then
+        # The engine refuses a config without users and goes on serving the old ones, so
+        # a removed key would still work. Nobody knows this key.
+        value=$(sed -n "s/^\"${_PLACEHOLDER_USER}\" = \"\([0-9a-f]\{32\}\)\"\$/\1/p" "${CONFIG_DIR}/config.toml" 2>/dev/null | head -n 1 || true)
+        users="\"${_PLACEHOLDER_USER}\" = \"${value:-$(generate_secret)}\""$'\n'
+        [ -e "${CONFIG_DIR}/.web-import.json" ] ||
+            log_warn "No enabled user is left: nobody can connect until you add or enable one"
+    fi
+    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ] || quota=""
+
+    {
+        printf '%s' "$users"
+        [ -z "$conns" ] || printf '\n[access.user_max_tcp_conns]\n%s' "$conns"
+        [ -z "$ips" ] || printf '\n[access.user_max_unique_ips]\n%s' "$ips"
+        [ -z "$quota" ] || printf '\n[access.user_data_quota]\n%s' "$quota"
+        [ -z "$expires" ] || printf '\n[access.user_expirations]\n%s' "$expires"
+        [ -z "$adtags" ] || printf '\n[access.user_ad_tags]\n%s' "$adtags"
+    }
+}
+
 # Write the engine config for the loaded settings, users and upstreams to file $1.
 # Returns 1 when the file is not complete.
 _render_telemt_config() {
@@ -2161,53 +2228,10 @@ ignore_time_skew = false
 TOML_EOF
 
     # Append enabled secrets, and per-user limits (only sections with non-zero values)
-    local i label value users="" conns="" ips="" quota="" expires="" adtags=""
-    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" != "engine" ] || _engine_quota_values
-    for i in "${!SECRETS_LABELS[@]}"; do
-        label="${SECRETS_LABELS[$i]}"
-        value="${SECRETS_EXPIRES[$i]:-0}"
-        if ! _valid_expiry "$value"; then
-            log_warn "User '${label}' is off: its expiry date '${value}' cannot be read. Set a new one (mtproxymax secret setlimit ${label} expires YYYY-MM-DD), then run: mtproxymax secret enable ${label}"
-            continue
-        fi
-        [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-        users+="${label} = \"${SECRETS_KEYS[$i]}\""$'\n'
-        [ "$_VALID_VALUE" = "0" ] || expires+="${label} = \"${_VALID_VALUE}\""$'\n'
-        if _valid_uint_limit "${SECRETS_MAX_CONNS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
-            conns+="${label} = ${_VALID_VALUE}"$'\n'
-        fi
-        if _valid_uint_limit "${SECRETS_MAX_IPS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
-            ips+="${label} = ${_VALID_VALUE}"$'\n'
-        fi
-        if _valid_uint_limit "${SECRETS_QUOTA[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
-            quota+="${label} = ${_EQ["$label"]:-$_VALID_VALUE}"$'\n'
-        fi
-        value="${SECRETS_AD_TAGS[$i]:-}"
-        value="${value//[[:space:]]/}"
-        value="${value,,}"
-        [[ "$value" =~ ^[0-9a-f]{32}$ ]] && adtags+="${label} = \"${value}\""$'\n'
-    done
-    if [ -z "$users" ]; then
-        # The engine refuses a config without users and goes on serving the old ones, so
-        # a removed key would still work. Nobody knows this key.
-        value=$(sed -n "s/^\"${_PLACEHOLDER_USER}\" = \"\([0-9a-f]\{32\}\)\"\$/\1/p" "${CONFIG_DIR}/config.toml" 2>/dev/null | head -n 1 || true)
-        users="\"${_PLACEHOLDER_USER}\" = \"${value:-$(generate_secret)}\""$'\n'
-        [ -e "${CONFIG_DIR}/.web-import.json" ] ||
-            log_warn "No enabled user is left: nobody can connect until you add or enable one"
-    fi
-    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ] || quota=""
-
-    {
-        printf '%s' "$users"
-        [ -z "$conns" ] || printf '\n[access.user_max_tcp_conns]\n%s' "$conns"
-        [ -z "$ips" ] || printf '\n[access.user_max_unique_ips]\n%s' "$ips"
-        [ -z "$quota" ] || printf '\n[access.user_data_quota]\n%s' "$quota"
-        [ -z "$expires" ] || printf '\n[access.user_expirations]\n%s' "$expires"
-        [ -z "$adtags" ] || printf '\n[access.user_ad_tags]\n%s' "$adtags"
-    } >> "$tmp" || return 1
+    _render_user_tables >> "$tmp" || return 1
 
     # Append enabled upstream entries
-    local _has_enabled_up=false
+    local i _has_enabled_up=false
     for i in "${!UPSTREAM_NAMES[@]}"; do
         [ "${UPSTREAM_ENABLED[$i]}" = "true" ] || continue
         _has_enabled_up=true
@@ -2279,6 +2303,43 @@ TOML_EOF
     # The last line proves that everything before it was written
     printf '\n%s\n' "$_CONFIG_END" >> "$tmp" || return 1
     chmod 600 "$tmp" && [ "$(tail -n 1 "$tmp" 2>/dev/null)" = "$_CONFIG_END" ]
+}
+
+# Does engine config $1 have the users and limits of the user list? The quotas are not
+# compared: see _engine_quota_refresh. A config with imported WEB users has more users and
+# can have other limits. There only the names count, and names not in the list are WEB users.
+_users_are_published() {
+    local _web=false _want _have QUOTA_ENFORCEMENT_MODE=manager
+    [ ! -e "${CONFIG_DIR}/.web-import.json" ] || [ "$1" != "${CONFIG_DIR}/config.toml" ] || _web=true
+    _want=$({ echo '[access.users]'; _render_user_tables; } 2>/dev/null | _user_table_rows) || return 0
+    _have=$(_user_table_rows < "$1") || return 0
+    if [ "$_web" = true ]; then
+        _want=$(printf '%s\n' "$_want" | sed -n 's/^\[access\.users\] \([A-Za-z0-9_-]*\) = .*/\1/p')
+        _have=$(printf '%s\n' "$_have" | sed -n 's/^\[access\.users\] \([A-Za-z0-9_-]*\) = .*/\1/p' |
+            { grep -xF -- "$(printf '%s\n' "${SECRETS_LABELS[@]}")" || true; })
+    fi
+    [ "$_want" = "$_have" ]
+}
+
+_user_table_rows() {
+    awk -v none="\"${_PLACEHOLDER_USER}\"" '
+        /^\[/ { t = ($0 == "[access.users]" || $0 ~ /^\[access\.user_(max_tcp_conns|max_unique_ips|expirations|ad_tags)\]$/) ? $0 : ""; next }
+        t != "" && /=/ && $1 != none { print t " " $0 }' | LC_ALL=C sort
+}
+
+# A change of the users that was saved, but never reached the engine: the disk was full, or
+# the command was killed in between. Without this a user who is off could stay connected.
+_publish_users_if_changed() {
+    local _i _same=true
+    [ -f "${CONFIG_DIR}/config.toml" ] || return 0
+    load_secrets
+    _users_are_published "${CONFIG_DIR}/config.toml" || _same=false
+    load_instances
+    for _i in "${!INSTANCE_PORTS[@]}"; do
+        [ "${INSTANCE_ENABLED[$_i]}" = true ] && [ -f "${CONFIG_DIR}/config-${INSTANCE_PORTS[$_i]}.toml" ] || continue
+        _users_are_published "${CONFIG_DIR}/config-${INSTANCE_PORTS[$_i]}.toml" || _same=false
+    done
+    [ "$_same" = true ] || reload_proxy_config
 }
 
 _CONFIG_END="# End of configuration"
@@ -2895,6 +2956,7 @@ flush_traffic_to_disk() {
         exec 9>&-
         return 1
     fi
+    _finish_replacing "$_stats_dir"
 
     # Load existing cumulative totals
     local cum_in=0 cum_out=0
@@ -3406,6 +3468,7 @@ _move_user_data() {
 
     exec 9>"${STATS_DIR}/.traffic.lock"
     if _lock_fd 9 15; then
+        _finish_replacing "$STATS_DIR"
         # The files hold the whole truth afterwards; the service reads them again
         _files=("${STATS_DIR}/.traffic_reset_pending" $'flush\n')
         for _f in "${STATS_DIR}/user_traffic" "${STATS_DIR}/.quota_alerts_sent" \
@@ -3533,11 +3596,10 @@ _check_limits() {
     fi
 }
 
-# Add a new secret
-# Usage: secret_add <label> [key] [no_restart] [conns] [ips] [quota] [expires] [note]
-# The user is saved together with its limits, or not at all.
-secret_add() {
-    local label="$1" custom_secret="${2:-}" no_restart="${3:-false}"
+# Put a new user into the arrays. The arguments are those of secret_add; the caller saves.
+# Sets _NEW_KEY. Returns 1, with the reason printed, when the user cannot be added.
+_put_new_secret() {
+    local label="$1" custom_secret="${2:-}"
     local note="${8:-}"
 
     # Validate label
@@ -3594,22 +3656,35 @@ secret_add() {
     SECRETS_EXPIRES+=("${_LIM_EXPIRES:-0}")
     SECRETS_NOTES+=("$note")
     SECRETS_AD_TAGS+=("")
+    _NEW_KEY="$raw_secret"
+}
+
+# Add a new secret
+# Usage: secret_add <label> [key] [no_restart] [conns] [ips] [quota] [expires] [note]
+# The user is saved together with its limits, or not at all.
+secret_add() {
+    local label="$1" no_restart="${3:-false}" server_ip _NEW_KEY=""
+    _put_new_secret "$@" || return 1
 
     # Save
     save_secrets || return 1
 
     # Usage, tags and reset day of an earlier user with this name are not this user's
-    [ "${_ADD_KEEPS_OLD_DATA:-false}" = true ] || _move_user_data "${label}|" || true
+    _move_user_data "${label}|" || true
 
     # Hot-reload config (no restart, no dropped connections)
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
     fi
 
-    local full_secret
-    full_secret=$(build_faketls_secret "$raw_secret")
-    local server_ip
     server_ip=$(get_public_ip) || server_ip=""
+    _show_new_secret "$label" "$_NEW_KEY" "$server_ip"
+}
+
+# Tell about the new user $1 with key $2, and print the links for server address $3
+_show_new_secret() {
+    local label="$1" server_ip="$3" full_secret
+    full_secret=$(build_faketls_secret "$2")
 
     log_success "Secret '${label}' created"
     audit_log "secret add ${label}"
@@ -3696,7 +3771,7 @@ secret_remove() {
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
     save_secrets || return 1
-    [ "${_REMOVE_KEEPS_DATA:-false}" = true ] || _move_user_data "${label}|" || true
+    _move_user_data "${label}|" || true
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
@@ -3704,6 +3779,43 @@ secret_remove() {
 
     log_success "Secret '${label}' removed"
     audit_log "secret remove ${label}"
+}
+
+# Remove the users $@ with one save, and their data. A name that does not exist is
+# reported. Sets _REMOVED to the names that are gone now. Returns 1 when nothing was saved.
+_remove_secrets() {
+    local _l _i _names=""
+    local -a _keep=() _a=() _b=() _c=() _d=() _e=() _f=() _g=() _h=() _j=()
+    local -A _have=() _drop=()
+    _REMOVED=()
+    for _l in "${SECRETS_LABELS[@]}"; do _have["$_l"]=1; done
+    for _l in "$@"; do
+        if [ -z "$_l" ] || [ -z "${_have["$_l"]:-}" ] || [ -n "${_drop["$_l"]:-}" ]; then
+            log_error "Secret '${_l}' not found"
+            continue
+        fi
+        _drop["$_l"]=1
+        _REMOVED+=("$_l")
+        _names+="${_l}|"$'\n'
+    done
+    [ ${#_REMOVED[@]} -gt 0 ] || return 0
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        [ -z "${_drop["${SECRETS_LABELS[$_i]}"]:-}" ] || continue
+        _keep+=("${SECRETS_LABELS[$_i]}")
+        _a+=("${SECRETS_KEYS[$_i]}"); _b+=("${SECRETS_CREATED[$_i]}"); _c+=("${SECRETS_ENABLED[$_i]}")
+        _d+=("${SECRETS_MAX_CONNS[$_i]:-0}"); _e+=("${SECRETS_MAX_IPS[$_i]:-0}"); _f+=("${SECRETS_QUOTA[$_i]:-0}")
+        _g+=("${SECRETS_EXPIRES[$_i]:-0}"); _h+=("${SECRETS_NOTES[$_i]:-}"); _j+=("${SECRETS_AD_TAGS[$_i]:-}")
+    done
+    SECRETS_LABELS=("${_keep[@]}") SECRETS_KEYS=("${_a[@]}") SECRETS_CREATED=("${_b[@]}")
+    SECRETS_ENABLED=("${_c[@]}") SECRETS_MAX_CONNS=("${_d[@]}") SECRETS_MAX_IPS=("${_e[@]}")
+    SECRETS_QUOTA=("${_f[@]}") SECRETS_EXPIRES=("${_g[@]}") SECRETS_NOTES=("${_h[@]}")
+    SECRETS_AD_TAGS=("${_j[@]}")
+    save_secrets || { _REMOVED=(); return 1; }
+    _move_user_data "$_names" || true
+    for _l in "${_REMOVED[@]}"; do
+        log_success "Secret '${_l}' removed"
+        audit_log "secret remove ${_l}"
+    done
 }
 
 # Batch add multiple secrets (single restart)
@@ -3719,17 +3831,34 @@ secret_add_batch() {
         return 1
     fi
 
-    # Old data of these names is cleared once, not once per user
-    local added=0 failed=0 label _names="" _ADD_KEEPS_OLD_DATA=true
+    # One save for all of them: a save rewrites the whole list
+    local added=0 failed=0 label server_ip _names="" _NEW_KEY=""
+    local -a _new=()
+    local -A _keys=()
     for label in "${labels[@]}"; do
-        if secret_add "$label" "" "true"; then
-            added=$((added + 1))
-            _names+="${label}|"$'\n'
+        if _put_new_secret "$label"; then
+            _new+=("$label")
+            _keys["$label"]="$_NEW_KEY"
         else
             failed=$((failed + 1))
         fi
     done
-    [ -z "$_names" ] || _move_user_data "$_names" || true
+    if [ ${#_new[@]} -gt 0 ]; then
+        save_secrets || return 1
+        # Somebody else added these at the same moment: theirs were kept, with their data
+        for label in $_SAVE_CLASH; do
+            unset "_keys[$label]"
+            failed=$((failed + 1))
+        done
+        for label in "${_new[@]}"; do [ -z "${_keys["$label"]:-}" ] || _names+="${label}|"$'\n'; done
+        _move_user_data "$_names" || true
+        server_ip=$(get_public_ip) || server_ip=""
+        for label in "${_new[@]}"; do
+            [ -n "${_keys["$label"]:-}" ] || continue
+            _show_new_secret "$label" "${_keys["$label"]}" "$server_ip"
+            added=$((added + 1))
+        done
+    fi
 
     # Single hot-reload after all additions
     if [ "$no_restart" != "true" ] && [ "${added:-0}" -gt 0 ]; then
@@ -3757,11 +3886,11 @@ secret_remove_batch() {
 
     # Count how many of the requested labels actually exist
     local match_count=0
-    local l i
-    for l in "${labels[@]}"; do
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_LABELS[$i]}" = "$l" ] && { match_count=$((match_count + 1)); break; }
-        done
+    local l
+    local -A _asked=()
+    for l in "${labels[@]}"; do [ -z "$l" ] || _asked["$l"]=1; done
+    for l in "${SECRETS_LABELS[@]}"; do
+        [ -z "${_asked["$l"]:-}" ] || match_count=$((match_count + 1))
     done
 
     if [ "${match_count:-0}" -ge ${#SECRETS_LABELS[@]} ]; then
@@ -3779,16 +3908,10 @@ secret_remove_batch() {
         [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 0; }
     fi
 
-    local removed=0 failed=0 _names="" _REMOVE_KEEPS_DATA=true
-    for l in "${labels[@]}"; do
-        if secret_remove "$l" "true" "true"; then
-            removed=$((removed + 1))
-            _names+="${l}|"$'\n'
-        else
-            failed=$((failed + 1))
-        fi
-    done
-    [ -z "$_names" ] || _move_user_data "$_names" || true
+    local removed failed _REMOVED=()
+    _remove_secrets "${labels[@]}" || return 1
+    removed=${#_REMOVED[@]}
+    failed=$((${#labels[@]} - removed))
 
     # Single hot-reload after all removals
     if [ "$no_restart" != "true" ] && [ "${removed:-0}" -gt 0 ]; then
@@ -3974,6 +4097,8 @@ secret_toggle() {
     # An admin's "off" is final: no reset, renewal or extension turns the user on again
     if $_will_disable && [ "$_was" != "true" ]; then
         _set_off_reasons "$label" admin || { log_error "Could not write to ${INSTALL_DIR}"; return 1; }
+        # The command that turned the user off may not have got as far as the engine
+        reload_proxy_config || return 1
         log_success "Secret '${label}' is disabled and stays off until you enable it"
         return 0
     fi
@@ -4255,6 +4380,7 @@ _reset_users_traffic() {
         exec 9>&-
         return 1
     fi
+    _finish_replacing "$STATS_DIR"
     _names=$(printf '%s\n' "$@")
     # label|in|out for each of them, as the engine counts now
     _base=$(printf '%s\n%s\n' "$_names" "$_metrics" | awk '
@@ -4330,6 +4456,7 @@ secret_reset_traffic() {
         return 1
     fi
 
+    _finish_replacing "$STATS_DIR"
     # The snapshot gets the live values, so what the engine counted so far is over
     local _live _marks
     _live=$(echo "$_reset_metrics" | awk '
@@ -4567,7 +4694,9 @@ secret_import() {
     [ -z "$file" ] && { log_error "Usage: mtproxymax secret import <file>"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
 
-    local added=0 skipped=0 invalid=0 _names=""
+    local added=0 skipped=0 invalid=0 _names="" now_iso
+    local -a _off=()
+    now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     local label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest
     while IFS='|' read -r label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest || [ -n "$label" ]; do
         [[ "$label" =~ ^# ]] || [ -z "$label" ] && continue
@@ -4634,6 +4763,9 @@ secret_import() {
         SECRETS_AD_TAGS+=("$ad_tag")
         _names+="${label}|"$'\n'
         added=$((added + 1))
+        # The file does not say why somebody is off. A passed date comes with the user, but
+        # who was stopped by a quota counts as turned off by hand from now on.
+        [ "$enabled" = true ] || _expiry_passed "$expires" "$now_iso" || _off+=("$label")
     done < <(awk '
         { gsub(/\r/, ""); p = index($0, "|"); c = index($0, ",") }
         /^#/ || !c || (p && p < c) { print; next }
@@ -4668,6 +4800,8 @@ secret_import() {
     [ "$invalid" -eq 0 ] || log_warn "${invalid} row(s) could not be read and were not imported (see above)"
     [ "$added" -gt 0 ] || [ "$invalid" -eq 0 ] || return 1
     log_success "Imported ${added} secrets (${skipped} skipped as duplicates)"
+    [ ${#_off[@]} -eq 0 ] ||
+        log_warn "Turned off in the file, so they stay off until you turn them on, also those that a quota had stopped: ${_off[*]}. To turn one on: mtproxymax secret enable <label>"
 }
 
 # Show live active connections per user
@@ -5197,7 +5331,7 @@ secret_info() {
     fi
 
     # Live metrics
-    local m; m=$(_fetch_metrics 2>/dev/null) || true
+    local m; m=$(_fetch_all_metrics 2>/dev/null) || true
     if [ -n "$m" ]; then
         local live; live=$(echo "$m" | awk -v u="$label" '
             function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
@@ -5431,43 +5565,40 @@ secret_archive_list() {
     echo ""
 }
 
-# Top N users by traffic or connections
+# Top N users by traffic (the stored totals, as in the user list) or by connections now
 secret_top() {
-    local field="${1:-traffic}" count="${2:-5}"
+    local field="${1:-traffic}" count="${2:-5}" _l _in _out _conns _rows=""
     [[ "$count" =~ ^[1-9][0-9]*$ ]] || count=5
-    local m; m=$(_fetch_all_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
-
-    local parsed
-    parsed=$(echo "$m" | awk '
-        function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
-        /^telemt_user_connections_current\{/  { u=lbl($0,"user"); if(u) uc[u]+=$NF }
-        /^telemt_user_octets_from_client_total\{/   { u=lbl($0,"user"); if(u) rx[u]+=$NF }
-        /^telemt_user_octets_to_client_total\{/     { u=lbl($0,"user"); if(u) tx[u]+=$NF }
-        END {
-            for(u in uc) users[u]=1
-            for(u in rx) users[u]=1
-            for(u in tx) users[u]=1
-            for(u in users) printf "%s|%.0f|%.0f|%.0f\n", u, uc[u]+0, rx[u]+0, tx[u]+0
-        }
-    ')
+    case "$field" in
+        traffic | t) ;;
+        conns | c) _fetch_metrics >/dev/null 2>&1 || { log_error "Metrics unavailable"; return 1; } ;;
+        *) log_error "Unknown field '${field}' (use traffic or conns)"; return 1 ;;
+    esac
+    _load_all_cumulative_user_stats 2>/dev/null || true
+    # The totals of an archived user are kept, but only users belong in this list
+    for _l in "${SECRETS_LABELS[@]}" $([ ! -e "${CONFIG_DIR}/.web-import.json" ] || list_web_users 2>/dev/null | cut -d'|' -f1); do
+        _rows+="${_l}|${_batch_cum_in["$_l"]:-0}|${_batch_cum_out["$_l"]:-0}|${_batch_cum_conns["$_l"]:-0}"$'\n'
+    done
 
     echo ""
     case "$field" in
         traffic|t)
             draw_header "TOP ${count} BY TRAFFIC"
             echo ""
-            echo "$parsed" | awk -F'|' '{printf "%s|%.0f\n", $0, $3+$4}' | sort -t'|' -k5 -rn | head -n "$count" | \
-            while IFS='|' read -r uname conns rx tx total; do
-                printf "  %-16s  ${SYM_DOWN} %-10s  ${SYM_UP} %-10s  (total: %s)\n" "$uname" "$(format_bytes "$tx")" "$(format_bytes "$rx")" "$(format_bytes "$total")"
-            done
+            _rows=$(printf '%s' "$_rows" | awk -F'|' '$2 + $3 > 0 {printf "%s|%.0f\n", $0, $2+$3}' | sort -t'|' -k5,5nr -k1,1 | awk -v n="$count" 'NR <= n')
+            [ -n "$_rows" ] || { echo -e "  ${DIM}No traffic yet${NC}"; echo ""; return 0; }
+            while IFS='|' read -r _l _in _out _conns _; do
+                printf "  %-16s  ${SYM_DOWN} %-10s  ${SYM_UP} %-10s  (total: %s)\n" "$_l" "$(format_bytes "$_out")" "$(format_bytes "$_in")" "$(format_bytes "$((_in + _out))")"
+            done <<< "$_rows"
             ;;
         conns|c)
             draw_header "TOP ${count} BY CONNECTIONS"
             echo ""
-            echo "$parsed" | sort -t'|' -k2 -rn | head -n "$count" | \
-            while IFS='|' read -r uname conns rx tx; do
-                printf "  %-16s  %s active connections\n" "$uname" "$conns"
-            done
+            _rows=$(printf '%s' "$_rows" | awk -F'|' '$4 > 0' | sort -t'|' -k4,4nr -k1,1 | awk -v n="$count" 'NR <= n')
+            [ -n "$_rows" ] || { echo -e "  ${DIM}Nobody is connected${NC}"; echo ""; return 0; }
+            while IFS='|' read -r _l _in _out _conns; do
+                printf "  %-16s  %s active connections\n" "$_l" "$_conns"
+            done <<< "$_rows"
             ;;
     esac
     echo ""
@@ -5500,17 +5631,11 @@ secret_purge_disabled() {
             read -r confirm || confirm=""
             [ "$confirm" = "yes" ] || { log_info "Cancelled"; return 0; }
         fi
-        local l count=0 _names="" _REMOVE_KEEPS_DATA=true
-        for l in "${to_purge[@]}"; do
-            log_info "Purging secret: '${l}'"
-            if secret_remove "$l" "true" "true"; then
-                count=$((count + 1))
-                _names+="${l}|"$'\n'
-            fi
-        done
+        local count _REMOVED=()
+        log_info "Purging: ${to_purge[*]}"
         # Refused, on a replication slave for example. The reason is on the screen.
-        [ "$count" -gt 0 ] || { log_error "No user was removed"; return 1; }
-        [ -z "$_names" ] || _move_user_data "$_names" || true
+        _remove_secrets "${to_purge[@]}" || { log_error "No user was removed"; return 1; }
+        count=${#_REMOVED[@]}
         # The users removed here are not in the running config: nobody is disconnected
         reload_proxy_config || return 1
         log_success "Purged ${count} disabled/expired secret(s)"
@@ -9748,6 +9873,7 @@ run_traffic_reset_global() {
     fi
     
     local _marks
+    _finish_replacing "$_stats_dir"
     _marks=$(cat "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true)
     if ! _replace_files_checked \
         "${_stats_dir}/.traffic_reset_pending" "${_marks}${_marks:+$'\n'}global|${cur_in}|${cur_out}"$'\n' \
@@ -13225,8 +13351,11 @@ _check_bind_address() {
 
 run_proxy_container() {
     # restart_proxy_container has done this already, while the old engine still ran
-    if [ "${1:-}" = --prepared ]; then shift; else _prepare_proxy_start "$@" || return 1; fi
+    [ "${1:-}" = --prepared ] || _prepare_proxy_start "$@" || return 1
+    _uninterrupted _run_prepared_container
+}
 
+_run_prepared_container() {
     # Remove existing container
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
@@ -13408,23 +13537,57 @@ apply_host_state() {
     return 0
 }
 
+# Run "$@" to its end, also when Ctrl-C is pressed or the SSH connection drops meanwhile.
+# For the steps between "the engine is stopped" and "everything serves again": cut off in
+# the middle, they leave the proxy or its extra ports down. Never put a question or a
+# download in here. While it runs, the regular check leaves the instances alone.
+_uninterrupted() {
+    local _traps _rc=0 _own_docker=false _lock=""
+    if [ "${_IN_UNINTERRUPTED:-false}" = true ]; then "$@"; return; fi
+    local _IN_UNINTERRUPTED=true
+    if _take_file_lock "${INSTALL_DIR}/.start.lock" 0; then _lock="$_LOCK_FD"; fi
+    _traps=$(trap -p HUP INT PIPE)
+    trap '' HUP INT PIPE
+    # Other programs keep ignoring the signals, but the docker client listens to Ctrl-C
+    # again. In a session of its own it does not get it.
+    if [ "$(type -t docker)" = file ] && command -v setsid >/dev/null 2>&1; then
+        _own_docker=true
+        docker() { setsid docker "$@"; }
+    fi
+    # "||" also keeps set -e out: with the terminal gone, every message fails
+    "$@" || _rc=$?
+    [ "$_own_docker" = false ] || unset -f docker
+    trap - HUP INT PIPE
+    [ -z "$_traps" ] || eval "$_traps"
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
+
 stop_proxy_container() {
+    _uninterrupted _stop_proxy
+}
+
+# "_stop_proxy restart" is the stop inside a restart. It leaves no sign of a stop on
+# purpose, so the proxy is started again if the restart never gets to that.
+_stop_proxy() {
+    local _for_good=true
+    [ "${1:-}" != restart ] || _for_good=false
     if is_proxy_running; then
         # Flush traffic counters to disk before stopping
         flush_traffic_to_disk 2>/dev/null
         # Prevent Docker from auto-restarting the container
-        docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
+        [ "$_for_good" = false ] || docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
         if docker stop --timeout 10 "$CONTAINER_NAME" 2>/dev/null; then
             traffic_tracking_teardown
             apply_firewall_rules speed_limit_clear 2>/dev/null || true
-            _note_stopped_on_purpose
+            [ "$_for_good" = false ] || _note_stopped_on_purpose
             log_success "Proxy stopped"
         else
             log_error "Failed to stop proxy"
             return 1
         fi
     else
-        _note_stopped_on_purpose
+        [ "$_for_good" = false ] || _note_stopped_on_purpose
         log_info "Proxy is not running"
     fi
     # Also stop secondary instances
@@ -13483,6 +13646,24 @@ _remove_unlisted_instances() {
         [ "${1:-}" = now ] || [ -z "$(find "$_cfg" -mmin -2 2>/dev/null)" ] || continue
         docker inspect "mtproxymax-${_port}" >/dev/null 2>&1 || rm -f "$_cfg"
     done
+}
+
+# For the regular check: an extra port is down while the proxy itself serves, for example
+# because a restart was killed half way. Then put everything back (also the speed limits).
+_repair_instances() {
+    local _i _lock _down=false
+    [ -s "$INSTANCES_FILE" ] && [ "$(proxy_state)" = running ] || return 0
+    # Taken: somebody starts, stops or removes instances right now
+    _take_file_lock "${INSTALL_DIR}/.start.lock" 0 || return 0
+    _lock="$_LOCK_FD"
+    load_instances
+    for _i in "${!INSTANCE_PORTS[@]}"; do
+        [ "${INSTANCE_ENABLED[$_i]}" = true ] &&
+            [ "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$_i]}" "${INSTANCE_PORTS[$_i]}")" = stopped ] || continue
+        _down=true
+    done
+    [ "$_down" = false ] || apply_host_state
+    _release_file_lock "$_lock"
 }
 
 _start_all_instances() {
@@ -13566,9 +13747,13 @@ restart_proxy_container() {
         log_error "The proxy was not restarted"
         return 3
     fi
-    stop_proxy_container 2>/dev/null || true
-    # stop left a note for the bot not to start the proxy again
+    _uninterrupted _restart_prepared
+}
+
+_restart_prepared() {
+    # An earlier stop left a note for the bot not to start the proxy again
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null || true
+    _stop_proxy restart 2>/dev/null || true
     run_proxy_container --prepared
 }
 
@@ -14451,6 +14636,21 @@ health_check() {
     # Can be on purpose, so it does not make the check fail
     _warn_normal_port_closed 2>&1
 
+    # Extra ports
+    local _i
+    load_instances
+    for _i in "${!INSTANCE_PORTS[@]}"; do
+        _port="${INSTANCE_PORTS[$_i]}"
+        [ "${INSTANCE_ENABLED[$_i]}" = true ] || continue
+        case "$(proxy_state "mtproxymax-${_port}" "$_port")" in
+            running)    echo -e "  Port ${_port}:     $(draw_status running 'Extra port, listening')"; continue ;;
+            starting)   echo -e "  Port ${_port}:     $(draw_status starting 'Extra port, starting')" ;;
+            restarting) echo -e "  Port ${_port}:     $(draw_status restarting 'Extra port, crash loop')" ;;
+            *)          echo -e "  Port ${_port}:     $(draw_status stopped 'Extra port, stopped')" ;;
+        esac
+        _bad=1
+    done
+
     # Metrics endpoint
     if curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT}/metrics" &>/dev/null; then
         echo -e "  Metrics:     $(draw_status running 'Responding')"
@@ -14946,9 +15146,16 @@ _repair_used_vouchers() {
     audit_log "voucher: marked as used: ${!_owner[*]}" || true
 }
 
+# Usage: voucher_redeem <code> [label] [--recreate]
+# --recreate is for an administrator on the command line: v1.4.1 could mark a code as used
+# without making the account. Only the administrator can tell that from an account that was
+# removed later, so a customer never gets a new account for a used code.
 voucher_redeem() {
-    local target="$1" label="${2:-}"
-    [ -z "$target" ] && { log_error "Usage: voucher redeem <code> [label]"; return 1; }
+    local target="$1" label="" recreate=false _arg
+    for _arg in "${@:2}"; do
+        if [ "$_arg" = --recreate ]; then recreate=true; elif [ -z "$label" ]; then label="$_arg"; fi
+    done
+    [ -z "$target" ] && { log_error "Usage: voucher redeem <code> [label] [--recreate]"; return 1; }
     load_vouchers
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
@@ -14971,6 +15178,7 @@ voucher_redeem() {
     fi
     local code quota days conns ips tier status created_at redeemed_by redeemed_at
     IFS='|' read -r code quota days conns ips tier status created_at redeemed_by redeemed_at <<< "$line"
+    if [ -z "$label" ] && [ "$recreate" = true ] && [ "${redeemed_by:--}" != - ]; then label="$redeemed_by"; fi
     [ -z "$label" ] && label="v_${code//MTP-/}"
     [[ "$label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] && [ ${#label} -le 32 ] || {
         exec 8>&-
@@ -14984,9 +15192,6 @@ voucher_redeem() {
 
     local recovery="false"
     if [ "$status" != "ACTIVE" ]; then
-        # v1.4.1 consumed the voucher before calling secret_add with an invalid
-        # argument list. Let the same account repair that interrupted redemption
-        # when its secret was never created; never transfer it to another label.
         if [ "$status" = "REDEEMED" ] && { [ -z "$redeemed_by" ] || [ "$redeemed_by" = "-" ]; } &&
            awk -F'|' -v l="$label" -v n="Voucher ${target}" '($1 "")==(l "") && $9==n {found=1} END {exit !found}' "$SECRETS_FILE" 2>/dev/null; then
             # Repair vouchers affected by the old dynamic-scope bug. Claiming is
@@ -15012,8 +15217,13 @@ voucher_redeem() {
                 exec 8>&-
                 log_success "Voucher '${target}' is already active for secret '${label}'"
                 return 0
-            else
+            elif [ "$recreate" = true ]; then
                 recovery="true"
+            else
+                exec 8>&-
+                log_error "Voucher '${target}' was used by '${label}', and that account does not exist any more. A used code does not make a new one."
+                log_info "Only if the customer never got the account: mtproxymax voucher redeem ${target} ${label} --recreate"
+                return 1
             fi
         else
             exec 8>&-
@@ -17923,7 +18133,7 @@ TELEGRAM_HDR
     # Free traffic hours must mean the same here and in the manager
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
     # So must the traffic of the extra instances, and a write must work completely or not at all
-    declare -f _write_file_checked _replace_files_checked _instance_metrics _engine_start_time \
+    declare -f _write_file_checked _replace_files_checked _finish_replacing _instance_metrics _engine_start_time \
         _read_instance_traffic _instance_snapshot_text >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
@@ -18706,6 +18916,7 @@ save_traffic() {
         exec 9>&-
         return 1
     fi
+    _finish_replacing "$_tdir"
     apply_pending_traffic_resets
     _save_traffic_locked || { exec 9>&-; return 1; }
     exec 9>&-  # Release lock
@@ -18739,6 +18950,7 @@ update_traffic() {
         exec 9>&-
         return 1
     fi
+    _finish_replacing "$_tdir"
     # Apply any CLI flush/reset before computing new deltas so they are not overwritten.
     apply_pending_traffic_resets
     # Fetch metrics once for both global and per-user stats
@@ -22202,6 +22414,10 @@ echo "$$" > "$PID_FILE"
 chmod 600 "$PID_FILE" 2>/dev/null || true
 mkdir -p "$(dirname "$OFFSET_FILE")"
 load_tg_settings
+# Under the lock: a save that was killed is finished first
+(
+    exec 9>"${INSTALL_DIR}/relay_stats/.traffic.lock" && _lock_fd 9 && _finish_replacing "${INSTALL_DIR}/relay_stats"
+) 2>/dev/null
 load_traffic
 
 # Register the client-side "/" command menu via the manager, which owns the
@@ -22598,21 +22814,15 @@ declare -a REPL_STATUS=()
 
 # Save replication.conf
 save_replication() {
+    local i _text
     mkdir -p "$INSTALL_DIR"
-    local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
-
-    {
-        echo "# MTProxyMax Replication Slaves — v${VERSION}"
-        echo "# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS"
-        echo "# DO NOT EDIT MANUALLY — use 'mtproxymax replication' commands"
-        local i
-        for i in "${!REPL_HOSTS[@]}"; do
-            echo "${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"
-        done
-    } > "$tmp"
-
-    chmod 600 "$tmp"
+    _text="# MTProxyMax Replication Slaves — v${VERSION}
+# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS
+# DO NOT EDIT MANUALLY — use 'mtproxymax replication' commands
+"
+    for i in "${!REPL_HOSTS[@]}"; do
+        _text+="${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"$'\n'
+    done
     # Serialise with sync-timer flock to prevent lost-update races with save_sync_status()
     # No 2>/dev/null here: `exec` with only redirections applies to the whole shell, so it
     # would silence stderr for the rest of the process — including the log_error below,
@@ -22620,11 +22830,14 @@ save_replication() {
     exec 201>"${INSTALL_DIR:-/opt/mtproxymax}/.mtproxymax-sync.lock" || true
     if ! _lock_fd 201; then
         log_error "Could not acquire lock for replication config"
-        rm -f "$tmp"
         exec 201>&-
         return 1
     fi
-    mv "$tmp" "$REPLICATION_FILE"
+    if ! _replace_file_checked "$REPLICATION_FILE" "$_text"; then
+        exec 201>&-
+        log_error "Could not write the list of slaves (is the disk full?). It was not changed."
+        return 1
+    fi
     exec 201>&- || true
 }
 
@@ -22898,7 +23111,8 @@ _has_web_section() {
 
 # Generate the self-contained sync daemon script
 replication_generate_sync_script() {
-    local script_path="${INSTALL_DIR}/mtproxymax-sync.sh"
+    # Written next to it and moved: the timer may be running the old one
+    local script_path="${INSTALL_DIR}/mtproxymax-sync.sh.new"
 
     cat > "$script_path" << SYNC_HDR_EOF
 #!/bin/bash
@@ -22909,6 +23123,8 @@ replication_generate_sync_script() {
 INSTALL_DIR="${INSTALL_DIR}"
 REPLICATED_FILES=(${_REPLICATED_FILES[*]})
 SYNC_HDR_EOF
+    # The list of slaves is written completely or not at all, as in the manager
+    declare -f _mktemp _write_file_checked _replace_file_checked >> "$script_path"
     cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
@@ -22973,18 +23189,15 @@ load_sync_replication() {
     done < "$REPLICATION_FILE"
 }
 
+# Returns 1, with the old list untouched, when the disk is full
 save_sync_status() {
-    local tmp; tmp=$(mktemp "${INSTALL_DIR}/.mtproxymax-sync.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$tmp"
-    {
-        echo "# MTProxyMax Replication Slaves"
-        echo "# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS"
-        local i
-        for i in "${!REPL_HOSTS[@]}"; do
-            echo "${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"
-        done
-    } > "$tmp"
-    mv "$tmp" "$REPLICATION_FILE"
+    local i _text="# MTProxyMax Replication Slaves
+# Format: HOST|PORT|LABEL|ENABLED|LAST_SYNC|STATUS
+"
+    for i in "${!REPL_HOSTS[@]}"; do
+        _text+="${REPL_HOSTS[$i]}|${REPL_PORTS[$i]}|${REPL_LABELS[$i]}|${REPL_ENABLED[$i]}|${REPL_LAST_SYNC[$i]}|${REPL_STATUS[$i]}"$'\n'
+    done
+    _replace_file_checked "$REPLICATION_FILE" "$_text"
 }
 
 log_sync() {
@@ -23158,7 +23371,7 @@ main() {
         fi
     done
 
-    save_sync_status
+    save_sync_status || log_sync "ERROR: could not save the result of this sync (is the disk full?)"
     log_sync "=== Sync done (exit ${overall}) ==="
     exit $overall
 }
@@ -23166,13 +23379,18 @@ main() {
 main
 SYNC_SCRIPT_EOF
 
-    chmod 750 "$script_path"
-    log_success "Sync script generated: ${script_path}"
+    if [ "$(tail -n 1 "$script_path" 2>/dev/null)" != main ] || ! chmod 750 "$script_path" ||
+       ! mv -f "$script_path" "${script_path%.new}"; then
+        rm -f "$script_path"
+        log_error "Could not write ${script_path%.new} (is the disk full?)"
+        return 1
+    fi
+    log_success "Sync script generated: ${script_path%.new}"
 }
 
 # Setup systemd service + timer (or cron fallback for OpenRC/non-systemd)
 setup_replication_service() {
-    replication_generate_sync_script
+    replication_generate_sync_script || return 1
 
     if ! command -v systemctl &>/dev/null; then
         if [ -d /etc/cron.d ] || mkdir -p /etc/cron.d 2>/dev/null; then
@@ -23450,7 +23668,7 @@ replication_setup_wizard() {
 
     REPLICATION_ENABLED="true"
     save_settings
-    setup_replication_service
+    setup_replication_service || log_warn "The automatic sync is not running yet (see above)"
 
     echo ""
     log_success "Replication configured!"
@@ -24465,8 +24683,9 @@ instance_remove() {
     done
     [ "$idx" = "-1" ] && { log_error "No instance on port ${port}"; return 1; }
 
-    # Stop and remove container
-    local cname="mtproxymax-${port}"
+    # Stop and remove container. The lock keeps the regular check from starting it again.
+    local cname="mtproxymax-${port}" _lock=""
+    if _take_file_lock "${INSTALL_DIR}/.start.lock"; then _lock="$_LOCK_FD"; fi
     _flush_before_change
     docker stop "$cname" &>/dev/null || true
     docker rm -f "$cname" &>/dev/null || true
@@ -24487,7 +24706,8 @@ instance_remove() {
     INSTANCE_METRICS_PORTS=("${new_mports[@]}")
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
-    save_instances || return 1
+    save_instances || { _release_file_lock "$_lock"; return 1; }
+    _release_file_lock "$_lock"
     # The firewall functions first delete their rules for every port
     apply_firewall_rules 2>/dev/null || true
     apply_firewall_rules geoblock_reapply_all || true
@@ -24903,7 +25123,7 @@ show_cli_help() {
     echo -e "    ${GREEN}voucher create${NC} <cnt> <qta> <dys> Generate batch voucher codes"
     echo -e "    ${GREEN}voucher list${NC} [active|all]      List vouchers and redemption status"
     echo -e "    ${GREEN}voucher revoke${NC} <code>          Revoke a voucher code"
-    echo -e "    ${GREEN}voucher redeem${NC} <code> [lbl]    Redeem voucher code locally"
+    echo -e "    ${GREEN}voucher redeem${NC} <code> [lbl]    Redeem voucher code locally (--recreate: a used code whose account was never made)"
     echo -e "    ${GREEN}admin add${NC} <chat_id> <role> [lbl] Add role-based Telegram admin (superadmin/reseller)"
     echo -e "    ${GREEN}admin remove${NC} <chat_id>         Remove Telegram admin"
     echo -e "    ${GREEN}admin list${NC}                     List role-based Telegram admins"
@@ -25875,7 +26095,9 @@ cli_main() {
             secret_check_quota_resets 2>/dev/null || true
             secret_check_auto_rotate 2>/dev/null || true
             secret_enforce_limits >/dev/null 2>&1 || true
+            _publish_users_if_changed >/dev/null 2>&1 || true
             _engine_quota_refresh >/dev/null 2>&1 || true
+            _repair_instances >/dev/null 2>&1 || true
             daily_report_if_due >/dev/null 2>&1 || true
             [ "${TLS_PAD_ENABLED:-false}" = "true" ] || sync_domain_cert_len "false" "true" 2>/dev/null || true
             load_cloud_backup_config 2>/dev/null || true
@@ -26680,7 +26902,7 @@ cli_main() {
                     fi
                     REPLICATION_ENABLED="true"
                     save_settings
-                    setup_replication_service
+                    setup_replication_service || return 1
                     log_success "Replication enabled"
                     ;;
                 disable)
@@ -26816,8 +27038,8 @@ cli_main() {
                     ;;
                 redeem)
                     check_root
-                    [ -z "$1" ] && { log_error "Usage: mtproxymax voucher redeem <code> [label]"; return 1; }
-                    voucher_redeem "$1" "${2:-}"
+                    [ -z "$1" ] && { log_error "Usage: mtproxymax voucher redeem <code> [label] [--recreate]"; return 1; }
+                    voucher_redeem "$@"
                     ;;
                 *) log_error "Usage: mtproxymax voucher [create|list|revoke|redeem]"; return 1 ;;
             esac
@@ -31080,8 +31302,7 @@ show_replication_menu() {
                     fi
                     REPLICATION_ENABLED="true"
                     save_settings
-                    setup_replication_service
-                    log_success "Replication enabled"
+                    ! setup_replication_service || log_success "Replication enabled"
                 fi
                 press_any_key
                 ;;
@@ -31092,7 +31313,7 @@ show_replication_menu() {
                 if [[ "$new_interval" =~ ^[0-9]+$ ]] && [ "$new_interval" -ge 10 ]; then
                     REPLICATION_SYNC_INTERVAL="$new_interval"
                     save_settings
-                    [ "$REPLICATION_ENABLED" = "true" ] && setup_replication_service
+                    [ "$REPLICATION_ENABLED" != "true" ] || setup_replication_service || { press_any_key; continue; }
                     log_success "Interval set to ${new_interval}s"
                 else
                     log_error "Invalid interval (must be >= 10)"
