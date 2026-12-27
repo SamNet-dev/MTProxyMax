@@ -18872,8 +18872,13 @@ _last_enforcement=$(( $(date +%s) - 150 ))
 # near-empty bucket for the seconds since the process started.
 _last_hist_sample=$(date +%s)
 _last_hist_prune=$(date +%s)
+# Seeded with the saved counters, or every restart would log all traffic again
 declare -A _prev_log_in=()
 declare -A _prev_log_out=()
+for label in "${!_cum_user_in[@]}"; do
+    _prev_log_in["$label"]=${_cum_user_in["$label"]:-0}
+    _prev_log_out["$label"]=${_cum_user_out["$label"]:-0}
+done
 
 while true; do
     load_tg_settings
@@ -18930,6 +18935,9 @@ while true; do
 
         # Periodic tasks: monthly quota reset, auto-rotate, backup autoclean
         "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null || true
+        # The sweep may have set counters to zero. Take that over before the quota check,
+        # which would otherwise use the old totals and turn the user off again.
+        [ ! -s "${INSTALL_DIR}/relay_stats/.traffic_reset_pending" ] || save_traffic
 
         # Quota enforcement (auto-disable secrets that exceeded quota)
         _quota_file="${INSTALL_DIR}/relay_stats/.quota_alerts_sent"
@@ -18959,28 +18967,37 @@ while true; do
 
         # Secret expiry warnings
         if [ "$TELEGRAM_ENABLED" = "true" ] && [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
+            # One alert each at 7 days, 3 days and 24 hours before the end, and one after
+            # it. A sent alert is remembered as "<label>:<step>:<expiry date>" until the
+            # date changes or the secret is removed.
             _expiry_file="${INSTALL_DIR}/relay_stats/.expiry_alerts_sent"
-            _today=$(date -u +%Y-%m-%d)
+            _expiry_sent="" _expiry_ok=true
             [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
                 [ -z "$label" ] && continue
                 [ "$_ex" = "0" ] || [ -z "$_ex" ] && continue
                 exp_e=$(_iso_to_epoch "${_ex}") && [ "$exp_e" -gt 0 ] 2>/dev/null || continue
-                days_left=$(( (exp_e - _now) / 86400 ))
-                if [ "$days_left" -le 3 ] && [ "$days_left" -ge 0 ]; then
-                    if ! grep -q "^${label}:${_today}$" "$_expiry_file" 2>/dev/null; then
-                        tg_send "⚠️ *Expiry Warning*\n\nSecret *$(_esc "$label")* expires in *${days_left} day(s)* (${_ex})"
-                        echo "${label}:${_today}" >> "$_expiry_file"
-                    fi
-                elif [ "$days_left" -lt 0 ]; then
-                    if ! grep -q "^${label}:expired:${_today}$" "$_expiry_file" 2>/dev/null; then
-                        tg_send "🔴 *Secret Expired*\n\nSecret *$(_esc "$label")* expired on ${_ex}"
-                        echo "${label}:expired:${_today}" >> "$_expiry_file"
-                    fi
+                _left=$(( exp_e - _now ))
+                if [ "$_left" -le 0 ]; then _step=expired
+                elif [ "$_left" -le 86400 ]; then _step=1d
+                elif [ "$_left" -le 259200 ]; then _step=3d
+                elif [ "$_left" -le 604800 ]; then _step=7d
+                else continue; fi
+                _key="${label}:${_step}:${_ex}"
+                # Long over (for example before the bot was set up): no news
+                if [ "$_left" -ge -172800 ] && ! grep -qxF -- "$_key" "$_expiry_file" 2>/dev/null; then
+                    case "$_step" in
+                        expired) _text="🔴 *Secret Expired*\n\nSecret *${label}* expired on ${_ex}" ;;
+                        1d) _text="⚠️ *Expiry Warning*\n\nSecret *${label}* expires in *less than 24 hours* (${_ex})" ;;
+                        *) _text="⚠️ *Expiry Warning*\n\nSecret *${label}* expires in *$(( (_left + 86399) / 86400 )) day(s)* (${_ex})" ;;
+                    esac
+                    # After one failure the rest waits for the next round, or many alerts
+                    # would hold up the loop for as long as Telegram is unreachable
+                    [ "$_expiry_ok" = true ] && tg_send "$_text" || { _expiry_ok=false; continue; }
                 fi
+                _expiry_sent+="${_key}"$'\n'
             done < "$SECRETS_FILE"
-            [ -f "$_expiry_file" ] && grep -q ":${_today}" "$_expiry_file" 2>/dev/null && \
-                grep ":${_today}" "$_expiry_file" > "${_expiry_file}.tmp" 2>/dev/null && \
+            printf '%s' "$_expiry_sent" > "${_expiry_file}.tmp" 2>/dev/null && \
                 mv "${_expiry_file}.tmp" "$_expiry_file" 2>/dev/null || true
         fi
     fi
