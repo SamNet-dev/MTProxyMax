@@ -11990,7 +11990,9 @@ check_update_sha_bg() {
     } &
 }
 
+# --yes installs without a question (the bot has already asked). --check only looks.
 self_update() {
+    local _mode="${1:-}"
     # Prevent concurrent updates
     if command -v flock &>/dev/null; then
         local _lfd
@@ -12054,8 +12056,14 @@ self_update() {
             fi
         else
             log_info "Update found: v${_new_ver:-?} (installed: v${VERSION})"
-            echo -en "  ${BOLD}Update now? [y/N]:${NC} "
-            local _confirm; read -r _confirm
+            local _confirm=y
+            if [ "$_mode" = --check ]; then
+                rm -f "$_tmp"
+                return 0
+            elif [ "$_mode" != --yes ]; then
+                echo -en "  ${BOLD}Update now? [y/N]:${NC} "
+                read -r _confirm
+            fi
             if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
                 log_info "Skipped"
                 rm -f "$_tmp"
@@ -12090,8 +12098,13 @@ self_update() {
         return 1
     fi
 
+    [ "$_mode" != --check ] || return 0
+
     # This process still runs the old code, so the new script finishes the update
-    if [ "$_script_updated" = true ]; then
+    if _started_by_background_service; then
+        # A restart would stop this update and the answer of the bot. It restarts itself.
+        [ "$_script_updated" != true ] || log_info "The bot restarts with the new version in a moment"
+    elif [ "$_script_updated" = true ]; then
         "${INSTALL_DIR}/mtproxymax" post-update </dev/null >/dev/null 2>&1 || true
         if telegram_service_running; then
             log_success "Background service updated"
@@ -20815,7 +20828,7 @@ show_cli_help() {
     echo -e "  ${BOLD}System:${NC}"
     echo -e "    ${GREEN}install${NC}                 Run installation wizard"
     echo -e "    ${GREEN}menu${NC}                    Open interactive menu"
-    echo -e "    ${GREEN}update${NC}                  Check for updates"
+    echo -e "    ${GREEN}update${NC} [--check|--yes]    Check for updates (--check: only look, --yes: do not ask)"
     echo -e "    ${GREEN}uninstall${NC}               Remove MTProxyMax"
     echo -e "    ${GREEN}version${NC}                 Show version"
     echo -e "    ${GREEN}help${NC}                    Show this help"
@@ -22665,7 +22678,7 @@ cli_main() {
         update)
             check_root
             load_settings
-            self_update
+            self_update "${1:-}"
             ;;
 
         rebuild)
