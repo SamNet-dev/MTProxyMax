@@ -92,7 +92,8 @@ curl() {
         *:once) rm -f "$T/mode"; echo '{"ok":false,"error_code":429,"parameters":{"retry_after":7}}'; return ;;
         *:same) echo '{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: x"}'; return ;;
     esac
-    if [ "$(printf '%s' "$text" | wc -m)" -gt 4096 ] || { [ -n "$md" ] && ! md_ok "$text"; }; then
+    # Characters, in every locale: all bytes but the continuation bytes of UTF-8
+    if [ "$(printf '%s' "$text" | LC_ALL=C tr -d '\200-\277' | wc -c)" -gt 4096 ] || { [ -n "$md" ] && ! md_ok "$text"; }; then
         printf '%s\n' "$text" >> "$T/refused"
         echo '{"ok":false,"error_code":400,"description":"Bad Request: cannot parse entities"}'
     else
