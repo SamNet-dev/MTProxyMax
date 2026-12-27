@@ -12390,7 +12390,11 @@ admin_add() {
     local tg_id="$1" role="${2:-reseller}" label="${3:-Admin}"
     [ -z "$tg_id" ] && { log_error "Usage: admin add <telegram_id> [superadmin|reseller] [label]"; return 1; }
     [[ "$tg_id" =~ ^-?[0-9]+$ ]] || { log_error "Invalid Telegram ID"; return 1; }
-    case "$role" in superadmin|reseller) ;; *) role="reseller" ;; esac
+    case "$role" in
+        superadmin|reseller) ;;
+        *) log_error "Unknown role '${role}' — use superadmin or reseller"; return 1 ;;
+    esac
+    label="${label//[|$'\n\r']/ }"
     load_admins
     if grep -q "^${tg_id}|" "$ADMINS_FILE" 2>/dev/null; then
         awk -F'|' -v i="$tg_id" -v r="$role" -v l="$label" 'BEGIN{OFS="|"} $1==i{$2=r; if(l!="" && l!="Admin") $3=l} {print}' "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
@@ -12400,6 +12404,14 @@ admin_add() {
     log_success "Admin ${tg_id} registered as '${role}' (${label})"
     # Keep the new admin's Telegram command menu in step with their role.
     telegram_sync_commands &>/dev/null || true
+}
+
+# Role of a Telegram id: superadmin, reseller or none
+_check_tg_role() {
+    local role=""
+    [ "$1" != "${TELEGRAM_CHAT_ID:-}" ] || role="superadmin"
+    [ -n "$role" ] || role=$(awk -F'|' -v i="$1" '$1==i {print $2; exit}' "$ADMINS_FILE" 2>/dev/null) || true
+    echo "${role:-none}"
 }
 
 admin_remove() {
@@ -20819,7 +20831,7 @@ show_cli_help() {
     echo -e "    ${GREEN}voucher list${NC} [active|all]      List vouchers and redemption status"
     echo -e "    ${GREEN}voucher revoke${NC} <code>          Revoke a voucher code"
     echo -e "    ${GREEN}voucher redeem${NC} <code> [lbl]    Redeem voucher code locally"
-    echo -e "    ${GREEN}admin add${NC} <chat_id> <role>     Add role-based Telegram admin (superadmin/reseller)"
+    echo -e "    ${GREEN}admin add${NC} <chat_id> <role> [lbl] Add role-based Telegram admin (superadmin/reseller)"
     echo -e "    ${GREEN}admin remove${NC} <chat_id>         Remove Telegram admin"
     echo -e "    ${GREEN}admin list${NC}                     List role-based Telegram admins"
     echo -e "    ${GREEN}portal${NC} [enable|disable|port|generate|serve|stop|status] Manage Self-Service HTML Dashboard"
@@ -22786,8 +22798,8 @@ cli_main() {
             case "$subcmd" in
                 add)
                     check_root
-                    [ -z "$1" ] || [ -z "$2" ] && { log_error "Usage: mtproxymax admin add <tg_chat_id> <role>"; return 1; }
-                    admin_add "$1" "$2"
+                    [ -z "$1" ] || [ -z "$2" ] && { log_error "Usage: mtproxymax admin add <tg_chat_id> <superadmin|reseller> [label]"; return 1; }
+                    admin_add "$1" "$2" "${*:3}"
                     ;;
                 remove|rm)
                     check_root
@@ -22798,9 +22810,10 @@ cli_main() {
                     admin_list
                     ;;
                 checkrole)
+                    [[ "${1:-}" =~ ^-?[0-9]+$ ]] || { log_error "Usage: mtproxymax admin checkrole <tg_chat_id>"; return 1; }
                     _check_tg_role "$1"
                     ;;
-                *) log_error "Usage: mtproxymax admin [add|remove|list]"; return 1 ;;
+                *) log_error "Usage: mtproxymax admin [add|remove|list|checkrole]"; return 1 ;;
             esac
             ;;
 
