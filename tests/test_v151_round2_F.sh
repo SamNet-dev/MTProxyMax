@@ -231,7 +231,8 @@ check "keys and links are hidden in shown text" "key <hidden> <link hidden> end"
 
 quiet secret_set_limits alice "" "" "" 2099-01-01
 quiet secret_add bob; quiet secret_toggle bob disable
-quiet cli_main secret bulk-extend 40; set +e
+OUT=$(cli secret bulk-extend 40); load_secrets
+check "bulk-extend names the users that stay off" yes "$(echo "$OUT" | has 'Still off.*: bob')"
 check "bulk-extend adds whole days" 2099-02-10 "$(row alice 8 | cut -dT -f1)"
 
 quiet voucher_create 1 10G 30
