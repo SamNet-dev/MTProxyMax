@@ -47,6 +47,7 @@ DOCKER_IMAGE_BASE="mtproxymax-telemt"
 TELEMT_MIN_VERSION="3.5.17"
 TELEMT_COMMIT="66708d2"  # Pinned: v3.5.17 (66708d2) — API capabilities/schema discovery, dry-run validation, scoped DNS overrides (#970)
 GITHUB_REPO="SamNet-dev/MTProxyMax"
+_SCRIPT_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/main/mtproxymax.sh"
 REGISTRY_IMAGE="ghcr.io/samnet-dev/mtproxymax-telemt"
 
 # Bash version check
@@ -5478,6 +5479,8 @@ migrate_import() {
 
     rm -rf "$tmp"
     _activate_restored_state || return 1
+    # The settings say which kernel tuning is on; the files for it are not in the archive
+    _host_tuning on
     log_success "Imported ${_RESTORED_COUNT} file(s) from ${file}"
 }
 
@@ -9333,49 +9336,143 @@ run_cert_check() {
     echo -e "  └────────────────────────────────────────────────────────┘\n"
 }
 
+# Settings that belong to one server. A clone never takes them over.
+_CLONE_SKIP_KEYS=" CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 REPLICATION_ENABLED REPLICATION_ROLE
+ REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER REPLICATION_DELETE_EXTRA
+ REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG
+ TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND "
+# Settings that give access to an account
+_CLONE_SECRET_KEYS=" TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DDNS_CF_TOKEN DDNS_CF_ZONE_ID DDNS_RECORD_NAME "
+
 run_clone_link() {
+    local _with_passwords=false
+    case "${1:-}" in
+        "") ;;
+        --with-passwords) _with_passwords=true ;;
+        *) log_error "Usage: mtproxymax clone-link [--with-passwords]"; return 1 ;;
+    esac
     check_root
     load_settings
+    load_upstreams
     echo -e "\n  📋 ${BOLD}One-Line VPS Server Cloner & Replication Bundle${NC}\n"
     log_info "Bundling settings, upstreams, tuning profiles, and ad-tags..."
-    local files=()
-    for f in settings.conf upstreams.conf tunings.conf templates.conf; do
-        [ -f "${INSTALL_DIR}/$f" ] && files+=("$f")
+    local tmp k i f bundle_b64 _ups="" _left_out=""
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    _TEMP_FILES+=("$tmp")
+
+    {
+        for k in "${_SETTINGS_KEYS[@]}"; do
+            [[ "${_CLONE_SKIP_KEYS//$'\n'/ }" != *" $k "* ]] || continue
+            [ "$_with_passwords" = true ] || [[ "$_CLONE_SECRET_KEYS" != *" $k "* ]] || continue
+            printf "%s='%s'\n" "$k" "${!k-}"
+        done
+    } > "${tmp}/settings.conf"
+    for i in "${!UPSTREAM_NAMES[@]}"; do
+        if [ "$_with_passwords" = false ] && [ -n "${UPSTREAM_USERS[$i]}${UPSTREAM_PASSES[$i]}" ]; then
+            _left_out+="${_left_out:+, }${UPSTREAM_NAMES[$i]}"
+            continue
+        fi
+        # Without the network interface: it is the name or address of one on this server
+        _ups+="${UPSTREAM_NAMES[$i]}|${UPSTREAM_TYPES[$i]}|${UPSTREAM_ADDRS[$i]}|${UPSTREAM_USERS[$i]}|${UPSTREAM_PASSES[$i]}|${UPSTREAM_WEIGHTS[$i]}||${UPSTREAM_ENABLED[$i]}"$'\n'
     done
-    if [ ${#files[@]} -eq 0 ]; then
-        log_error "No configuration files found in ${INSTALL_DIR}."
-        return 1
-    fi
-    local bundle_b64
-    bundle_b64=$(tar czf - -C "$INSTALL_DIR" "${files[@]}" 2>/dev/null | base64 | tr -d '\r\n')
+    [ -z "$_ups" ] || printf '%s' "$_ups" > "${tmp}/upstreams.conf"
+    for f in tunings.conf templates.conf; do
+        [ ! -f "${INSTALL_DIR}/$f" ] || cp "${INSTALL_DIR}/$f" "$tmp/" || { rm -rf "$tmp"; return 1; }
+    done
+
+    bundle_b64=$(tar czf - -C "$tmp" . 2>/dev/null | base64 | tr -d '\r\n')
+    rm -rf "$tmp"
     if [ -z "$bundle_b64" ]; then
         log_error "Failed to encode configuration bundle."
         return 1
     fi
-    echo -e "  Copy and run this exact line on any fresh target Linux VPS to instantly mirror settings:"
-    echo -e "  ${CYAN}${BOLD}mtproxymax bootstrap ${bundle_b64}${NC}\n"
+    echo -e "  Run this line ${BOLD}as root${NC} on the new server. It installs MTProxyMax with the same settings:"
+    echo -e "  ${CYAN}${BOLD}f=\$(mktemp) && curl -fsSL ${_SCRIPT_URL} -o \"\$f\" && bash \"\$f\" bootstrap ${bundle_b64}${NC}\n"
+    echo -e "  ${DIM}Where MTProxyMax is installed already: mtproxymax bootstrap <the text after 'bootstrap'>${NC}"
+    echo -e "  ${DIM}Not included: users (the new server gets its own; to move users: mtproxymax migrate export),${NC}"
+    echo -e "  ${DIM}the server address, bans, replication, and the Telegram bot, DDNS, portal and WebUI switches.${NC}"
+    if [ "$_with_passwords" = true ]; then
+        echo ""
+        log_warn "THIS LINE CONTAINS YOUR PASSWORDS: bot token, Cloudflare token and upstream logins, if you use them."
+        log_warn "Base64 is not encryption: whoever sees the line can read them. Do not post or e-mail it."
+        log_warn "It also stays in the shell history of the new server. Delete it there after use: history -c"
+    else
+        [ -z "$_left_out" ] || log_warn "Left out because they have a login: upstream ${_left_out}. Add them on the new server."
+        echo -e "  ${DIM}Passwords and tokens are left out. To include them: mtproxymax clone-link --with-passwords${NC}"
+    fi
+    echo ""
 }
 
 run_bootstrap() {
     check_root
-    local bundle_b64="$*"
+    local bundle_b64="$*" tmp f k _fresh=false _old_domain _old_token _names
     bundle_b64=$(echo "$bundle_b64" | tr -d ' \r\n')
     if [ -z "$bundle_b64" ]; then
         log_error "Usage: mtproxymax bootstrap <base64_payload>"
         return 1
     fi
     echo -e "\n  📦 ${BOLD}Bootstrapping Server Configuration from Bundle...${NC}"
-    mkdir -p "$INSTALL_DIR"
-    if (echo "$bundle_b64" | base64 -d 2>/dev/null || echo "$bundle_b64" | base64 --decode 2>/dev/null || echo "$bundle_b64" | base64 -D 2>/dev/null) | tar xzf - -C "$INSTALL_DIR" 2>/dev/null; then
-        log_success "Configuration files extracted successfully!"
-        if is_proxy_running; then
-            log_info "Reloading proxy engine configuration..."
-            reload_proxy_config
-        fi
-    else
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    _TEMP_FILES+=("$tmp")
+    if ! (echo "$bundle_b64" | base64 -d 2>/dev/null || echo "$bundle_b64" | base64 --decode 2>/dev/null || echo "$bundle_b64" | base64 -D 2>/dev/null) > "${tmp}/bundle" ||
+       ! _names=$(tar tzf "${tmp}/bundle" 2>/dev/null) || [ -z "$_names" ]; then
         log_error "Invalid or corrupted Base64 bootstrap payload."
         return 1
     fi
+    while IFS= read -r f; do
+        case "${f#./}" in "" | settings.conf | upstreams.conf | tunings.conf | templates.conf) ;;
+            *) log_error "This is not a clone-link bundle"; return 1 ;;
+        esac
+    done <<< "$_names"
+    mkdir "${tmp}/files" && tar xzf "${tmp}/bundle" -C "${tmp}/files" 2>/dev/null &&
+        [ -z "$(find "${tmp}/files" ! -type f ! -type d)" ] || { log_error "Invalid or corrupted Base64 bootstrap payload."; return 1; }
+
+    [ -f "${INSTALL_DIR}/mtproxymax" ] && [ -f "$SETTINGS_FILE" ] || _fresh=true
+    if [ "$_fresh" = true ]; then
+        log_info "MTProxyMax is not installed here yet, installing it..."
+        check_dependencies
+        install_docker || return 1
+        wait_for_docker || return 1
+    fi
+
+    # The settings of the bundle on top of what this server has
+    load_settings
+    load_secrets
+    _old_domain="$PROXY_DOMAIN" _old_token="${TELEGRAM_BOT_TOKEN}${DDNS_CF_TOKEN}"
+    if [ -f "${tmp}/files/settings.conf" ]; then
+        SETTINGS_FILE="${tmp}/files/settings.conf" _read_settings_file || return 1
+        for k in "${!_SETTINGS_FILE_NOW[@]}"; do
+            [[ "${_CLONE_SKIP_KEYS//$'\n'/ }" != *" $k "* ]] || continue
+            [ -z "$_old_token" ] || [[ "$_CLONE_SECRET_KEYS" != *" $k "* ]] || continue
+            printf -v "$k" '%s' "${_SETTINGS_FILE_NOW[$k]}"
+        done
+        _normalise_settings
+        rm -f "${tmp}/files/settings.conf"
+    fi
+    _check_proxy_port "$PROXY_PORT" || {
+        log_error "The bundle needs port ${PROXY_PORT}. Nothing was changed. Free the port and run the line again."
+        return 1
+    }
+
+    _safety_backup bootstrap || return 1
+    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" && chmod 700 "$INSTALL_DIR" "$CONFIG_DIR" || return 1
+    _install_state_files "${tmp}/files" && save_settings --replace || return 1
+    rm -rf "$tmp"
+    log_success "Settings of the bundle are saved"
+    _host_tuning on
+
+    if [ "$_fresh" = true ]; then
+        load_upstreams
+        _install_program_files && _finish_install || return 1
+        show_install_summary
+    else
+        _activate_restored_state || return 1
+        log_success "This server now has the settings of the bundle. Its users were kept."
+        [ "$PROXY_DOMAIN" = "$_old_domain" ] ||
+            log_warn "The FakeTLS domain changed to ${PROXY_DOMAIN}, so users need new links: mtproxymax secret link"
+    fi
+    [ -z "$TELEGRAM_BOT_TOKEN" ] || [ "$TELEGRAM_ENABLED" = true ] ||
+        log_info "The Telegram bot is off here. One bot token works on one server only; set it up with: mtproxymax telegram setup"
 }
 
 run_heal() {
@@ -19909,6 +20006,57 @@ replication_promote() {
 
 # ── Section 15: Installation Wizard ──────────────────────────
 
+# Copy this script to its place, and make the command
+_install_program_files() {
+    local _src="${BASH_SOURCE[0]}" _dst="${INSTALL_DIR}/mtproxymax" _tmp
+    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR" && chmod 700 "$CONFIG_DIR" "$INSTALL_DIR" || return 1
+    if [ ! "$_src" -ef "$_dst" ]; then
+        [ -f "$_src" ] || {
+            log_error "The script must be a file to install it. Run: curl -fsSL ${_SCRIPT_URL} -o mtproxymax.sh && bash mtproxymax.sh install"
+            return 1
+        }
+        # Swapped in one step: the background service can be running the old one
+        _tmp=$(_mktemp "$INSTALL_DIR") && cat "$_src" > "$_tmp" && cmp -s "$_src" "$_tmp" &&
+            chmod 755 "$_tmp" && mv -f "$_tmp" "$_dst" || {
+                rm -f "$_tmp"; log_error "Could not write ${_dst} (is the disk full?)"; return 1; }
+    fi
+    chmod +x "$_dst"
+    ln -sf "$_dst" /usr/local/bin/mtproxymax
+}
+
+# Last steps of every installation: engine, autostart and background service. Returns 1,
+# with an explanation, when the proxy does not serve.
+_finish_install() {
+    local _rc=0
+    echo ""
+    draw_header "STARTING PROXY"
+    echo ""
+    if is_proxy_running; then
+        restart_proxy_container || _rc=$?
+    else
+        run_proxy_container || _rc=$?
+    fi
+
+    setup_autostart || true
+    ensure_background_service ||
+        log_warn "The background service is not running: quotas, expiry dates and traffic counting do not work"
+    [ "$_rc" -ne 0 ] || return 0
+
+    echo ""
+    if [ "$_rc" -eq 2 ]; then
+        log_warn "INSTALLED, but the proxy has not opened port ${PROXY_PORT} yet, so nobody can connect"
+        echo -e "  ${DIM}Check again in a minute:      mtproxymax status${NC}"
+    else
+        log_error "INSTALLATION NOT COMPLETE: the proxy does not run, so there are no links yet"
+        echo -e "  ${DIM}The message above says why. The program and your settings are in ${INSTALL_DIR}.${NC}"
+        echo -e "  ${DIM}Use another port:             mtproxymax port <number>${NC}"
+        echo -e "  ${DIM}Then start the proxy:         mtproxymax start${NC}"
+    fi
+    echo -e "  ${DIM}Show the links when it runs:  mtproxymax secret link${NC}"
+    echo ""
+    return 1
+}
+
 run_installer() {
     set +eo pipefail
     show_banner
@@ -19918,6 +20066,8 @@ run_installer() {
     echo ""
 
     check_root "$@"
+
+    local _existing=""
 
     # Check if already installed
     if [ -f "${INSTALL_DIR}/mtproxymax" ]; then
@@ -19938,6 +20088,33 @@ run_installer() {
         esac
     fi
 
+    # Users and settings can also be left from an installation that did not finish
+    if [ -f "$SETTINGS_FILE" ] || [ -f "$SECRETS_FILE" ]; then
+        local _users
+        _users=$(grep -Evc '^[[:space:]]*(#|$)' "$SECRETS_FILE" 2>/dev/null) || _users=0
+        echo ""
+        echo -e "  ${BOLD}This server already has ${_users} user(s) and saved settings.${NC}"
+        echo ""
+        echo -e "  ${DIM}[1]${NC} Keep users and settings ${DIM}(recommended, all links keep working)${NC}"
+        echo -e "  ${DIM}[2]${NC} Delete everything and set up from scratch"
+        echo -e "  ${DIM}[0]${NC} Exit"
+        case "$(read_choice "Choice" "1")" in
+            1) _existing=keep ;;
+            2)
+                echo ""
+                echo -e "  ${RED}${BOLD}All ${_users} user(s), their keys and limits, and all settings will be deleted.${NC}"
+                echo -e "  ${RED}Every link you gave out stops working.${NC}"
+                echo -en "  ${BOLD}Type 'delete' to confirm:${NC} "
+                local _confirm=""
+                read -r _confirm
+                [ "$_confirm" = delete ] || { log_info "Cancelled. Nothing was changed."; return 0; }
+                _existing=wipe
+                ;;
+            *) exit 0 ;;
+        esac
+        _safety_backup reinstall || exit 1
+    fi
+
     draw_header "INSTALLATION"
     echo ""
 
@@ -19948,22 +20125,31 @@ run_installer() {
     install_docker || exit 1
     wait_for_docker || exit 1
 
+    if [ "$_existing" = keep ]; then
+        load_settings && load_secrets || exit 1
+        _install_program_files || exit 1
+        _finish_install || exit 1
+        show_install_summary
+        _installer_open_menu
+        return
+    fi
+
     echo ""
     draw_header "PROXY CONFIGURATION"
     echo ""
 
     # Port
     echo -e "  ${BOLD}Proxy port${NC} ${DIM}(default: 443)${NC}"
-    echo -en "  ${DIM}Enter port [443]:${NC} "
-    local port_input
-    read -r port_input
-    if [ -n "$port_input" ]; then
-        if validate_port "$port_input"; then
-            PROXY_PORT="$port_input"
-        else
-            log_warn "Invalid port, using default (443)"
-        fi
-    fi
+    local port_input _eof=false
+    while :; do
+        echo -en "  ${DIM}Enter port [443]:${NC} "
+        read -r port_input || _eof=true
+        port_input="${port_input:-443}"
+        _check_proxy_port "$port_input" && break
+        [ "$_eof" = false ] || { log_error "Installation stopped: no free port was given"; exit 1; }
+        echo -e "  ${DIM}Choose another port, or stop that program and enter the port again.${NC}"
+    done
+    PROXY_PORT="$port_input"
 
     # Custom IP
     echo ""
@@ -20109,6 +20295,11 @@ run_installer() {
     SECRETS_AD_TAGS=("")
 
     # Save everything
+    if [ "$_existing" = wipe ]; then
+        # The engine first: without it the old installation is better than none
+        build_telemt_image || { log_error "Installation stopped. Nothing was deleted."; exit 1; }
+        _wipe_installation
+    fi
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR"
     chmod 700 "$CONFIG_DIR" "$INSTALL_DIR"
     save_settings --replace && save_secrets --replace || {
@@ -20116,34 +20307,8 @@ run_installer() {
         exit 1
     }
 
-    # Copy script to install dir (guard against overwriting itself)
-    local script_source="${BASH_SOURCE[0]}"
-    if [ -f "$script_source" ]; then
-        local _src_real _dst_real
-        _src_real=$(readlink -f "$script_source" 2>/dev/null || echo "$script_source")
-        _dst_real=$(readlink -f "${INSTALL_DIR}/mtproxymax" 2>/dev/null || echo "${INSTALL_DIR}/mtproxymax")
-        if [ "$_src_real" != "$_dst_real" ]; then
-            cp "$script_source" "${INSTALL_DIR}/mtproxymax"
-        fi
-        chmod +x "${INSTALL_DIR}/mtproxymax"
-    fi
-
-    # Create symlink
-    ln -sf "${INSTALL_DIR}/mtproxymax" /usr/local/bin/mtproxymax
-
-    # Start proxy
-    echo ""
-    draw_header "STARTING PROXY"
-    echo ""
-    run_proxy_container || {
-        log_error "Failed to start proxy"
-        echo -e "  ${DIM}Check: docker logs mtproxymax${NC}"
-    }
-
-    # Setup autostart
-    setup_autostart || true
-    ensure_background_service ||
-        log_warn "The background service is not running: quotas, expiry dates and traffic counting do not work"
+    _install_program_files || exit 1
+    _finish_install || exit 1
 
     # Telegram setup offer
     echo ""
@@ -20157,8 +20322,11 @@ run_installer() {
 
     # Summary
     show_install_summary
+    _installer_open_menu
+}
 
-    # Transition to main menu
+# Transition to main menu
+_installer_open_menu() {
     echo ""
     echo -en "  ${DIM}Press any key to open the management menu...${NC}"
     read -rsn1 || true
@@ -20203,7 +20371,8 @@ ExecStart=/usr/local/bin/mtproxymax start
 ExecStop=/usr/local/bin/mtproxymax stop
 
 [Install]
-WantedBy=multi-user.target
+# docker.service as well: stopping Docker stops this unit, starting Docker has to bring it back
+WantedBy=multi-user.target docker.service
 AUTOSTART_EOF
 
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -20335,6 +20504,67 @@ show_install_summary() {
 
 # ── Section 16: Uninstall ───────────────────────────────────
 
+# Names of the primary container and of the extra instances, running or not
+_proxy_containers() {
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}(-[0-9]+)?$" || true
+}
+
+_remove_containers() {
+    local _cname
+    while IFS= read -r _cname; do
+        [ -z "$_cname" ] && continue
+        docker stop "$_cname" >/dev/null 2>&1 || true
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+    done <<< "$(_proxy_containers)"
+}
+
+# Kernel tuning features: the setting that is true while one is on, and its command
+_HOST_TUNING=(TCP_BOOST_ENABLED:run_tcp_boost BBR_ECN_ENABLED:run_bbr TCP_CLEAN_ENABLED:run_tcp_clean
+    SOCKET_BOOST_ENABLED:run_socket_boost TCP_FASTPATH_ENABLED:run_tcp_fastpath
+    RAM_TUNE_ENABLED:run_ram_tune CPU_TUNE_ENABLED:run_cpu_tune)
+
+# Run "on" or "off" ($1) for every tuning feature that the settings say is on
+_host_tuning() {
+    local _entry _flag
+    for _entry in "${_HOST_TUNING[@]}"; do
+        _flag="${_entry%%:*}"
+        [ "${!_flag:-false}" = true ] || continue
+        ("${_entry#*:}" "$1") >/dev/null 2>&1 || true
+    done
+}
+
+# Take away everything outside INSTALL_DIR that changes how this server treats traffic
+_remove_host_state() {
+    geoblock_remove_all
+    _firewall_remove_all 2>/dev/null || true
+    traffic_tracking_teardown
+    speed_limit_clear >/dev/null 2>&1 || true
+    (scanner_shield_off) >/dev/null 2>&1 || true
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet mtproxymax_scanners 2>/dev/null || true
+        nft delete table inet mtproxymax_geo 2>/dev/null || true
+    fi
+    _host_tuning off
+    [ ! -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf ] || (run_ssh_shield off) >/dev/null 2>&1 || true
+    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* /etc/mtproxymax/cpu-tune.sh 2>/dev/null || true
+    rmdir /etc/mtproxymax 2>/dev/null || true
+}
+
+# A reinstall from scratch: remove users, settings and everything they caused. Backups,
+# saved profiles and snapshots stay.
+_wipe_installation() {
+    log_info "Removing the old users and settings..."
+    telegram_stop_service
+    remove_replication_service >/dev/null 2>&1 || true
+    portal_stop >/dev/null 2>&1 || true
+    webui_stop >/dev/null 2>&1 || true
+    _remove_containers
+    # In a subshell: this process holds the new settings already
+    (load_settings; _remove_host_state)
+    rm -f "${MIGRATION_FILES[@]}" "$REPLICATION_FILE" "$MAINTENANCE_FILE" "$CONNECTION_LOG"
+    rm -rf "$CONFIG_DIR" "$STATS_DIR"
+}
+
 uninstall() {
     clear_screen
     echo ""
@@ -20359,11 +20589,18 @@ uninstall() {
     local export_choice
     read -r export_choice
     if [ "$export_choice" = "y" ] || [ "$export_choice" = "Y" ]; then
-        local export_file="${HOME}/mtproxymax-secrets-backup.txt"
-        cp "$SECRETS_FILE" "$export_file" 2>/dev/null
-        chmod 600 "$export_file" 2>/dev/null
-        log_success "Secrets exported to ${export_file}"
+        local export_file="${HOME:-/root}/mtproxymax-secrets-backup.txt"
+        if (umask 077; cat "$SECRETS_FILE" > "$export_file") 2>/dev/null &&
+           cmp -s "$SECRETS_FILE" "$export_file" && chmod 600 "$export_file"; then
+            log_success "Secrets exported to ${export_file}"
+        else
+            log_error "Could not export the secrets to ${export_file}. Nothing was removed."
+            return 1
+        fi
     fi
+
+    # From here on every step is tried, also when an earlier one finds nothing to remove
+    set +eo pipefail
 
     echo ""
     log_info "Removing services..."
@@ -20374,39 +20611,26 @@ uninstall() {
     webui_stop 2>/dev/null || true
 
     log_info "Removing geo-blocking, firewall, and kernel rules..."
-    geoblock_remove_all
-    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* 2>/dev/null || true
-
-    log_info "Removing traffic tracking..."
-    traffic_tracking_teardown
-
-    log_info "Removing QoS bandwidth shaping and scanner shields..."
-    speed_limit_clear 2>/dev/null || true
-    scanner_shield_off 2>/dev/null || true
-    syn_shield_off 2>/dev/null || true
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_scanners 2>/dev/null || true
-        nft delete table inet mtproxymax_geo 2>/dev/null || true
-    fi
+    _remove_host_state
 
     log_info "Removing containers..."
-    local _cname
-    while IFS= read -r _cname; do
-        [ -z "$_cname" ] && continue
-        docker stop "$_cname" 2>/dev/null || true
-        docker rm -f "$_cname" 2>/dev/null || true
-    done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}(-[0-9]+)?$" || true)
+    _remove_containers
 
     log_info "Removing Docker image..."
-    docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" | xargs -r docker rmi 2>/dev/null || true
+    docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^(${DOCKER_IMAGE_BASE}|${REGISTRY_IMAGE}):" | xargs -r docker rmi 2>/dev/null || true
     # Clean up dangling build cache from Rust compilation
     docker builder prune -f 2>/dev/null || true
 
     log_info "Removing files..."
     [ -n "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ] && rm -rf "$INSTALL_DIR"
-    rm -f /usr/local/bin/mtproxymax /var/log/mtproxymax*.log 2>/dev/null || true
+    rm -f /usr/local/bin/mtproxymax /etc/bash_completion.d/mtproxymax /var/log/mtproxymax*.log /var/log/mtproxymax*.err 2>/dev/null || true
+    rm -f "$_UPDATE_BADGE" /tmp/.mtproxymax_stopped /tmp/.mtproxymax_update.lock 2>/dev/null || true
 
     echo ""
+    if [ -e "$INSTALL_DIR" ] || [ -n "$(_proxy_containers)" ]; then
+        log_error "Not everything could be removed. Look at ${INSTALL_DIR} and 'docker ps -a'."
+        return 1
+    fi
     log_success "MTProxyMax has been fully uninstalled"
     echo ""
 }
@@ -20947,8 +21171,8 @@ show_cli_help() {
     echo -e "    ${GREEN}honeypot${NC} [on|off|status]  Enable active probe decoy redirection & protection"
     echo -e "    ${GREEN}leak-scan${NC} [thresh]        Detect multi-IP subscription sharing anomalies"
     echo -e "    ${GREEN}cert-check${NC} [domain]       Inspect cover domain SSL/TLS certificate health"
-    echo -e "    ${GREEN}clone-link${NC}                Export one-line Base64 server replication bundle"
-    echo -e "    ${GREEN}bootstrap${NC} <base64>        Deploy cloned config bundle on a fresh node"
+    echo -e "    ${GREEN}clone-link${NC} [--with-passwords] One line that installs a new server with these settings"
+    echo -e "    ${GREEN}bootstrap${NC} <base64>        Take over the settings of a clone-link line"
     echo -e "    ${GREEN}heal${NC}                      Run emergency RAM & dead socket cleanup immediately"
     echo -e "    ${GREEN}auto-heal${NC} [on|off|status] Enable background automated RAM/socket self-healer"
     echo -e "    ${GREEN}tcp-fastpath${NC} [on|off]     TCP window scaling, SACK & path MTU probing optimizer"
@@ -21262,7 +21486,8 @@ cli_main() {
         # No args = menu or installer (disable errexit for interactive TUI)
         "")
             set +eo pipefail
-            if [ -f "$SETTINGS_FILE" ]; then
+            # Settings alone are not an installation yet (interrupted, or an old bootstrap)
+            if [ -f "$SETTINGS_FILE" ] && [ -f "${INSTALL_DIR}/mtproxymax" ]; then
                 load_settings
                 load_secrets
                 check_update_sha_bg   # non-blocking background SHA check
@@ -22210,11 +22435,11 @@ cli_main() {
             ;;
 
         clone-link)
-            run_clone_link
+            run_clone_link "$@"
             ;;
 
         bootstrap)
-            run_bootstrap "$1"
+            run_bootstrap "$@"
             ;;
 
         heal)
@@ -27040,6 +27265,10 @@ _post_update_migrate() {
     (
         load_settings || exit 1
         [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
+        # Units of old versions did not come back after Docker was stopped and started
+        if systemctl is-enabled --quiet mtproxymax.service; then
+            systemctl add-wants docker.service mtproxymax.service || true
+        fi
         # Full disk: try again at the next command
         telegram_generate_service_script || exit 1
         # First, so that a restart which stops this process cannot repeat itself
