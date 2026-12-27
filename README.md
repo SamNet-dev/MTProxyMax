@@ -178,8 +178,21 @@ It is **ultra-easy (1-Click or 1-Line)**! All 13 advanced network, kernel, and a
 ### Admin Web UI (`mtproxymax webui`)
 
 <p align="center">
-  <img src="assets/admin-webui.png" alt="MTProxyMax Admin Web UI" width="840"/>
+  <img src="assets/admin-webui.png" alt="MTProxyMax Admin Web UI, overview with live connections, speed and the traffic of the last 30 days" width="840"/>
 </p>
+
+<details>
+<summary><b>📸 More screenshots: users, vouchers, backups</b></summary>
+
+<p align="center">
+  <img src="assets/webui-users.png" alt="Web UI: users with traffic, quota and expiry date" width="840"/>
+  <br><br>
+  <img src="assets/webui-vouchers.png" alt="Web UI: create, copy and revoke vouchers" width="840"/>
+  <br><br>
+  <img src="assets/webui-backups.png" alt="Web UI: create and download backups" width="840"/>
+</p>
+
+</details>
 
 The built-in **Admin Web UI** provides a fast, lightweight browser console for day-to-day fleet and user administration — binding strictly to `127.0.0.1:8440` by default and protected with a `0600` 64-hex API token (`X-MTProxyMax-Token`).
 
@@ -214,7 +227,9 @@ mtproxymax webui stop               # Stop the Admin Web UI service
 ### Self-Service Portal v2 (`mtproxymax portal`)
 
 <p align="center">
-  <img src="assets/portal-v2.png" alt="MTProxyMax Self-Service Portal v2" width="420"/>
+  <img src="assets/portal-v2.png" alt="MTProxyMax Self-Service Portal v2 in English" width="400"/>
+  &nbsp;&nbsp;
+  <img src="assets/portal-fa.png" alt="MTProxyMax Self-Service Portal v2 in Persian on a phone" width="250"/>
 </p>
 
 **Portal v2** lets subscribers check their own bandwidth usage, IP device ceiling, expiration date, connection link, and scannable QR code — without exposing any usernames or subscriber lists.
@@ -379,6 +394,10 @@ mtproxymax reach --port 8443 --json     # Another port, output for scripts
 mtproxymax reach watch on 6             # Check every 6 hours, alert when it changes
 mtproxymax reach watch off
 ```
+
+<p align="center">
+  <img src="assets/reach.png" alt="mtproxymax reach: the port is blocked in Iran and Russia and open in Turkey, Germany and the Netherlands (example data)" width="720"/>
+</p>
 
 > **This uses an outside service.** `reach` sends the address and port of your proxy to [check-host.net](https://check-host.net), and everybody who has the link of the report can read it. It asks before the first time; scripts say yes with `--yes`. The regular check is off until you switch it on. Users and secrets are never sent.
 
@@ -916,6 +935,10 @@ mtproxymax traffic daily                  # Last 30 days with a bar chart, and t
 mtproxymax traffic daily alice --days 7   # One user
 mtproxymax traffic daily --days 90 --json # For scripts
 ```
+
+<p align="center">
+  <img src="assets/traffic-daily.png" alt="mtproxymax traffic daily: download and upload per day with a bar chart (example data)" width="720"/>
+</p>
 
 - Recording starts with the update to this version. Days before that are not known.
 - The days get the same bytes as the totals, at the same moment. A quota or traffic reset, a restart and a rename do not change them. Traffic in free hours counts here, but not for the quota.
