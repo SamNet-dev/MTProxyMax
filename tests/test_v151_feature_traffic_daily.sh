@@ -33,8 +33,9 @@ key() { printf '%032x' "$1"; }
 RS="$INSTALL_DIR/relay_stats" NOW="$INSTALL_DIR/relay_stats/daily_traffic_now" DONE="$INSTALL_DIR/relay_stats/daily_traffic"
 printf -v TODAY '%(%Y-%m-%d)T' -1
 
-# A pretend engine: ENGINE holds "user in out" lines, STARTED its start time
-ENGINE="" STARTED=t1
+# A pretend engine: ENGINE holds "user in out" lines, STARTED its start time, ANSWER the exit
+# code of curl
+ENGINE="" STARTED=t1 ANSWER=0
 check_root() { :; }
 docker() { [ "$1" = inspect ] && echo "$STARTED"; }
 curl() {
@@ -44,6 +45,7 @@ curl() {
     while read -r u i o; do
         [ -z "$u" ] || printf 'telemt_user_octets_from_client_total{user="%s"} %s\ntelemt_user_octets_to_client_total{user="%s"} %s\n' "$u" "$i" "$u" "$o"
     done <<< "$ENGINE"
+    return "$ANSWER"
 }
 is_proxy_running() { return 0; }
 telegram_service_running() { return 0; }
@@ -84,6 +86,45 @@ quiet flush_traffic_to_disk
 check "free hours count for the day" "37 461" "$(sum alice)"
 check "and not for the quota" "0" "$(quota alice)"
 eval "$free"
+
+# ── The engine forgets users who were idle for 24 hours ──────
+total() { tr '|' ' ' < "$RS/cumulative_traffic"; }
+live() { _METRICS_CACHE=""; get_cumulative_proxy_stats | cut -d' ' -f1,2; }
+STARTED=t3 ENGINE=$'alice 1000 5000\nbob 2000 6000\nold 300 400'
+quiet flush_traffic_to_disk
+days=$(sum '*') all=$(total)
+plus() { echo "$1 $2" | awk -v i="$3" -v o="$4" '{ printf "%.0f %.0f\n", $1 + i, $2 + o }'; }
+ENGINE=$'alice 1001 5010\nold 300 400'
+# shellcheck disable=SC2086
+check "the shown total after the engine forgot a user" "$(plus $all 1 10)" "$(live)"
+quiet flush_traffic_to_disk
+# shellcheck disable=SC2086
+check "the day gets only what is new" "$(plus $days 1 10)" "$(sum '*')"
+# shellcheck disable=SC2086
+check "so does the total" "$(plus $all 1 10)" "$(total)"
+ENGINE=$'alice 9001 9010\nbob 7 8'
+quiet flush_traffic_to_disk
+# shellcheck disable=SC2086
+check "also when the sum grows, and the user comes back" "$(plus $days 8008 4018)" "$(sum '*')"
+check "a removed user the engine still knew counted once" "$(total)" "$(live)"
+days=$(sum '*') u=$(sum alice)
+ENGINE='bob 7 8' ANSWER=28
+quiet flush_traffic_to_disk
+ENGINE=$'alice 9001 9010\nbob 7 8' ANSWER=0
+quiet flush_traffic_to_disk
+check "half an answer changes nothing" "$days $u" "$(sum '*') $(sum alice)"
+rm -f "$RS/server_traffic_snapshot"
+ENGINE=$'alice 9002 9012\nbob 7 8'
+quiet flush_traffic_to_disk
+# shellcheck disable=SC2086
+check "the first count after an update goes on" "$(plus $days 1 2)" "$(sum '*')"
+ENGINE=$'alice 9003 9013\nbob 7 8'
+quiet run_traffic_reset_global --force
+ENGINE='bob 8 8'
+quiet flush_traffic_to_disk
+check "a reset total starts at 0" "1 0" "$(total)"
+# shellcheck disable=SC2086
+check "and the day goes on" "$(plus $days 3 3)" "$(sum '*')"
 
 # ── Renames and removed users ────────────────────────────────
 printf 'alice|2026-01-05|1|2\nbob|2026-01-05|3|4\ncarol|2026-01-05|100|100\n*|2026-01-05|104|106\n' > "$DONE"
@@ -174,10 +215,25 @@ rm -f "${RS:?}"/*traffic*
     ENGINE=$'carol 13 103\ndave 1 5'
     update_traffic
     check "and nothing is lost when there is room again" "13 103" "$(sum carol)"
-    check "the days and the total agree" "$(tr '|' ' ' < "$RS/cumulative_traffic")" "$(sum '*')"
+    check "the days and the total agree" "$(total)" "$(sum '*')"
+    ENGINE='dave 2 5'
+    update_traffic
+    check "a user the engine forgot does not count again" "15 108" "$(sum '*')"
+    ENGINE=$'carol 20 200\ndave 2 5'
+    update_traffic
+    check "and counts from 0 when he is back" "35 308 33 303" "$(sum '*') $(sum carol)"
+    ENGINE='dave 2 5' ANSWER=28
+    update_traffic
+    ENGINE=$'carol 20 200\ndave 2 5' ANSWER=0
+    update_traffic
+    check "half an answer changes nothing in the service" "35 308 33 303" "$(sum '*') $(sum carol)"
+    ENGINE='dave 3 5'
+    load_traffic
+    update_traffic
+    check "the service knows it again after a restart" "36 308 36 308" "$(sum '*') $(total)"
     exit $((TESTS_FAILED > 0))
 ) || TESTS_FAILED=$((TESTS_FAILED + 1))
-TESTS_RUN=$((TESTS_RUN + 5))
+TESTS_RUN=$((TESTS_RUN + 9))
 
 echo
 echo "Ran ${TESTS_RUN} checks, ${TESTS_FAILED} failed"

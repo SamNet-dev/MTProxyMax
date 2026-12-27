@@ -195,7 +195,7 @@ echo "100|100" > "$INSTALL_DIR/relay_stats/global_traffic_snapshot"
 _fetch_metrics() { return 1; }
 get_proxy_stats() { echo "999999 999999 3"; }
 check "without metrics only saved traffic is shown" "5000 7000 3" "$(get_cumulative_proxy_stats)"
-_fetch_metrics() { return 0; }
+_fetch_metrics() { printf 'telemt_user_octets_from_client_total{user="u"} 150\ntelemt_user_octets_to_client_total{user="u"} 120\n'; }
 get_proxy_stats() { echo "150 120 3"; }
 check "with metrics the new traffic is added" "5050 7020 3" "$(get_cumulative_proxy_stats)"
 

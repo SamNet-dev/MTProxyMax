@@ -2574,14 +2574,15 @@ _fetch_metrics() {
         return 0
     fi
     local mport="${PROXY_METRICS_PORT:-9090}"
-    _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || true
+    # Half an answer would look like users whose counters are gone
+    _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     if [ -z "$_METRICS_CACHE" ]; then
-        _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || true
+        _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     fi
     if [ -z "$_METRICS_CACHE" ] && [ "${ENGINE_MODE:-docker}" = "docker" ] && command -v docker &>/dev/null; then
         local _cip
         _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mtproxymax 2>/dev/null | head -1)
-        [ -n "$_cip" ] && _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || true
+        [ -n "$_cip" ] && _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     fi
     # Not a user: see _PLACEHOLDER_USER
     if [[ "$_METRICS_CACHE" == *"$_PLACEHOLDER_USER"* ]]; then
@@ -2611,7 +2612,7 @@ declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
 _XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
 
 # engine_traffic_start does the same for the primary engine: the start time of the container
-# that user_traffic_snapshot and global_traffic_snapshot belong to.
+# that user_traffic_snapshot, global_traffic_snapshot and server_traffic_snapshot belong to.
 _engine_start_time() {
     docker inspect -f '{{if .State.Running}}{{.State.StartedAt}}{{end}}' "${CONTAINER_NAME:-mtproxymax}" 2>/dev/null || true
 }
@@ -2622,6 +2623,41 @@ _engine_is_new() {
     local _was=""
     { read -r _was < "${INSTALL_DIR}/relay_stats/engine_traffic_start"; } 2>/dev/null || true
     [ -n "$1" ] && [ -n "$_was" ] && [ "$1" != "$_was" ]
+}
+
+# The traffic of the whole server on the primary engine: $1 its metrics, $2 and $3 the sums of
+# the last count (global_traffic_snapshot), $4 its rows "user|in|out" (server_traffic_snapshot).
+# Sets the sums now (_SRV_IN, _SRV_OUT), the rows now (_SRV_ROWS) and the traffic since the
+# last count (_SRV_NEW_IN, _SRV_NEW_OUT). Counted for each user, because the engine forgets
+# users who were idle for 24 hours: the sum gets smaller, but nothing starts again at 0.
+# Rows that do not belong to the sums (another engine, an old backup, the first time after an
+# update) are not used; then only the sums are compared.
+_SRV_IN=0 _SRV_OUT=0 _SRV_NEW_IN=0 _SRV_NEW_OUT=0 _SRV_ROWS=""
+_server_traffic() {
+    local _r _first
+    _r=$(printf '%s\n' "$4" "$1" | awk -v was_in="$2" -v was_out="$3" '
+        function user(s,  p, q) { p = index(s, "user=\""); if (!p) return ""; s = substr(s, p + 6); q = index(s, "\""); return q ? substr(s, 1, q - 1) : "" }
+        function since(now, was) { return now < was ? now : now - was }
+        /^telemt_user_octets_from_client_total\{/ { u = user($0); a[u] = 1; i[u] += $NF; next }
+        /^telemt_user_octets_to_client_total\{/ { u = user($0); a[u] = 1; o[u] += $NF; next }
+        /^[A-Za-z0-9_-]*\|[0-9]+\|[0-9]+$/ { split($0, r, "|"); wi[r[1]] = r[2] + 0; wo[r[1]] = r[3] + 0; rows_in += r[2]; rows_out += r[3] }
+        END {
+            for (u in a) {
+                all_in += i[u]; all_out += o[u]
+                new_in += since(i[u] + 0, wi[u] + 0); new_out += since(o[u] + 0, wo[u] + 0)
+            }
+            if (rows_in + 0 != was_in + 0 || rows_out + 0 != was_out + 0) {
+                new_in = since(all_in + 0, was_in + 0); new_out = since(all_out + 0, was_out + 0)
+            }
+            printf "%.0f|%.0f|%.0f|%.0f\n", all_in, all_out, new_in, new_out
+            for (u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u]
+        }') || return 1
+    _first="${_r%%$'\n'*}"
+    [[ "$_first" =~ ^([0-9]+)\|([0-9]+)\|([0-9]+)\|([0-9]+)$ ]] || return 1
+    _SRV_IN="${BASH_REMATCH[1]}" _SRV_OUT="${BASH_REMATCH[2]}"
+    _SRV_NEW_IN="${BASH_REMATCH[3]}" _SRV_NEW_OUT="${BASH_REMATCH[4]}"
+    _SRV_ROWS="${_r#"$_first"}"
+    _SRV_ROWS="${_SRV_ROWS#$'\n'}"
 }
 
 # Print the metrics of all extra instances that answer
@@ -2944,17 +2980,14 @@ get_cumulative_proxy_stats() {
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
     ! _engine_is_new "$(_engine_start_time)" || snap_in=0 snap_out=0
 
-    local live_in=0 live_out=0 conns=0 have_metrics=true
-    _fetch_metrics >/dev/null || have_metrics=false
-    read -r live_in live_out conns <<< "$(get_proxy_stats)"
-    # Without metrics these are firewall counters, which started at another time than the
-    # engine's snapshot: show what is saved, not a mix of the two
-    [ "$have_metrics" = true ] || { live_in="$snap_in"; live_out="$snap_out"; }
-
-    local delta_in=$((live_in - snap_in))
-    local delta_out=$((live_out - snap_out))
-    [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$live_in
-    [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$live_out
+    # Without metrics get_proxy_stats has firewall counters, which started at another time
+    # than the engine's snapshot: show what is saved, not a mix of the two
+    local delta_in=0 delta_out=0 conns=0
+    if _fetch_metrics >/dev/null && _server_traffic "$(_fetch_metrics)" "$snap_in" "$snap_out" \
+        "$(cat "${_stats_dir}/server_traffic_snapshot" 2>/dev/null)"; then
+        delta_in="$_SRV_NEW_IN" delta_out="$_SRV_NEW_OUT"
+    fi
+    read -r _ _ conns <<< "$(get_proxy_stats)"
 
     _read_instance_traffic || true
     echo "$(( saved_in + delta_in + _XD_TOTAL_IN )) $(( saved_out + delta_out + _XD_TOTAL_OUT )) ${conns}"
@@ -3184,7 +3217,7 @@ flush_traffic_to_disk() {
     local _metrics _have_metrics=false _start
     _start=$(_engine_start_time)
     _METRICS_CACHE=""
-    _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
+    _metrics=$(_fetch_metrics 2>/dev/null) || _metrics=""
     # Only counters that surely belong to the engine that ran before and after
     [ -n "$_metrics" ] && [ "$(_engine_start_time)" = "$_start" ] && _have_metrics=true
     _read_instance_traffic || true
@@ -3207,15 +3240,15 @@ flush_traffic_to_disk() {
             for _l in "${!_fu_snap_in[@]}"; do _fu_snap_in["$_l"]=0 _fu_snap_out["$_l"]=0; done
         fi
         # Global traffic delta
-        cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        cur_gout=$(echo "$_metrics" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        cur_gin=${cur_gin:-0}; cur_gout=${cur_gout:-0}
-        local gd_in=$((cur_gin - snap_gin)) gd_out=$((cur_gout - snap_gout))
-        [ "$gd_in" -lt 0 ] 2>/dev/null && gd_in=$cur_gin
-        [ "$gd_out" -lt 0 ] 2>/dev/null && gd_out=$cur_gout
-        cum_in=$((cum_in + gd_in))
-        cum_out=$((cum_out + gd_out))
-        all_in="$gd_in" all_out="$gd_out"
+        if ! _server_traffic "$_metrics" "$snap_gin" "$snap_gout" \
+            "$(cat "${_stats_dir}/server_traffic_snapshot" 2>/dev/null)"; then
+            exec 9>&-
+            return 1
+        fi
+        cur_gin="$_SRV_IN" cur_gout="$_SRV_OUT"
+        all_in="$_SRV_NEW_IN" all_out="$_SRV_NEW_OUT"
+        cum_in=$((cum_in + all_in))
+        cum_out=$((cum_out + all_out))
 
         # One pass over the metrics: an awk per user took seconds with 300 users
         while IFS='|' read -r label _i _o; do
@@ -3284,7 +3317,8 @@ flush_traffic_to_disk() {
     _daily_now_text
     _DAY_IN=() _DAY_OUT=()
     _files+=("${_stats_dir}/daily_traffic_now" "$_DAILY_TEXT")
-    ! $_have_metrics || _files+=("${_stats_dir}/engine_traffic_start" "${_start}${_start:+$'\n'}")
+    ! $_have_metrics || _files+=("${_stats_dir}/engine_traffic_start" "${_start}${_start:+$'\n'}"
+        "${_stats_dir}/server_traffic_snapshot" "${_SRV_ROWS}${_SRV_ROWS:+$'\n'}")
     if [ "$_XS_CHANGED" = true ]; then
         _instance_snapshot_text
         _files+=("${_stats_dir}/instance_traffic_snapshot" "$_XS_TEXT")
@@ -10473,14 +10507,12 @@ run_traffic_reset_global() {
     flush_traffic_to_disk 2>/dev/null || true
     log_info "Fetching current live metrics baseline..."
     local _metrics
-    if ! _metrics=$(curl -fsS --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null); then
+    if ! _metrics=$(curl -fsS --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) ||
+        ! _server_traffic "$_metrics" 0 0 ""; then
         log_error "Cannot reset traffic: live metrics are unavailable."
         return 1
     fi
-    local cur_in=0 cur_out=0
-    cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
+    local cur_in="$_SRV_IN" cur_out="$_SRV_OUT"
     
     log_info "Resetting cumulative counters..."
     exec 9>"${_stats_dir}/.traffic.lock"
@@ -10496,7 +10528,8 @@ run_traffic_reset_global() {
     if ! _replace_files_checked \
         "${_stats_dir}/.traffic_reset_pending" "${_marks}${_marks:+$'\n'}global|${cur_in}|${cur_out}"$'\n' \
         "${_stats_dir}/cumulative_traffic" $'0|0\n' \
-        "${_stats_dir}/global_traffic_snapshot" "${cur_in}|${cur_out}"$'\n'; then
+        "${_stats_dir}/global_traffic_snapshot" "${cur_in}|${cur_out}"$'\n' \
+        "${_stats_dir}/server_traffic_snapshot" "${_SRV_ROWS}${_SRV_ROWS:+$'\n'}"; then
         exec 9>&-
         log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
         return 1
@@ -19945,7 +19978,7 @@ TELEGRAM_HDR
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
     # So must the traffic of the extra instances, and a write must work completely or not at all
     declare -f _write_file_checked _replace_files_checked _finish_replacing _instance_metrics _engine_start_time \
-        _read_instance_traffic _instance_snapshot_text _daily_add _daily_now_text >> "$script_path"
+        _read_instance_traffic _instance_snapshot_text _daily_add _daily_now_text _server_traffic >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -20569,6 +20602,8 @@ _XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
 # See _daily_add. Not on the disk yet; kept while the disk is full.
 declare -A _DAY_IN=() _DAY_OUT=()
 _DAY="" _DAILY_TEXT=""
+# See _server_traffic; _prev_rows are the rows that belong to _prev_total_in and _prev_total_out
+_SRV_IN=0 _SRV_OUT=0 _SRV_NEW_IN=0 _SRV_NEW_OUT=0 _SRV_ROWS="" _prev_rows=""
 # See _engine_is_new
 _engine_start=""
 
@@ -20589,6 +20624,7 @@ apply_pending_traffic_resets() {
                 _cum_out=0
                 _prev_total_in="$_label"
                 _prev_total_out="$_in"
+                _prev_rows=$(cat "${INSTALL_DIR}/relay_stats/server_traffic_snapshot" 2>/dev/null)
                 ;;
             user)
                 [[ "$_label" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
@@ -20640,6 +20676,7 @@ load_traffic() {
     _prev_total_out=${_prev_total_out:-0}
     [[ "$_prev_total_in" =~ ^[0-9]+$ ]] || _prev_total_in=0
     [[ "$_prev_total_out" =~ ^[0-9]+$ ]] || _prev_total_out=0
+    _prev_rows=$(cat "${INSTALL_DIR}/relay_stats/server_traffic_snapshot" 2>/dev/null)
 
     if [ -f "$USER_TRAFFIC_FILE" ]; then
         while IFS='|' read -r _ul _ui _uo; do
@@ -20718,6 +20755,7 @@ _save_traffic_locked() {
     _files=("$TRAFFIC_FILE" "${_cum_in}|${_cum_out}"$'\n' "$USER_TRAFFIC_FILE" "$_users"
         "${_tdir}/user_traffic_snapshot" "$_snaps"
         "${_tdir}/global_traffic_snapshot" "${_prev_total_in}|${_prev_total_out}"$'\n'
+        "${_tdir}/server_traffic_snapshot" "${_prev_rows}${_prev_rows:+$'\n'}"
         "${_tdir}/engine_traffic_start" "${_engine_start}${_engine_start:+$'\n'}")
     if [ "$_XS_UNSAVED" = true ]; then
         _instance_snapshot_text
@@ -20786,7 +20824,8 @@ update_traffic() {
     # Fetch metrics once for both global and per-user stats
     local _metrics _start
     _start=$(_engine_start_time)
-    _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || true
+    # Half an answer would look like users whose counters are gone
+    _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || _metrics=""
     # Only counters that surely belong to the engine that ran before and after
     if [ -z "$_metrics" ] || [ "$(_engine_start_time)" != "$_start" ]; then
         exec 9>&-
@@ -20798,16 +20837,11 @@ update_traffic() {
         for _pu in "${!_prev_user_in[@]}"; do _prev_user_in["$_pu"]=0 _prev_user_out["$_pu"]=0; done
     fi
     _engine_start="$_start"
-    local cur_in cur_out
-    cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-    cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
-
-    # Compute deltas (torware pattern: detect container restart by negative delta)
-    local delta_in=$((cur_in - _prev_total_in))
-    local delta_out=$((cur_out - _prev_total_out))
-    [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$cur_in
-    [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$cur_out
+    if ! _server_traffic "$_metrics" "$_prev_total_in" "$_prev_total_out" "$_prev_rows"; then
+        exec 9>&-
+        return 0
+    fi
+    local delta_in="$_SRV_NEW_IN" delta_out="$_SRV_NEW_OUT"
     _cum_in=$((_cum_in + delta_in))
     _cum_out=$((_cum_out + delta_out))
     # Accumulate the same corrected delta into the history bucket. Doing it
@@ -20815,8 +20849,7 @@ update_traffic() {
     # inherited by construction instead of duplicated.
     _bucket_in=$(( ${_bucket_in:-0} + delta_in ))
     _bucket_out=$(( ${_bucket_out:-0} + delta_out ))
-    _prev_total_in=$cur_in
-    _prev_total_out=$cur_out
+    _prev_total_in="$_SRV_IN" _prev_total_out="$_SRV_OUT" _prev_rows="$_SRV_ROWS"
 
     # Connections and engine uptime for the sample row. A DECREASE in uptime
     # means the engine restarted, which is recorded as a marker so a later
