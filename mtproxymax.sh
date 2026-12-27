@@ -24655,6 +24655,17 @@ show_proxy_menu() {
     done
 }
 
+# Variable $1 holds what the user typed: a label, or the number of a row in the list.
+# A user whose name is that number comes first.
+_row_to_label() {
+    local _in="${!1}"
+    [ "$(_get_secret_idx "$_in")" = "-1" ] || return 0
+    [[ "$_in" =~ ^[0-9]{1,6}$ ]] || return 0
+    _in=$((10#$_in))
+    [ "$_in" -ge 1 ] && [ "$_in" -le "${#SECRETS_LABELS[@]}" ] || return 0
+    printf -v "$1" '%s' "${SECRETS_LABELS[$((_in - 1))]}"
+}
+
 show_secrets_menu() {
     while true; do
         # Another command may have changed it while this menu was open
@@ -24707,9 +24718,7 @@ show_secrets_menu() {
                 echo -en "  ${BOLD}Label or # to remove:${NC} "
                 local label
                 read -r label
-                if [[ "$label" =~ ^[0-9]+$ ]] && [ "$label" -ge 1 ] && [ "$label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    label="${SECRETS_LABELS[$((label - 1))]}"
-                fi
+                _row_to_label label
                 [ -n "$label" ] && { secret_remove "$label" || true; }
                 press_any_key
                 ;;
@@ -24717,9 +24726,7 @@ show_secrets_menu() {
                 echo -en "  ${BOLD}Label or # to rotate:${NC} "
                 local label
                 read -r label
-                if [[ "$label" =~ ^[0-9]+$ ]] && [ "$label" -ge 1 ] && [ "$label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    label="${SECRETS_LABELS[$((label - 1))]}"
-                fi
+                _row_to_label label
                 [ -n "$label" ] && { secret_rotate "$label" || true; }
                 press_any_key
                 ;;
@@ -24727,9 +24734,7 @@ show_secrets_menu() {
                 echo -en "  ${BOLD}Label or # to toggle:${NC} "
                 local label
                 read -r label
-                if [[ "$label" =~ ^[0-9]+$ ]] && [ "$label" -ge 1 ] && [ "$label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    label="${SECRETS_LABELS[$((label - 1))]}"
-                fi
+                _row_to_label label
                 [ -n "$label" ] && { secret_toggle "$label" || true; }
                 press_any_key
                 ;;
@@ -24739,10 +24744,7 @@ show_secrets_menu() {
                 echo -en "  ${BOLD}Label or # to set limits:${NC} "
                 local label
                 read -r label
-                # If user entered a number, map to the label at that index
-                if [[ "$label" =~ ^[0-9]+$ ]] && [ "$label" -ge 1 ] && [ "$label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    label="${SECRETS_LABELS[$((label - 1))]}"
-                fi
+                _row_to_label label
                 if [ -n "$label" ]; then
                     echo -en "  ${BOLD}Max TCP connections (0=unlimited):${NC} "
                     local mc; read -r mc
@@ -24784,9 +24786,7 @@ show_secrets_menu() {
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local note_label
                 read -r note_label
-                if [[ "$note_label" =~ ^[0-9]+$ ]] && [ "$note_label" -ge 1 ] && [ "$note_label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    note_label="${SECRETS_LABELS[$((note_label - 1))]}"
-                fi
+                _row_to_label note_label
                 if [ -n "$note_label" ]; then
                     secret_edit_note "$note_label" || true
                 fi
@@ -24799,9 +24799,7 @@ show_secrets_menu() {
                     1)
                         echo -en "  ${BOLD}Label or # to rename:${NC} "
                         local old_label; read -r old_label
-                        if [[ "$old_label" =~ ^[0-9]+$ ]] && [ "$old_label" -ge 1 ] && [ "$old_label" -le "${#SECRETS_LABELS[@]}" ]; then
-                            old_label="${SECRETS_LABELS[$((old_label - 1))]}"
-                        fi
+                        _row_to_label old_label
                         if [ -n "$old_label" ]; then
                             echo -en "  ${BOLD}New label:${NC} "
                             local new_label; read -r new_label
@@ -24823,9 +24821,7 @@ show_secrets_menu() {
             c|C)
                 echo -en "  ${BOLD}Source label or #:${NC} "
                 local src_label; read -r src_label
-                if [[ "$src_label" =~ ^[0-9]+$ ]] && [ "$src_label" -ge 1 ] && [ "$src_label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    src_label="${SECRETS_LABELS[$((src_label - 1))]}"
-                fi
+                _row_to_label src_label
                 if [ -n "$src_label" ]; then
                     echo -en "  ${BOLD}New label:${NC} "
                     local clone_label; read -r clone_label
@@ -24842,9 +24838,7 @@ show_secrets_menu() {
             x|X)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local ext_label; read -r ext_label
-                if [[ "$ext_label" =~ ^[0-9]+$ ]] && [ "$ext_label" -ge 1 ] && [ "$ext_label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    ext_label="${SECRETS_LABELS[$((ext_label - 1))]}"
-                fi
+                _row_to_label ext_label
                 if [ -n "$ext_label" ]; then
                     echo -en "  ${BOLD}Extend by how many days?${NC} "
                     local ext_d; read -r ext_d
@@ -24900,9 +24894,7 @@ show_secrets_menu() {
             f|F)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local info_label; read -r info_label
-                if [[ "$info_label" =~ ^[0-9]+$ ]] && [ "$info_label" -ge 1 ] && [ "$info_label" -le "${#SECRETS_LABELS[@]}" ]; then
-                    info_label="${SECRETS_LABELS[$((info_label - 1))]}"
-                fi
+                _row_to_label info_label
                 [ -n "$info_label" ] && { secret_info "$info_label" || true; }
                 press_any_key
                 ;;
@@ -24937,9 +24929,7 @@ show_secrets_menu() {
                     1)
                         echo -en "  ${BOLD}Label or # to archive:${NC} "
                         local al; read -r al
-                        if [[ "$al" =~ ^[0-9]+$ ]] && [ "$al" -ge 1 ] && [ "$al" -le "${#SECRETS_LABELS[@]}" ]; then
-                            al="${SECRETS_LABELS[$((al - 1))]}"
-                        fi
+                        _row_to_label al
                         [ -n "$al" ] && { secret_archive "$al" || true; }
                         ;;
                     2)
@@ -24959,9 +24949,7 @@ show_secrets_menu() {
                     1)
                         echo -en "  ${BOLD}Label or #:${NC} "
                         local tl; read -r tl
-                        if [[ "$tl" =~ ^[0-9]+$ ]] && [ "$tl" -ge 1 ] && [ "$tl" -le "${#SECRETS_LABELS[@]}" ]; then
-                            tl="${SECRETS_LABELS[$((tl - 1))]}"
-                        fi
+                        _row_to_label tl
                         if [ -n "$tl" ]; then
                             echo -en "  ${BOLD}Tags (comma-separated):${NC} "
                             local tv; read -r tv
@@ -24971,9 +24959,7 @@ show_secrets_menu() {
                     2)
                         echo -en "  ${BOLD}Label or #:${NC} "
                         local tl; read -r tl
-                        if [[ "$tl" =~ ^[0-9]+$ ]] && [ "$tl" -ge 1 ] && [ "$tl" -le "${#SECRETS_LABELS[@]}" ]; then
-                            tl="${SECRETS_LABELS[$((tl - 1))]}"
-                        fi
+                        _row_to_label tl
                         [ -n "$tl" ] && { secret_untag "$tl" || true; }
                         ;;
                     3)
@@ -25000,18 +24986,14 @@ show_secrets_menu() {
             l|L)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local ll; read -r ll
-                if [[ "$ll" =~ ^[0-9]+$ ]] && [ "$ll" -ge 1 ] && [ "$ll" -le "${#SECRETS_LABELS[@]}" ]; then
-                    ll="${SECRETS_LABELS[$((ll - 1))]}"
-                fi
+                _row_to_label ll
                 [ -n "$ll" ] && secret_logs "$ll"
                 press_any_key
                 ;;
             q|Q)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local ql; read -r ql
-                if [[ "$ql" =~ ^[0-9]+$ ]] && [ "$ql" -ge 1 ] && [ "$ql" -le "${#SECRETS_LABELS[@]}" ]; then
-                    ql="${SECRETS_LABELS[$((ql - 1))]}"
-                fi
+                _row_to_label ql
                 if [ -n "$ql" ]; then
                     local _cur_day; _cur_day=$(secret_get_quota_reset_day "$ql")
                     echo -e "  ${DIM}Current: ${_cur_day:-not set}${NC}"
@@ -25048,9 +25030,7 @@ show_secrets_menu() {
                     2)
                         echo -en "  ${BOLD}Template name:${NC} "; local tn; read -r tn
                         echo -en "  ${BOLD}Label or # to apply to:${NC} "; local tl; read -r tl
-                        if [[ "$tl" =~ ^[0-9]+$ ]] && [ "$tl" -ge 1 ] && [ "$tl" -le "${#SECRETS_LABELS[@]}" ]; then
-                            tl="${SECRETS_LABELS[$((tl - 1))]}"
-                        fi
+                        _row_to_label tl
                         [ -n "$tn" ] && [ -n "$tl" ] && { template_apply "$tn" "$tl" || true; }
                         ;;
                     3)
@@ -25063,9 +25043,7 @@ show_secrets_menu() {
             b|B)
                 echo -en "  ${BOLD}Label or #:${NC} "
                 local bl; read -r bl
-                if [[ "$bl" =~ ^[0-9]+$ ]] && [ "$bl" -ge 1 ] && [ "$bl" -le "${#SECRETS_LABELS[@]}" ]; then
-                    bl="${SECRETS_LABELS[$((bl - 1))]}"
-                fi
+                _row_to_label bl
                 if [ -n "$bl" ]; then
                     echo -en "  ${BOLD}AdTag (32 hex chars, or 'clear'):${NC} "
                     local bat; read -r bat
