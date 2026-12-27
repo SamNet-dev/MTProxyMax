@@ -84,6 +84,21 @@ check "alice gets in with the new key" 0 "$(wait_for 0 "$NEW")"
 check "the old key of alice does not get in" 1 "$(wait_for 1 "$ALICE")"
 check "all of this without a restart" "$STARTED" "$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER_NAME")"
 
+# dd links (no FakeTLS) work only while masking is off. The engine counts who got in.
+dd_connections() {
+    python3 "$ROOT/tests/integration/faketls_client.py" 127.0.0.1 "$PROXY_PORT" "dd$1"
+    sleep 1
+    curl -fsS --max-time 5 "http://127.0.0.1:${PROXY_METRICS_PORT}/metrics" |
+        awk '/^telemt_user_connections_total\{/ { n += $NF } END { print n + 0 }'
+}
+restart_proxy_container >/dev/null
+check "a dd link does not get in while masking is on" 0 "$(dd_connections "$NEW")"
+MASKING_ENABLED=false
+save_settings && restart_proxy_container >/dev/null
+check "a dd link gets in while masking is off" 1 "$(dd_connections "$NEW")"
+check "an unknown dd key does not" 1 "$(dd_connections 00000000000000000000000000000001)"
+check "a FakeTLS link still gets in" 0 "$(wait_for 0 "$NEW")"
+
 if [ "$FAILED" -ne 0 ]; then
     echo "--- engine log ---"
     docker logs --tail 40 "$CONTAINER_NAME" 2>&1

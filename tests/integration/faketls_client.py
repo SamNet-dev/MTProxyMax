@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""A small FakeTLS client for tests. Python standard library only.
+"""A small MTProto proxy client for tests. Python standard library and openssl only.
 
-Usage: faketls_client.py <host> <port> <ee-secret>
+Usage: faketls_client.py <host> <port> <ee-secret or dd-secret>
 
 Sends the ClientHello of an MTProto FakeTLS client and checks that the answer is signed
 with the key of the secret. Only an engine that knows the key can sign it; the masking
 site behind the proxy cannot. Exit code: 0 signed, 1 not signed or closed, 2 bad usage.
+
+With a dd secret it sends the obfuscated handshake without FakeTLS and a first question to
+Telegram. The engine itself does not answer that, so the exit code is 0 when the handshake
+was sent; look at the connection counter of the user in the metrics.
 """
 import hashlib
 import hmac
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -87,10 +92,31 @@ def handshake(host, port, secret):
     return False
 
 
+def send_dd(host, port, secret):
+    # Byte 56 on is encrypted: protocol "padded intermediate" and data centre 2
+    start = b"\1" + os.urandom(3) + b"\1" + os.urandom(51) + b"\xdd" * 4 + struct.pack("<h", 2) + os.urandom(2)
+    question = bytes(8) + struct.pack("<qi", int(time.time()) << 32, 20) + bytes.fromhex("f18e7ebe") + os.urandom(16)
+    data = start + struct.pack("<I", len(question)) + question
+    key = hashlib.sha256(start[8:40] + bytes.fromhex(secret[2:34])).hexdigest()
+    encrypted = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", key, "-iv", start[40:56].hex()],
+                               input=data, stdout=subprocess.PIPE, check=True).stdout
+    with socket.create_connection((host, port), 10) as connection:
+        connection.settimeout(2)
+        connection.sendall(start[:56] + encrypted[56:])
+        try:
+            connection.recv(1)
+        except OSError:
+            pass
+
+
 def main():
-    if len(sys.argv) != 4 or not sys.argv[3].startswith("ee") or len(sys.argv[3]) < 36:
+    if len(sys.argv) != 4 or not (sys.argv[3].startswith("ee") and len(sys.argv[3]) >= 36 or
+                                  sys.argv[3].startswith("dd") and len(sys.argv[3]) == 34):
         print(__doc__, file=sys.stderr)
         return 2
+    if sys.argv[3].startswith("dd"):
+        send_dd(sys.argv[1], int(sys.argv[2]), sys.argv[3])
+        return 0
     try:
         signed = handshake(sys.argv[1], int(sys.argv[2]), sys.argv[3])
     except (OSError, EOFError) as error:
