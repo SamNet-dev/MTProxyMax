@@ -210,7 +210,7 @@ proxy_state() { if [ -e "$BOXES/${1:-mtproxymax}" ]; then echo running; else ech
 listed() { grep -c '^8443|' "$INSTANCES_FILE" 2>/dev/null; }
 for sig in HUP INT; do
     reset_state
-    ( trap - INT; _wait_proxy_healthy() { kill -"$sig" "$BASHPID"; }; quiet instance_add 8443 )
+    ( _wait_proxy_healthy() { kill -"$sig" "$BASHPID"; }; quiet instance_add 8443 )
     check "$sig during instance add: the instance is in the list" 1 "$(listed)"
 done
 reset_state

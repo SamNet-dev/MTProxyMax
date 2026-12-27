@@ -159,6 +159,8 @@ nolimit|${KEY}|1700000000|true|0|0|0|0||
 EOF
 printf 'over|600|400\nunder|100|100\nnolimit|9000|9000\n' > "$INSTALL_DIR/relay_stats/user_traffic"
 quiet telegram_generate_service_script
+# It measures its intervals with the uptime, which no test can move: let it use "date" instead
+sed -i 's#/proc/uptime#/nowhere#' "$INSTALL_DIR/mtproxymax-telegram.sh"
 PATH="$BIN:$PATH" bash "$INSTALL_DIR/mtproxymax-telegram.sh" </dev/null >/dev/null 2>&1 &
 DAEMON=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
