@@ -682,6 +682,7 @@ mtproxymax replication setup
 - `settings.conf` and `replication.conf` are never copied, and a server with the master role is never overwritten
 - A slave refuses changes to users, upstreams, extra ports and every other file that came from the master (vouchers, bans, pools, tags, templates, tuning, webhooks, ...), because the next sync would undo them
 - Update the master, not the slaves: the next sync copies its version to them
+- The SSH user on the slaves is `root` by default. Another user needs `sudo` without a password on the slave, because `/opt/mtproxymax` is open to root only; `replication test` checks this
 - When you stop the proxy on a slave, it stays stopped and `replication list` on the master shows `stopped`
 - `replication promote` makes a slave the master and removes the SSH key of the old master, so the old one cannot overwrite it when it comes back
 
@@ -1435,7 +1436,7 @@ sudo mtproxymax web rotate <user>
 sudo mtproxymax web remove <user>
 ```
 
-Rotation issues a new key for the same endpoint. Removal deletes the user's WEB profiles and access entry. The Telegram bot exposes these controls, links and QR codes in **Users → WEB** in the superadmin's private chat. The `mtproxymax traffic` report includes imported WEB users.
+Rotation issues a new key for the same endpoint. Removal deletes the user's WEB profiles and access entry. When the last WEB user is removed, the WEB endpoint is turned off and normal links keep working; the next `web add` turns it on again. With several WEB domains, the last user of one domain cannot be removed while another domain is in use: disable the user, or add another one there first. If v1.5 was used to remove the last WEB user and the proxy does not start any more, `sudo mtproxymax start` of this version repairs the config. The Telegram bot exposes these controls, links and QR codes in **Users → WEB** in the superadmin's private chat. The `mtproxymax traffic` report includes imported WEB users.
 
 With managed WEB state present, `backup` and `migrate export` validate and capture the import snapshot, the live Telemt configuration, and any native secret file together. WEB archives include SHA-256 checksums for these files. Install `flock` and a Python TOML reader (Python 3.11+ or `tomli`) for managed WEB backup. Archives contain active credentials and keys from the import snapshot.
 

@@ -2336,6 +2336,7 @@ _users_are_published() {
     _want=$({ echo '[access.users]'; _render_user_tables; } 2>/dev/null | _user_table_rows) || return 0
     _have=$(_user_table_rows < "$1") || return 0
     if [ "$_web" = true ]; then
+        ! _web_without_users "$1" || return 1
         _want=$(printf '%s\n' "$_want" | sed -n 's/^\[access\.users\] \([A-Za-z0-9_-]*\) = .*/\1/p')
         _have=$(printf '%s\n' "$_have" | sed -n 's/^\[access\.users\] \([A-Za-z0-9_-]*\) = .*/\1/p' |
             { grep -xF -- "$(printf '%s\n' "${SECRETS_LABELS[@]}")" || true; })
@@ -2391,10 +2392,16 @@ _publish_primary_telemt_config() (
 
 # Does the running engine refuse this config? Prints its reason, without the quoted
 # source lines and keys. A stopped, restarting or older engine cannot answer and never
-# blocks a config. $1 must be a file in CONFIG_DIR, which the container mounts.
+# blocks a config. A config with a WEB endpoint is then checked in a container that only
+# lives for this. $1 must be a file in CONFIG_DIR, which the container mounts.
 _engine_rejects_config() {
-    local _out
-    _out=$(docker exec "$CONTAINER_NAME" telemt healthcheck "/etc/telemt/$(basename "$1")" --mode liveness 2>&1) && return 1
+    local _out _image _check=(telemt healthcheck "/etc/telemt/$(basename "$1")" --mode liveness)
+    _out=$(docker exec "$CONTAINER_NAME" "${_check[@]}" 2>&1) && return 1
+    if [[ "$_out" != *"config load failed"* ]] && _has_web_section "$1"; then
+        _image=$(get_docker_image)
+        docker image inspect "$_image" >/dev/null 2>&1 || return 1
+        _out=$(docker run --rm --network none -v "${CONFIG_DIR}:/etc/telemt:ro" "$_image" "${_check[@]:1}" 2>&1) && return 1
+    fi
     [[ "$_out" == *"config load failed"* ]] || return 1
     # It cannot see the file: containers made by old versions mount only config.toml
     [[ "$_out" != *"(os error "* ]] || return 1
@@ -6819,7 +6826,7 @@ _apply_web_archive() (
 _restore_archived_web() (
     umask 077
     set -o pipefail
-    local file="$1" mode="$2" force="${3:-false}" has_web tmp secret_name staged_secrets
+    local file="$1" mode="$2" force="${3:-false}" has_web tmp secret_name staged_secrets candidate="" reason
     has_web=$(tar -tzf "$file" | awk '{
         path = $0
         while (sub(/^[.]\/+/, "", path)) {}
@@ -6838,7 +6845,7 @@ _restore_archived_web() (
         return 1
     fi
     tmp=$(mktemp -d) || return 1
-    trap 'rm -rf -- "$tmp"' EXIT
+    trap 'rm -rf -- "$tmp" ${candidate:+"$candidate"}' EXIT
     mkdir "$tmp/archive" || return 1
     secret_name=$(basename "$SECRETS_FILE")
     _extract_verified_web_archive "$file" "$tmp/archive" "$secret_name" && _keep_archive_data "$tmp/archive" || return 1
@@ -6849,6 +6856,17 @@ _restore_archived_web() (
     fi
     _telemt_web_config check-native "$staged_secrets" "$tmp/archive/web_state/.web-import.json" \
         "$tmp/archive/web_state/config.toml" || return 1
+    if _web_without_users "$tmp/archive/web_state/config.toml"; then
+        _telemt_web_config repair "$tmp/archive/web_state/config.toml" || return 1
+    fi
+    # The engine can only look into CONFIG_DIR
+    mkdir -p -- "$CONFIG_DIR" && candidate=$(mktemp "${CONFIG_DIR}/.web-candidate.XXXXXX") &&
+        cat "$tmp/archive/web_state/config.toml" > "$candidate" || return 1
+    if reason=$(_engine_rejects_config "$candidate"); then
+        log_error "The engine refuses the configuration in this archive: ${reason}"
+        return 1
+    fi
+    rm -f -- "$candidate"
     _safety_backup "$mode" "$force" || return 1
     # Before the engine starts with these settings: then the lists have to be there
     if [ -f "$tmp/archive/$(basename "$SETTINGS_FILE")" ]; then
@@ -17667,7 +17685,7 @@ FLEET_JSON
             _rlbl="${REPL_LABELS[$k]:-slave-$k}"
             [ -z "$_rhost" ] && continue
             local _remote_json
-            _remote_json=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "${INSTALL_DIR}/mtproxymax fleet collect >/dev/null 2>&1 && cat ${FLEET_DATA_DIR}/node-\$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9_-').json 2>/dev/null || head -n 1 ${FLEET_DATA_DIR}/node-*.json 2>/dev/null" 2>/dev/null || true)
+            _remote_json=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "$_rport" -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "${_ruser}@${_rhost}" "$(_slave_command "${INSTALL_DIR}/mtproxymax fleet collect >/dev/null 2>&1 && cat ${FLEET_DATA_DIR}/node-\$(hostname 2>/dev/null | tr -cd 'a-zA-Z0-9_-').json 2>/dev/null || head -n 1 ${FLEET_DATA_DIR}/node-*.json 2>/dev/null")" 2>/dev/null || true)
             if [ -n "$_remote_json" ] && echo "$_remote_json" | grep -c '"hostname":' >/dev/null; then
                 echo "$_remote_json" > "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
                 chmod 600 "${FLEET_DATA_DIR}/node-slave-${_rlbl}.json" 2>/dev/null || true
@@ -18758,13 +18776,17 @@ webhook_send() {
 
 # Event alert: to the admin chat and the webhooks. Returns 1 when Telegram did not accept
 # it. A caller that tries again later gives the event a name in $2, so that the webhooks
-# get it only once. Without a name every call is a new event.
+# get it only once. Without a name every call is a new event. "later" in $3: Telegram did
+# not answer a moment ago, so only the webhooks are tried and the event stays pending.
 declare -A _TG_ALERT_PENDING=()
 tg_send() {
     local _rc=0 _event="${2:-}"
     # Webhooks also work without Telegram
-    [ "${TELEGRAM_ENABLED:-false}" != "true" ] || \
+    if [ "${3:-}" = later ]; then
+        _rc=1
+    elif [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
         _tg_send_pieces "$TELEGRAM_CHAT_ID" "$(_tg_header)" "$(printf '%b' "$1")" >/dev/null || _rc=1
+    fi
     [ -n "$_event" ] && [ -n "${_TG_ALERT_PENDING["$_event"]:-}" ] || webhook_send "$1" 2>/dev/null || true
     [ -z "$_event" ] || _TG_ALERT_PENDING["$_event"]="${_rc#0}"
     return "$_rc"
@@ -20657,7 +20679,7 @@ _tg_pending_run() {
             if ! [[ "$chat" =~ ^[1-9][0-9]*$ ]] || [ "$(_check_tg_role "$chat")" != superadmin ]; then
                 return 1
             fi
-            local label domain extra
+            local label domain extra _out
             read -r label domain extra <<< "$value"
             if ! _cb_label_ok "$label" || [ -n "$extra" ]; then
                 tg_send_to "$chat" '❌ Enter a username and, optionally, one WEB domain.'
@@ -20665,8 +20687,11 @@ _tg_pending_run() {
             fi
             local -a arguments=("$label")
             [ -z "$domain" ] || arguments+=("$domain")
-            if "${INSTALL_DIR}/mtproxymax" web add "${arguments[@]}" >/dev/null 2>&1; then
-                tg_send_to "$chat" '✅ WEB user saved. Telemt reload requested.'
+            if _out=$("${INSTALL_DIR}/mtproxymax" web add "${arguments[@]}" 2>&1); then
+                case "$_out" in
+                    *"does not run"*) tg_send_to "$chat" '✅ WEB user saved. The proxy does not run.' ;;
+                    *) tg_send_to "$chat" '✅ WEB user saved. Telemt reload requested.' ;;
+                esac
                 _cb_send_web_links "$chat" "$label"
             else
                 tg_send_to "$chat" '❌ Could not add the WEB user. Check the username and WEB endpoint on the server.'
@@ -22274,12 +22299,18 @@ _cb_web_action() {
             ;;
         enable|disable|rotate|remove)
             _cb_label_ok "$label" || return 1
-            if ! "${INSTALL_DIR}/mtproxymax" web "$action" "$label" >/dev/null 2>&1; then
+            local _out
+            if ! _out=$("${INSTALL_DIR}/mtproxymax" web "$action" "$label" 2>&1); then
                 _CB_TOAST="WEB access change failed. Check the server."
+                [[ "$_out" != "Not removed: "* ]] || _CB_TOAST="${_out:0:190}"
                 _CB_ALERT="true"
                 return 1
             fi
-            _CB_TOAST="Access saved. Telemt reload requested."
+            case "$_out" in
+                *"endpoint is off"*) _CB_TOAST="Removed. No WEB user is left, so the WEB endpoint is off. Normal links are not affected." ;;
+                *"does not run"*) _CB_TOAST="Access saved. The proxy does not run." ;;
+                *) _CB_TOAST="Access saved. Telemt reload requested." ;;
+            esac
             if [ "$action" = rotate ]; then
                 _cb_send_web_links "$_CB_CHAT" "$label" || _CB_TOAST="Key saved. Use Link to retry delivery."
                 _cb_render_web_profile "$label" "$page" s
@@ -23002,9 +23033,11 @@ while true; do
                         1d) _text="⚠️ *Expiry Warning*\n\nSecret *${label}* expires in *less than 24 hours* (${_ex})" ;;
                         *) _text="⚠️ *Expiry Warning*\n\nSecret *${label}* expires in *$(( (_left + 86399) / 86400 )) day(s)* (${_ex})" ;;
                     esac
-                    # After one failure the rest waits for the next round, or many alerts
-                    # would hold up the loop for as long as Telegram is unreachable
-                    [ "$_expiry_ok" = true ] && tg_send "$_text" "$_key" || { _expiry_ok=false; continue; }
+                    # After one failure Telegram gets the rest in the next round, or many
+                    # alerts would hold up the loop for as long as it is unreachable. The
+                    # webhooks get them now.
+                    if [ "$_expiry_ok" != true ]; then tg_send "$_text" "$_key" later || true; continue; fi
+                    tg_send "$_text" "$_key" || { _expiry_ok=false; continue; }
                 fi
                 _expiry_sent+="${_key}"$'\n'
             done < "$SECRETS_FILE"
@@ -23491,6 +23524,19 @@ _REPLICATED_FILES=(
     failover.conf eco_mode.conf
 )
 
+# Script $1 in the form that a slave gets over SSH. INSTALL_DIR there is open to root only,
+# so another SSH user runs it with sudo, unless the folder was given to that user.
+_slave_command() {
+    local _quote="'\\''"
+    [ "${REPLICATION_SSH_USER:-root}" != root ] || { printf '%s' "$1"; return 0; }
+    printf "%s sh -c '%s'" "$(_slave_sudo)" "${1//\'/$_quote}"
+}
+
+# The start of a command line on a slave: becomes "sudo -n" there, or nothing
+_slave_sudo() {
+    printf '$([ "$(id -u)" = 0 ] || [ -w "%s" ] || echo sudo -n)' "$INSTALL_DIR"
+}
+
 # Runs on a slave, started by its master after a sync: makes the engine use the files that
 # were copied. $1: files that changed, $2: files the master sent, $3: files the master no
 # longer has. Returns 1 when the engine does not work with them; the master shows that.
@@ -23575,6 +23621,18 @@ _drop_foreign_web_state() {
         log_warn "Put aside a WEB import record of the master; WEB endpoints are not replicated"
 }
 
+# Is the WEB endpoint in this engine config turned on? "web remove" of the last user turns
+# it off, because the engine refuses an endpoint without users.
+_web_enabled() {
+    awk '/^\[/ { on = ($0 == "[web]") } on && /^enabled = true/ { f = 1 } END { exit !f }' "$1" 2>/dev/null
+}
+
+# Does the engine refuse this config because a WEB domain has no user? "web remove" of v1.5
+# could leave it like that. The next reload or start repairs it.
+_web_without_users() {
+    _web_enabled "$1" && grep -c '^profiles = \[\]' "$1" >/dev/null
+}
+
 # Does this engine config contain a WEB endpoint?
 _has_web_section() {
     grep -cE '^[[:space:]]*\[\[?[[:space:]]*web[[:space:]]*[].]' "$1" >/dev/null 2>&1
@@ -23595,7 +23653,7 @@ INSTALL_DIR="${INSTALL_DIR}"
 REPLICATED_FILES=(${_REPLICATED_FILES[*]})
 SYNC_HDR_EOF
     # The list of slaves is written completely or not at all, as in the manager
-    declare -f _mktemp _write_file_checked _move_file_synced _replace_file_checked >> "$script_path"
+    declare -f _mktemp _write_file_checked _move_file_synced _replace_file_checked _slave_command _slave_sudo >> "$script_path"
     cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 REPLICATION_FILE="${INSTALL_DIR}/replication.conf"
@@ -23716,8 +23774,8 @@ do_sync() {
     local ssh_cmd=(ssh -n -i "$ssh_key" -p "$port" -o BatchMode=yes -o ConnectTimeout=10
         -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=5 -o ServerAliveCountMax=6
         "${REPLICATION_SSH_USER}@${host}")
-    local output rc role had
-    output=$("${ssh_cmd[@]}" "cd '${INSTALL_DIR}' 2>/dev/null || { echo mtproxymax-role=none; exit 0; }
+    local output rc role had script
+    script="cd '${INSTALL_DIR}' 2>/dev/null || { echo mtproxymax-role=none; exit 0; }
 role=\$(sed -n \"s/^REPLICATION_ROLE='\([a-z]*\)'.*/\1/p\" settings.conf 2>/dev/null | tail -n 1)
 echo \"mtproxymax-role=\${role:-unknown}\"
 if [ \"\$role\" != master ] && [ ! -e .replicated_files ] && [ -e settings.conf ]; then
@@ -23732,9 +23790,13 @@ u=\$(up)
 if [ \"\$u\" != true ] && [ '${last}' != stopped ]; then sleep 5; u=\$(up); fi
 # No container. A login that may not ask Docker says nothing.
 if [ -z \"\$u\" ] && { [ \"\$(id -u)\" = 0 ] || docker ps -q >/dev/null 2>&1; }; then u=false; fi
-echo \"mtproxymax-up=\$u\"" 2>&1)
+echo \"mtproxymax-up=\$u\""
+    output=$("${ssh_cmd[@]}" "$(_slave_command "$script")" 2>&1)
     rc=$?
-    if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$output" | grep -c 'sudo: ' >/dev/null; then
+        log_sync "ERROR [${label}/${host}]: the SSH user ${REPLICATION_SSH_USER} needs sudo without a password on that server, because ${INSTALL_DIR} is open to root only: $(printf '%s\n' "$output" | grep -m 1 'sudo: ')"
+        return 1
+    elif [ "$rc" -ne 0 ]; then
         log_sync "ERROR [${label}/${host}]: SSH login failed: $(first_error "$output")"
         return 1
     fi
@@ -23777,6 +23839,7 @@ echo \"mtproxymax-up=\$u\"" 2>&1)
         done
     fi
 
+    [ "${REPLICATION_SSH_USER:-root}" = root ] || exclude_args+=(--rsync-path="$(_slave_sudo) rsync")
     output=$(rsync -az --checksum --itemize-changes "${exclude_args[@]}" \
         --timeout=30 \
         -e "ssh ${ssh_opts}" \
@@ -23808,7 +23871,7 @@ echo \"mtproxymax-up=\$u\"" 2>&1)
 elif [ \"\$(id -u)\" = 0 ]; then \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'
 else sudo -n \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'; fi
 echo \"mtproxymax-rc=\$?\"; } 2>&1 | { trap '' PIPE HUP; while IFS= read -r l; do printf '%s\\n' \"\$l\" 2>/dev/null || :; done; }"
-            r_out=$("${ssh_cmd[@]}" "$remote_cmd" 2>&1)
+            r_out=$("${ssh_cmd[@]}" "$(_slave_command "$remote_cmd")" 2>&1)
             r_rc=$?
             f=$(printf '%s\n' "$r_out" | sed -n 's/^mtproxymax-rc=\([0-9]*\)$/\1/p' | tail -n 1)
             [ "$r_rc" -ne 0 ] || r_rc="${f:-0}"
@@ -24053,7 +24116,8 @@ replication_setup_wizard() {
     echo ""
     echo -e "  ${BOLD}Step 2b: SSH User${NC}"
     echo ""
-    echo -e "  ${DIM}User account on slave servers for SSH/rsync (default: root)${NC}"
+    echo -e "  ${DIM}User account on slave servers for SSH/rsync (default: root). Another user needs${NC}"
+    echo -e "  ${DIM}sudo without a password there, because ${INSTALL_DIR} is open to root only.${NC}"
     echo -en "  SSH user [${REPLICATION_SSH_USER:-root}]: "
     local ssh_user_input; read -r ssh_user_input || { load_settings; _prompt_cancelled "$_cancel_note"; return 1; }
     if [ -n "$ssh_user_input" ]; then
@@ -24151,6 +24215,7 @@ replication_setup_wizard() {
         exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh" --exclude="mtproxy/config.toml" --exclude="mtproxy/config-*.toml" --exclude="*.pid" --exclude="*.lock" --exclude="exports" --exclude="snapshots" --exclude="evacuation" --exclude=".webui_token")
         for ex in "${_REPLICATED_FILES[@]}"; do exclude_args+=(--include="/${ex}"); done
         exclude_args+=(--exclude="*")
+        [ "${REPLICATION_SSH_USER:-root}" = root ] || exclude_args+=(--rsync-path="$(_slave_sudo) rsync")
         rsync -az --checksum --dry-run --itemize-changes "${exclude_args[@]}" \
             --timeout=10 \
             -e "ssh -i ${REPLICATION_SSH_KEY_PATH} -p ${REPL_PORTS[0]} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
@@ -24239,12 +24304,15 @@ replication_test() {
         result=$(ssh -i "${REPLICATION_SSH_KEY_PATH}" -p "${port}" \
             -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
             "${REPLICATION_SSH_USER}@${host}" \
-            "docker ps --filter name=mtproxymax --format '{{.Status}}' 2>/dev/null; echo ssh_ok" 2>&1 || true)
+            "$(_slave_command "docker ps --filter name=mtproxymax --format '{{.Status}}' 2>/dev/null || echo unknown; echo ssh_ok")" 2>&1 || true)
 
         if echo "$result" | grep -c "ssh_ok" >/dev/null; then
             local docker_status
-            docker_status=$(echo "$result" | grep -v "ssh_ok" | head -1)
+            docker_status=$(echo "$result" | { grep -vE 'ssh_ok|^Warning: Permanently' || true; } | head -1)
             echo -e "${GREEN}SSH OK${NC} | docker: ${docker_status:-not running}"
+        elif echo "$result" | grep -c 'sudo: ' >/dev/null; then
+            echo -e "${RED}SSH OK, but a sync cannot work${NC} ($(echo "$result" | grep -m 1 'sudo: '))"
+            echo -e "    The SSH user ${REPLICATION_SSH_USER} needs sudo without a password there, because ${INSTALL_DIR} is open to root only"
         else
             echo -e "${RED}FAILED${NC} ($(echo "$result" | tail -1))"
         fi
@@ -28792,12 +28860,16 @@ list_web_users() {
 change_web_access() (
     umask 077
     local action="$1" user="$2" config="${CONFIG_DIR}/config.toml"
-    local original candidate
+    local original candidate reason running=false
     exec 8>"${CONFIG_DIR}/.config.lock" || return 1
     _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
-    if ! is_proxy_running || ! _engine_config_in_sync "$config" "$CONTAINER_NAME"; then
-        log_error "The running Telemt config could not be verified. WEB access was not changed."
-        return 1
+    # A stopped or crashing engine reads the config at its next start
+    if is_proxy_running && [ "$(proxy_state)" != restarting ]; then
+        running=true
+        if ! _engine_config_in_sync "$config" "$CONTAINER_NAME"; then
+            log_error "The running Telemt config could not be verified. WEB access was not changed."
+            return 1
+        fi
     fi
 
     original=$(mktemp "${CONFIG_DIR}/.web-original.XXXXXX") || return 1
@@ -28805,10 +28877,15 @@ change_web_access() (
     candidate=$(mktemp "${CONFIG_DIR}/.web-candidate.XXXXXX") || return 1
     cat "$config" > "$original" || return 1
     _telemt_web_config "$action" "$original" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$user" "$candidate" "${@:3}" || return 1
+    if reason=$(_engine_rejects_config "$candidate"); then
+        log_error "The engine refuses this change: ${reason}"
+        return 1
+    fi
 
     # Keep the config inode. Never restart the proxy as a fallback for a WEB action.
-    if ! cat "$candidate" > "$config" || ! _engine_config_in_sync "$config" "$CONTAINER_NAME" ||
-       ! docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null 2>&1; then
+    if ! cat "$candidate" > "$config" || { [ "$running" = true ] &&
+       { ! _engine_config_in_sync "$config" "$CONTAINER_NAME" ||
+         ! docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null 2>&1; }; }; then
         if ! cat "$original" > "$config"; then
             log_error "WEB update failed and the previous config could not be restored."
             return 1
@@ -28818,7 +28895,14 @@ change_web_access() (
     fi
     audit_log "web $action $user"
     _refresh_portal
-    printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
+    if [ "$running" = true ]; then
+        printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
+    else
+        printf 'WEB access saved for %s. The proxy does not run; to start it: mtproxymax start\n' "$user"
+    fi
+    if [ "$action" = remove ] && [ -z "$(list_web_users 2>/dev/null)" ] && ! _web_enabled "$config"; then
+        printf 'No WEB user is left, so the WEB endpoint is off. Normal links are not affected. To turn it on again: mtproxymax web add <user>\n'
+    fi
 )
 
 prepare_web_config() (
@@ -29063,6 +29147,9 @@ def describe(config):
             account = "present" if user in users else "missing"
             lines.append(f"    Profile: {user}  secret mode={mode}  access user={account}")
 
+    if vhosts and not enabled and not any(array(vhost.get("profiles", [])) for vhost in vhosts):
+        lines.append("  Off, because it has no WEB user. To turn it on: mtproxymax web add <user>")
+
     return lines
 
 
@@ -29096,6 +29183,18 @@ def web_users(config, *, require_profiles=True):
             raise ConfigError("A WEB profile references a missing or invalid access user.")
         credentials[user] = key
     return credentials
+
+
+def switch_off_empty(web):
+    # The engine refuses the whole config, so nobody could connect any more, when WEB is
+    # enabled and one of its domains has no user. "web remove" of v1.5 left configs like that.
+    if web.get("enabled") is not True:
+        return
+    used = [vhost for vhost in web["vhosts"] if array(vhost.get("profiles", []))]
+    if used:
+        web["vhosts"] = used
+    else:
+        web["enabled"] = False
 
 
 def apply_changes(imported, baseline, generated):
@@ -29244,12 +29343,22 @@ def web_links(config, user):
     return links
 
 
-def add_web_user(config, user, host, native):
+def add_web_user(config, user, host, native, imported):
     users = config.setdefault("access", {}).setdefault("users", {})
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}", user) or user in users or user in native:
         raise ConfigError("Choose a new WEB username of at most 32 letters, digits, underscores or hyphens. It cannot start with a hyphen.")
-    targets = [vhost for vhost in config["web"]["vhosts"] if exact_web_hosts(vhost)
-               and (not host or host.lower() in [name.lower() for name in exact_web_hosts(vhost)])]
+    vhosts = config["web"]["vhosts"]
+    if not any(array(vhost.get("profiles", [])) for vhost in vhosts):
+        # Off because the last user was removed: now it is needed again
+        config["web"]["enabled"] = imported["web"].get("enabled", False)
+    def matching(entries):
+        return [vhost for vhost in entries if exact_web_hosts(vhost)
+                and (not host or host.lower() in [name.lower() for name in exact_web_hosts(vhost)])]
+    targets = matching(vhosts)
+    if host and not targets:
+        # A domain that switch_off_empty has taken out
+        targets = [{**vhost, "profiles": []} for vhost in matching(imported["web"]["vhosts"])]
+        vhosts.extend(targets)
     if len(targets) != 1:
         raise ConfigError("Specify the exact domain of one configured WEB endpoint.")
     users[user] = secrets.token_hex(16)
@@ -29590,15 +29699,26 @@ def run(action, config_path, *args):
         Path(args[2]).write_text(apply_prepared(live, config, Path(args[1]), tomli_w), encoding="utf-8")
         return
 
+    if action == "repair":
+        switch_off_empty(config["web"])
+        config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+        return
+
     if action in mutations:
         if action == "add":
-            add_web_user(config, user, args[4] if len(args) > 4 else "", native)
+            add_web_user(config, user, args[4] if len(args) > 4 else "", native, imported)
         elif action == "rotate":
             config["access"]["users"][user] = secrets.token_hex(16)
         elif action == "remove":
-            for vhost in config["web"]["vhosts"]:
+            vhosts = config["web"]["vhosts"]
+            left = [[profile for profile in vhost.get("profiles", []) if profile["user"] != user] for vhost in vhosts]
+            for vhost, profiles in zip(vhosts, left):
+                if config["web"].get("enabled") and any(left) and vhost.get("profiles") and not profiles:
+                    host = vhost.get("host") or ", ".join(vhost.get("hosts", []))
+                    raise ConfigError(f"Not removed: this is the last WEB user of {host}, and each domain needs one. "
+                                      "Disable the user, or add another one there first.")
                 if "profiles" in vhost:
-                    vhost["profiles"] = [profile for profile in vhost["profiles"] if profile["user"] != user]
+                    vhost["profiles"] = profiles
             access = config["access"]
             for field in web_access_fields(access):
                 set_web_user_value(access, field, user, None)
@@ -29608,6 +29728,7 @@ def run(action, config_path, *args):
             set_web_user_value(config["access"], WEB_USER_FIELDS[field], user, limit)
         else:
             set_web_user_value(config["access"], "user_enabled", user, False if action == "disable" else None)
+        switch_off_empty(config["web"])
         rendered = tomli_w.dumps(config)
         web_users(load_config(rendered), require_profiles=False)
         Path(args[3]).write_text(rendered, encoding="utf-8")
@@ -29627,6 +29748,7 @@ def run(action, config_path, *args):
         active = active_web_users(live, imported, baseline)
         known = web_users(imported)
         merged["web"] = {**merged["web"], "vhosts": live["web"]["vhosts"]}
+        switch_off_empty(merged["web"])
         merged_access = merged.setdefault("access", {})
         current_access = live.get("access", {})
         generated_access = config.get("access", {})

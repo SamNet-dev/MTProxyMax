@@ -226,7 +226,7 @@ check "notes from before a reboot are not used" "2 15 65536 " "$(now)"
 
 # ── What a WEB restore leaves (Scli5) ────────────────────────
 web_archive() { # makes $TEST_ROOT/web.tgz with settings of a server that blocks aa
-    local d="$TEST_ROOT/arch"; mkdir -p "$d/web_state"
+    local d="$TEST_ROOT/arch"; mkdir -p "$d/web_state"; : > "$d/web_state/config.toml"
     sed "s/^BLOCKLIST_COUNTRIES=.*/BLOCKLIST_COUNTRIES='aa'/" "$SETTINGS_FILE" > "$d/settings.conf"
     tar -czf "$TEST_ROOT/web.tgz" -C "$d" .
 }
