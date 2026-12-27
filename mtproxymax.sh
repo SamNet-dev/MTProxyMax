@@ -7739,6 +7739,10 @@ run_export_client() {
 run_export_report() {
     local format="${1:-html}"
     local outfile="${2:-}"
+    case "${format,,}" in
+        html | csv) format="${format,,}" ;;
+        *) log_error "Unknown report format '${format}' (use html or csv)"; return 1 ;;
+    esac
     load_settings
     load_secrets
     _load_all_cumulative_user_stats 2>/dev/null || true
@@ -7768,10 +7772,6 @@ PY
         _ui=${_batch_cum_in["$_lbl"]:-0}
         _uo=${_batch_cum_out["$_lbl"]:-0}
         _b=$((_ui + _uo))
-        if [ "$_b" -eq 0 ] && [ -f "$STATUS_JSON_FILE" ]; then
-            _b=$(awk -v l="$_lbl" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-            [[ "${_b:-}" =~ ^[0-9]+$ ]] || _b=0
-        fi
         printf '%s' "$_b"
     }
 
@@ -20850,6 +20850,10 @@ _json_escape() {
     s="${s//$'\r'/\\r}"  # carriage return
     s="${s//$'\n'/\\n}"  # newline
     s="${s//$'\t'/\\t}"  # tab
+    if [[ "$s" == *[$'\001'-$'\037\177']* ]]; then
+        # JSON allows no other control characters
+        s=$(printf '%s' "$s" | tr -d '\001-\037\177')
+    fi
     printf '%s' "$s"
 }
 
