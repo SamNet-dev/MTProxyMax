@@ -340,7 +340,7 @@ Lockdown switches on the **Kernel SYN Shield**, the **ultra** stealth preset and
 
 - **Eco-Mode (`mtproxymax eco-mode [on|off|status]`):** Limits the kernel socket buffers (`rmem_max`/`wmem_max` to `131072`) to save memory on 256MB/512MB servers. It stays on after a reboot.
 - **Decoy (`mtproxymax decoy [status|off]`):** Shows what scanners without a valid secret get as an answer. MTProxyMax has no decoy website of its own; use `mtproxymax cover-shield` to send probes to a real one.
-- **Country Geo-Fencing (`mtproxymax geofence [allow|block|add|remove|status|off] <codes>`):** `geofence allow DE,FR` lets only these countries in, `geofence block CN` lets all but these in. It is another way to set the same list as [Geo-Blocking](#-geo-blocking).
+- **Country Geo-Fencing (`mtproxymax geofence [allow|block|add|remove|status|off] <codes>`):** `geofence allow DE,FR` lets only these countries in, `geofence block CN` lets all but these in. It is another way to set the same list as [Geo-Blocking](#-geo-blocking). `geofence off` clears the list, and the next country you `add` is blocked again.
 - **Network Fault Test (`mtproxymax chaos-test [drop|latency|restore|status]`):** Adds 5% packet loss or 100 ms latency to the loopback interface with Linux `tc netem`. Only for test servers; `chaos-test restore` removes it.
 - **IP Reputation (`mtproxymax ip-score [check|status]`):** Asks the Spamhaus blocklist about the server's public IPv4 address and shows whether the proxy port is open. It cannot tell whether a country blocks the address.
 
@@ -374,7 +374,7 @@ If users report sudden connection drops or severe DPI throttling during internet
 ### 🏎️ Per-IP Bandwidth Shaping (QoS) & Quota Intelligence
 
 - **Kernel Traffic Shaping (`mtproxymax qos set <mbps>`):** A speed limit per IP address and direction in Mbit/s, enforced by the kernel firewall (needs iptables). Up to v1.5 the real limit was 8 times the number you typed. The update keeps the speed and corrects the number, so `qos set 5` becomes `40`; run `qos set 5` again if you want a real 5 Mbit/s.
-- **Speed per Port (`mtproxymax speed-limit set <port|global> <down_kbps> [up_kbps]`):** One limit for a port, or for all proxy ports together (`global`). Not per user. Refused when the network interface already has traffic shaping of its own.
+- **Speed per Port (`mtproxymax speed-limit set <port|global> <down_kbps> [up_kbps]`):** One limit for a port, or for all proxy ports together (`global`). Not per user. The limit follows a change of the proxy port. Ports of `port-pool` and `port-hop` only lead to the proxy port and share its limit. Refused when the network interface already has traffic shaping of its own.
 - **Off-Peak Happy Hours (`mtproxymax happy-hours set 02:00-08:00`):** Define unmetered schedule windows. Traffic during Happy Hours does not count towards user quotas and is left out of the per-user usage; it still appears in `connection.log`.
 - **Expiry Notifications:** The background service sends one message to the admin chat and webhooks 7 days, 3 days and 24 hours before an account expires, and one after it. `mtproxymax notify-expiry` sends a list of all accounts that expire within 7 days, whenever you run it.
 - **Abnormal Bandwidth Check (`mtproxymax abuse-watch`):** Lists accounts with more than 50GB of traffic. Run it when you want to check.

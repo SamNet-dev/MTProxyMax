@@ -5588,8 +5588,8 @@ _banlist_matches() {
     return 0
 }
 
-ban_ip() {
-    check_root
+ban_ip() { _with_firewall_lock _ban_ip_locked "$@"; }
+_ban_ip_locked() {
     local ip="$1" _mine
     [ -z "$ip" ] && { log_error "Usage: mtproxymax ban <ip|cidr>"; return 1; }
     _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
@@ -5624,8 +5624,8 @@ ban_ip() {
     log_success "Banned ${ip}"
 }
 
-unban_ip() {
-    check_root
+unban_ip() { _with_firewall_lock _unban_ip_locked "$@"; }
+_unban_ip_locked() {
     local ip="$1" _found=false _saved _line _text=""
     [ -z "$ip" ] && { log_error "Usage: mtproxymax unban <ip|cidr>"; return 1; }
     _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
@@ -5657,7 +5657,7 @@ bans_list() {
     draw_header "BANNED IPs"
     echo ""
     if [ -f "$BANLIST_FILE" ] && [ -s "$BANLIST_FILE" ]; then
-        local count=0
+        local count=0 ip
         while read -r ip; do
             [ -z "$ip" ] && continue
             echo -e "  ${RED}${SYM_CROSS}${NC} ${ip}"
@@ -5673,11 +5673,12 @@ bans_list() {
 
 # Restore bans from file (called on startup / after reboot)
 bans_reapply() {
+    local ip cmd
     [ -f "$BANLIST_FILE" ] || return 0
     while read -r ip; do
         [ -z "$ip" ] && continue
         _valid_ip_or_cidr "$ip" || continue
-        local cmd=iptables
+        cmd=iptables
         [[ "$ip" =~ : ]] && cmd=ip6tables
         command -v "$cmd" >/dev/null 2>&1 || continue
         $cmd -C INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || \
@@ -5836,8 +5837,8 @@ _activate_restored_state() {
     if is_proxy_running; then
         restart_proxy_container || _ok=false
     elif generate_telemt_config; then
-        bans_reapply 2>/dev/null || true
-        geoblock_reapply_all || true
+        apply_firewall_rules bans_reapply 2>/dev/null || true
+        apply_firewall_rules geoblock_reapply_all || true
         apply_firewall_rules 2>/dev/null || true
         log_info "The proxy is not running; this applies when it starts"
     else
@@ -7495,6 +7496,25 @@ run_upload_test() {
     echo ""
 }
 
+# Run function $1 with its arguments alone, with the settings as they are on the disk by
+# then. For a list (countries, ports, bans, speed limits), reading it, changing it and
+# loading its rules must be one step, or two commands at the same time lose a change.
+# Returns 1, with nothing changed, while another command keeps the lock.
+_FIREWALL_LOCK_HELD=false
+_with_firewall_lock() {
+    local _fw_lock _fw_rc=0
+    check_root
+    _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || {
+        log_error "Another command is changing the firewall. Nothing was changed. Try again."
+        return 1
+    }
+    _fw_lock="$_LOCK_FD"
+    local _FIREWALL_LOCK_HELD=true
+    if load_settings; then "$@" || _fw_rc=$?; else _fw_rc=1; fi
+    _release_file_lock "$_fw_lock"
+    return "$_fw_rc"
+}
+
 # Apply or clean up kernel firewall anti-DPI rules. One command at a time, and with the
 # settings as they are on the disk by then: two commands that delete and add the same
 # rules together leave duplicates, or rules that no longer match the settings.
@@ -7502,7 +7522,7 @@ apply_firewall_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
     (
         # Without the lock the rules still have to be applied
-        _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || true
+        [ "$_FIREWALL_LOCK_HELD" = true ] || _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || true
         load_settings || true
         "${1:-_apply_firewall_rules_locked}"
     )
@@ -8125,6 +8145,12 @@ run_lockdown() {
 
 # ── Multi-Port Pool Listener ──
 run_port_pool() {
+    case "${1:-}" in
+        add | remove) _with_firewall_lock _run_port_pool "$@" ;;
+        *) _run_port_pool "$@" ;;
+    esac
+}
+_run_port_pool() {
     local action="${1:-list}" _old _busy
     case "$action" in
         add)
@@ -9590,10 +9616,11 @@ run_geo_fence() {
         allow|whitelist|block|blacklist)
             check_root
             local cc mode="blacklist"
-            cc=$(printf '%s' "${2:-}" | tr -dc 'a-zA-Z0-9,')
+            cc=$(printf '%s' "${2:-}" | tr -dc 'a-zA-Z0-9,' | tr 'A-Z,' 'a-z\n' | awk 'NF && !seen[$0]++ { printf "%s%s", (n++ ? "," : ""), $0 }')
             [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence ${action,,} <US,GB,DE>"; return 1; }
             case "${action,,}" in allow|whitelist) mode="whitelist" ;; esac
-            _geoblock_set "$mode" "$cc" || return 1
+            _geoblock_prepare "$cc" || return 1
+            _with_firewall_lock _geoblock_set_locked "$mode" "$cc" || return 1
             rm -f "${INSTALL_DIR:?}/geofence.conf"
             geoblock_show
             log_success "Country filter is active in the firewall. It is the same list as in 'mtproxymax geoblock'."
@@ -11631,6 +11658,12 @@ run_resources() {
 
 # ── Dynamic Port Range Shadowing ──
 run_port_hop() {
+    case "${1:-}" in
+        add | remove | rm) _with_firewall_lock _run_port_hop "$@" ;;
+        *) _run_port_hop "$@" ;;
+    esac
+}
+_run_port_hop() {
     load_settings
     local action="${1:-list}" _old _busy
     case "$action" in
@@ -12790,7 +12823,7 @@ _prepare_proxy_start() {
 apply_host_state() {
     traffic_tracking_setup 2>/dev/null || true
     apply_firewall_rules geoblock_reapply_all || true
-    bans_reapply 2>/dev/null || true
+    apply_firewall_rules bans_reapply 2>/dev/null || true
     apply_firewall_rules maintenance_reapply 2>/dev/null || true
     apply_firewall_rules || log_warn "Some firewall rules could not be loaded. See: mtproxymax dpi-inspect"
     speed_limit_apply || true
@@ -12807,7 +12840,7 @@ stop_proxy_container() {
         docker update --restart=no "$CONTAINER_NAME" &>/dev/null || true
         if docker stop --timeout 10 "$CONTAINER_NAME" 2>/dev/null; then
             traffic_tracking_teardown
-            speed_limit_clear 2>/dev/null || true
+            apply_firewall_rules speed_limit_clear 2>/dev/null || true
             # Signal intentional stop — prevents bot auto-recovery from restarting
             echo "$(date +%s)" > /tmp/.mtproxymax_stopped 2>/dev/null || true
             log_success "Proxy stopped"
@@ -13413,8 +13446,16 @@ _download_country_cidrs() {
 
     log_info "Downloading IP list for ${code^^}..."
     local url="https://www.ipdeny.com/ipblocks/data/aggregated/${code}-aggregated.zone"
-    if ! curl -fsSL --max-time 30 "$url" -o "$cache_file" 2>/dev/null; then
-        rm -f "$cache_file"
+    local tmp; tmp=$(_mktemp "$GEOBLOCK_CACHE_DIR") || { log_error "Cannot create a temp file for the IP list"; return 1; }
+    # Some networks answer with a web page instead of the list
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 "$url" -o "$tmp" 2>/dev/null ||
+       ! grep -cE '^[0-9.]+/[0-9]+' "$tmp" >/dev/null || grep -cvE '^([0-9.]+/[0-9]+)?[[:space:]]*$' "$tmp" >/dev/null ||
+       ! mv -f "$tmp" "$cache_file"; then
+        rm -f "$tmp"
+        if [ -s "$cache_file" ]; then
+            log_warn "The IP list for ${code^^} could not be updated. The saved one stays in use."
+            return 0
+        fi
         log_error "Failed to download IP list for ${code^^} — check country code"
         return 1
     fi
@@ -13597,19 +13638,24 @@ geoblock_remove_all() {
 }
 
 
-# Use mode $1 (blacklist or whitelist) with the comma-separated countries $2, or nothing
-# when a list cannot be downloaded
-_geoblock_set() {
-    local mode="$1" list="${2,,}" code _old_mode="$GEOBLOCK_MODE" _old_list="$BLOCKLIST_COUNTRIES"
+# Everything that the countries $1 (comma-separated) need, before the firewall is locked
+_geoblock_prepare() {
+    local code
     local -a codes=()
-    IFS=',' read -ra codes <<< "$list"
+    IFS=',' read -ra codes <<< "$1"
     for code in "${codes[@]}"; do
         [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code '${code}' (use 2-letter ISO codes, e.g. us,de,ir)"; return 1; }
     done
     command -v iptables &>/dev/null || { log_error "Geo-blocking needs iptables, which is not installed. Nothing was changed."; return 1; }
     _ensure_ipset || return 1
     for code in "${codes[@]}"; do _download_country_cidrs "$code" || { log_error "Nothing was changed"; return 1; }; done
-    GEOBLOCK_MODE="$mode" BLOCKLIST_COUNTRIES="$(IFS=,; echo "${codes[*]}")"
+}
+
+# Use mode $1 (blacklist or whitelist) with the comma-separated countries $2. Call it with
+# _with_firewall_lock, after _geoblock_prepare.
+_geoblock_set_locked() {
+    local _old_mode="$GEOBLOCK_MODE" _old_list="$BLOCKLIST_COUNTRIES"
+    GEOBLOCK_MODE="$1" BLOCKLIST_COUNTRIES="$2"
     save_settings || return 1
     apply_firewall_rules geoblock_reapply_all && return 0
     GEOBLOCK_MODE="$_old_mode" BLOCKLIST_COUNTRIES="$_old_list"
@@ -13619,6 +13665,17 @@ _geoblock_set() {
     return 1
 }
 
+# Change only the mode. Without a country there is nothing to load.
+_geoblock_mode_locked() {
+    if [ -n "$BLOCKLIST_COUNTRIES" ]; then
+        _geoblock_set_locked "$1" "$BLOCKLIST_COUNTRIES" || return 1
+    else
+        GEOBLOCK_MODE="$1"
+        save_settings || return 1
+    fi
+    log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+}
+
 geoblock_add() {
     local code="${1,,}"
     [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"; return 1; }
@@ -13626,33 +13683,54 @@ geoblock_add() {
         log_info "Country '${code^^}' is already in the list"
         return 0
     fi
-    _geoblock_set "$GEOBLOCK_MODE" "${BLOCKLIST_COUNTRIES:+${BLOCKLIST_COUNTRIES},}${code}" || return 1
+    # The new one first: only that one can make it fail
+    _geoblock_prepare "${code}${BLOCKLIST_COUNTRIES:+,${BLOCKLIST_COUNTRIES}}" || return 1
+    _with_firewall_lock _geoblock_add_locked "$code"
+}
+_geoblock_add_locked() {
+    local code="$1"
+    if [[ ",$BLOCKLIST_COUNTRIES," != *",${code},"* ]]; then
+        _geoblock_set_locked "$GEOBLOCK_MODE" "${BLOCKLIST_COUNTRIES:+${BLOCKLIST_COUNTRIES},}${code}" || return 1
+    fi
     # shellcheck disable=SC2046
     log_success "Geo-${GEOBLOCK_MODE} active for ${code^^} (port $(echo $(_firewall_ports)))"
 }
 
+# Save the countries $1 that are left. Without any, the next country is one to block again:
+# a whitelist that stays behind would shut out everybody else.
+_geoblock_save_rest() {
+    local _old_mode="$GEOBLOCK_MODE"
+    BLOCKLIST_COUNTRIES="$1"
+    [ -n "$1" ] || GEOBLOCK_MODE="blacklist"
+    save_settings || return 1
+    [ "$GEOBLOCK_MODE" = "$_old_mode" ] ||
+        log_info "No country is left, so the mode is blacklist again: the next country you add is blocked"
+}
+
 geoblock_remove() {
-    local code="${1,,}" _left
-    [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code)"; return 1; }
+    [[ "${1,,}" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code)"; return 1; }
+    _with_firewall_lock _geoblock_remove_locked "${1,,}"
+}
+_geoblock_remove_locked() {
+    local code="$1" _left
     if [[ ",$BLOCKLIST_COUNTRIES," != *",${code},"* ]]; then
         log_info "Country '${code^^}' is not in the list"
         return 0
     fi
     _left=",${BLOCKLIST_COUNTRIES},"
     _left="${_left/,${code},/,}"; _left="${_left#,}"; _left="${_left%,}"
-    BLOCKLIST_COUNTRIES="$_left"
-    save_settings || return 1
+    _geoblock_save_rest "$_left" || return 1
     apply_firewall_rules geoblock_reapply_all || log_warn "Some geo-blocking rules could not be loaded"
     rm -f "${GEOBLOCK_CACHE_DIR:?}/${code:?}.zone"
     log_success "Removed ${code^^} — rules and cache cleared"
 }
 
-geoblock_clear() {
+geoblock_clear() { _with_firewall_lock _geoblock_clear_locked; }
+_geoblock_clear_locked() {
     local code
     local -a codes=()
     IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
-    BLOCKLIST_COUNTRIES=""
-    save_settings || return 1
+    _geoblock_save_rest "" || return 1
     apply_firewall_rules geoblock_reapply_all || true
     for code in "${codes[@]}"; do
         [ -n "$code" ] || continue
@@ -13668,6 +13746,8 @@ geoblock_clear() {
 geoblock_show() {
     if [ -z "$BLOCKLIST_COUNTRIES" ]; then
         echo -e "  ${BOLD}Geo-blocking:${NC} off"
+        [ "$GEOBLOCK_MODE" != "whitelist" ] ||
+            echo -e "  ${YELLOW}Mode: whitelist.${NC} As soon as you add a country, all others are blocked. To block single countries: mtproxymax geofence block <CC>"
         return 0
     fi
     if [ "$GEOBLOCK_MODE" = "whitelist" ]; then
@@ -13725,11 +13805,8 @@ show_geoblock_menu() {
             4)
                 local _mode="whitelist"
                 [ "$GEOBLOCK_MODE" = "blacklist" ] || _mode="blacklist"
-                if [ -z "$BLOCKLIST_COUNTRIES" ]; then
-                    GEOBLOCK_MODE="$_mode"
-                    save_settings && log_success "Geo-blocking mode: ${GEOBLOCK_MODE}" || true
-                elif _geoblock_set "$_mode" "$BLOCKLIST_COUNTRIES"; then
-                    log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+                if [ -z "$BLOCKLIST_COUNTRIES" ] || _geoblock_prepare "$BLOCKLIST_COUNTRIES"; then
+                    _with_firewall_lock _geoblock_mode_locked "$_mode" || true
                 fi
                 press_any_key
                 ;;
@@ -15954,12 +16031,12 @@ _root_qdisc() {
 }
 
 # Did this program create the root qdisc of interface $1? Up to v1.5-LTS it had the common
-# handle "1:", but only together with the chain MTPROXYMAX_QOS.
+# handle "1:", but only on the internet interface and together with the chain MTPROXYMAX_QOS.
 _own_root_qdisc() {
     case "$(_root_qdisc "$1")" in
         "qdisc htb ${_SPEED_TC_HANDLE}: root"*) return 0 ;;
         "qdisc htb 1: root"*" default 0x10 "* | "qdisc htb 1: root"*" default 10 "*)
-            command -v iptables >/dev/null 2>&1 && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1 ;;
+            [ "$1" = "$(_default_iface)" ] && command -v iptables >/dev/null 2>&1 && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
 }
@@ -15982,7 +16059,8 @@ speed_limit_clear() {
     return 0
 }
 
-speed_limit_apply() {
+speed_limit_apply() { apply_firewall_rules _speed_limit_apply_locked; }
+_speed_limit_apply_locked() {
     local i _p iface _q _h="$_SPEED_TC_HANDLE" _all _own=" " _gdown="" _gup="" _share _n=1 _down _parent _rate _class _rc=0
     speed_limit_clear
     load_speed_limits
@@ -16066,8 +16144,41 @@ _speed_upload_rule() {
     iptables -I "${_rule[@]}" 2>/dev/null
 }
 
-speed_limit_set() {
-    local target="$1" down="$2" up="${3:-$2}" i _before=""
+# What a limit for port $1 does: prints "proxy" for a port of the engine, "redirect" for one
+# whose packets go on to PROXY_PORT before they are counted, or "other".
+_speed_port_kind() {
+    local _r
+    if { _firewall_ports; _primary_ports; } | grep -cxF -- "$1" >/dev/null; then echo proxy; return 0; fi
+    for _r in ${PORT_POOL_PORTS//,/ } ${PORT_HOP_RANGES//,/ }; do
+        if [ "$1" -ge "${_r%%:*}" ] && [ "$1" -le "${_r##*:}" ]; then echo redirect; return 0; fi
+    done 2>/dev/null
+    echo other
+}
+
+# The primary port was $1 until now: its speed limit goes on to the new one
+speed_limit_follow_port() {
+    [ "$1" = "$PROXY_PORT" ] || _with_firewall_lock _speed_limit_follow_port_locked "$1"
+}
+_speed_limit_follow_port_locked() {
+    local i _at=""
+    load_speed_limits
+    for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
+        # The new port has a limit of its own
+        [ "${SPEED_LIMIT_TARGETS[$i]}" != "$PROXY_PORT" ] || return 0
+        [ "${SPEED_LIMIT_TARGETS[$i]}" != "$1" ] || _at="$i"
+    done
+    [ -n "$_at" ] || return 0
+    SPEED_LIMIT_TARGETS[$_at]="$PROXY_PORT"
+    if ! save_speed_limits || { is_proxy_running && ! speed_limit_apply; }; then
+        log_warn "The speed limit of port ${1} does not work for port ${PROXY_PORT}. See: mtproxymax speed-limit list"
+        return 1
+    fi
+    log_info "The speed limit of port ${1} now belongs to port ${PROXY_PORT}"
+}
+
+speed_limit_set() { _with_firewall_lock _speed_limit_set_locked "$@"; }
+_speed_limit_set_locked() {
+    local target="$1" down="$2" up="${3:-$2}" i _before="" _kind=proxy
     [ -z "$target" ] || [ -z "$down" ] && { log_error "Usage: mtproxymax speed-limit set <global|port_number> <down_kbps> [up_kbps]"; return 1; }
     _valid_uint_limit "$down" 100000000 && [ "$_VALID_VALUE" -ge 8 ] || { log_error "Down rate must be a number in kbps, 8 or more"; return 1; }
     down="$_VALID_VALUE"
@@ -16079,6 +16190,11 @@ speed_limit_set() {
             return 1
         fi
         target="$_VALID_VALUE"
+        _kind=$(_speed_port_kind "$target")
+        if [ "$_kind" = redirect ]; then
+            log_error "Port ${target} only leads to port ${PROXY_PORT}, so a limit for it does nothing. Limit port ${PROXY_PORT} instead."
+            return 1
+        fi
     fi
 
     local type="port"
@@ -16111,9 +16227,11 @@ speed_limit_set() {
         return 1
     fi
     log_success "QoS speed limit set for ${target}: ${down} kbps down / ${up} kbps up"
+    [ "$_kind" = proxy ] || log_warn "The proxy does not use port ${target}. This limits any other program on that port."
 }
 
-speed_limit_remove() {
+speed_limit_remove() { _with_firewall_lock _speed_limit_remove_locked "$@"; }
+_speed_limit_remove_locked() {
     local target="$1"
     [ -z "$target" ] && { log_error "Usage: mtproxymax speed-limit remove <global|port_number>"; return 1; }
     load_speed_limits
@@ -16140,7 +16258,8 @@ speed_limit_remove() {
     log_success "Removed QoS speed limit for ${target}"
 }
 
-speed_limit_remove_all() {
+speed_limit_remove_all() { _with_firewall_lock _speed_limit_remove_all_locked; }
+_speed_limit_remove_all_locked() {
     load_speed_limits
     SPEED_LIMIT_TARGETS=() SPEED_LIMIT_TYPES=() SPEED_LIMIT_DOWN=() SPEED_LIMIT_UP=() SPEED_LIMIT_ENABLED=()
     save_speed_limits || return 1
@@ -16160,7 +16279,14 @@ speed_limit_list() {
     local i st live="🟢 Active"
     { command -v tc && _own_root_qdisc "$(_default_iface)"; } >/dev/null 2>&1 || live="🔴 Not loaded"
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        st="$live"; [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || st="🔴 Disabled"
+        st="$live"
+        if [ "${SPEED_LIMIT_TYPES[$i]}" != "global" ]; then
+            case "$(_speed_port_kind "${SPEED_LIMIT_TARGETS[$i]}")" in
+                redirect) st="🔴 No effect, limit port ${PROXY_PORT}" ;;
+                other) st="🟡 Not a proxy port" ;;
+            esac
+        fi
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || st="🔴 Disabled"
         printf "  %-12s %-10s %-15s %-15s %-10s\n" "${SPEED_LIMIT_TARGETS[$i]}" "${SPEED_LIMIT_TYPES[$i]}" "${SPEED_LIMIT_DOWN[$i]}" "${SPEED_LIMIT_UP[$i]}" "$st"
     done
     echo -e "\n  ${DIM}'global' is the sum of all proxy ports. Other traffic of the server is not limited.${NC}"
@@ -23653,7 +23779,7 @@ restore_backup() {
     [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
     # A restart adds the restored bans, but does not know which ones are gone
     _ipt_delete_by_comment 'mtproxymax-ban' || true
-    bans_reapply || true
+    apply_firewall_rules bans_reapply || true
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
@@ -24652,11 +24778,14 @@ cli_main() {
             check_root
             if validate_port "$new_port"; then
                 [ "$new_port" = "$PROXY_PORT" ] || _check_proxy_port "$new_port" || return 1
+                local _old_port="$PROXY_PORT" _port_rc=0
                 engine_settings_begin
                 # Remove geoblock rules on old port before changing
-                [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
+                [ -z "$BLOCKLIST_COUNTRIES" ] || apply_firewall_rules geoblock_remove_all || true
                 PROXY_PORT="$new_port"
-                apply_engine_settings "Port changed to ${new_port}" || { geoblock_reapply_all || true; return 1; }
+                apply_engine_settings "Port changed to ${new_port}" || _port_rc=1
+                speed_limit_follow_port "$_old_port" || true
+                [ "$_port_rc" -eq 0 ] || { apply_firewall_rules geoblock_reapply_all || true; return 1; }
             else
                 log_error "Invalid port: ${new_port} (must be 1-65535)"
                 return 1
@@ -28504,11 +28633,14 @@ show_settings_menu() {
                         press_any_key
                         continue
                     fi
+                    local _old_port="$PROXY_PORT" _port_rc=0
                     engine_settings_begin
                     # Remove geoblock rules on old port before changing
-                    [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
+                    [ -z "$BLOCKLIST_COUNTRIES" ] || apply_firewall_rules geoblock_remove_all || true
                     PROXY_PORT="$p"
-                    apply_engine_settings "Port set to ${p}" || geoblock_reapply_all || true
+                    apply_engine_settings "Port set to ${p}" || _port_rc=1
+                    speed_limit_follow_port "$_old_port" || true
+                    [ "$_port_rc" -eq 0 ] || apply_firewall_rules geoblock_reapply_all || true
                 else
                     log_error "Invalid port (must be 1-65535)"
                 fi
