@@ -13677,12 +13677,15 @@ proxy_state() {
 
 # Wait until the engine accepts connections. Returns 0 when it does, 1 when it stopped or
 # keeps crashing, 2 when it is still starting after $3 seconds (default 25).
-# Usage: _wait_proxy_healthy [container] [port] [seconds]
+# $4: the ports of the config that the primary was started with. Another command can write its
+# own config meanwhile and restart afterwards, so the ports of either one count.
+# Usage: _wait_proxy_healthy [container] [port] [seconds] [ports at the start]
 _wait_proxy_healthy() {
     local _cname="${1:-$CONTAINER_NAME}" _port="${2:-}" _end _state _restarts _UPTIME
     _read_uptime
     _end=$((_UPTIME + ${3:-25}))
     while :; do
+        [ -z "${4:-}" ] || _port="$4 $(PROXY_PORT=$(awk -F'= *' '/^port *=/ { print $2 + 0; exit }' "${CONFIG_DIR}/config.toml" 2>/dev/null) _primary_ports)"
         _state=$(proxy_state "$_cname" "$_port")
         case "$_state" in
             running) return 0 ;;
@@ -13753,6 +13756,9 @@ _check_proxy_port() {
         END { exit !f }'; then
         log_error "Port ${_p} is used by the WEB endpoint of this proxy"; return 1
     fi
+    _port_blocked "$_p" || return 0
+    # The engine keeps its port for a moment while another command restarts it
+    _wait_for_other_restart
     _port_blocked "$_p" || return 0
     log_error "Port ${_p} is already in use by another process"
     return 1
@@ -13897,14 +13903,14 @@ _run_prepared_container() {
     # address, a busy port or a config error looks like a good start.
     log_info "Waiting for the engine to open port ${_ports}..."
     local _health=0
-    _wait_proxy_healthy || _health=$?
+    _wait_proxy_healthy "$CONTAINER_NAME" "" "" "$_ports" || _health=$?
 
     # Bans, geo-blocking, shields, limits and instances: also when the engine is not
     # there yet, because Docker keeps trying to start it.
     apply_host_state
 
     if [ "$_health" -ne 0 ]; then
-        _explain_unhealthy "$_health"
+        _explain_unhealthy "$_health" "$CONTAINER_NAME" "$_ports"
         return "$_health"
     fi
     log_success "Proxy is running on port ${_ports}"
@@ -13992,10 +13998,18 @@ _uninterrupted() {
     if [ "$1" = --no-lock ]; then
         shift
     elif [ "${_START_LOCK_HELD:-false}" != true ]; then
-        # The regular check holds the lock for a moment. Another start or stop takes longer:
-        # go on without it then.
-        local _START_LOCK_HELD=true
-        if _take_file_lock "${INSTALL_DIR}/.start.lock" 2; then _lock="$_LOCK_FD"; fi
+        # Another start or stop takes about 15 seconds. Without waiting for it, this one would
+        # remove the engine that the other one waits for. After a minute go on without the lock.
+        # So do at once the commands of the init system: who holds the lock may be waiting for
+        # them (the uninstaller, or a restart of Docker).
+        local _START_LOCK_HELD=true _start="${INSTALL_DIR}/.start.lock" _secs=60
+        if [ "$PPID" = 1 ] || [ "${RC_SVCNAME:-}" = mtproxymax ]; then _secs=2; fi
+        if _take_file_lock "$_start" 1; then
+            _lock="$_LOCK_FD"
+        elif [ -e "$_start" ]; then
+            [ "$_secs" = 2 ] || log_info "Another command starts or stops the proxy right now. Waiting for it..."
+            if _take_file_lock "$_start" "$_secs"; then _lock="$_LOCK_FD"; fi
+        fi
     fi
     if [ "${_IN_UNINTERRUPTED:-false}" = true ]; then
         "$@" || _rc=$?
@@ -14327,6 +14341,15 @@ _engine_config_in_sync() {
     return 1
 }
 
+# Does the running engine $2 really not see config $1? An engine that stops at this moment
+# looks the same, so wait until a stop or restart by somebody else is over, and look again.
+_engine_lost_config() {
+    ! _engine_config_in_sync "$1" "$2" || return 1
+    _wait_for_other_restart
+    if [ "$2" = "$CONTAINER_NAME" ]; then is_proxy_running; else _instance_container_running "$2"; fi || return 1
+    ! _engine_config_in_sync "$1" "$2"
+}
+
 # Is a secondary instance container currently up? A stopped instance has no
 # engine to reload and must never be treated as an out-of-sync one.
 _instance_container_running() {
@@ -14367,7 +14390,7 @@ reload_proxy_config() {
             docker kill -s SIGHUP "mtproxymax-${_iport}" >/dev/null 2>&1 \
                 || log_warn "Instance ${_iport}: could not signal the engine to reload"
             # A problem of one instance is solved there; the primary keeps its users.
-            if ! _engine_config_in_sync "${CONFIG_DIR}/config-${_iport}.toml" "mtproxymax-${_iport}"; then
+            if _engine_lost_config "${CONFIG_DIR}/config-${_iport}.toml" "mtproxymax-${_iport}"; then
                 log_warn "Instance ${_iport} cannot see the updated config; restarting that instance"
                 _launch_instance_container "$_iport" || log_warn "Instance ${_iport} could not be started"
             fi
@@ -14379,7 +14402,7 @@ reload_proxy_config() {
     # Verify the running engine can actually see the bytes we wrote. Without this a
     # detached mount shows up as a silent no-op: secrets that were removed keep
     # working and new ones never connect.
-    if is_proxy_running && ! _engine_config_in_sync "${CONFIG_DIR}/config.toml" "$CONTAINER_NAME"; then
+    if is_proxy_running && _engine_lost_config "${CONFIG_DIR}/config.toml" "$CONTAINER_NAME"; then
         if [ "$(proxy_state)" = restarting ]; then
             log_warn "The change is saved, but the engine keeps crashing. See: mtproxymax status"
             return 0
@@ -14389,6 +14412,10 @@ reload_proxy_config() {
         return 0
     fi
 
+    if [ "$_reload_ok" = true ] && ! is_proxy_running; then
+        log_info "The proxy was stopped meanwhile; this change applies on next start"
+        return 0
+    fi
     [ "$_reload_ok" = "true" ] && log_info "Config reloaded (hot-reload, no restart)"
     if [ "$_reload_ok" = "true" ] && _engine_restart_pending; then
         log_warn "Some engine settings wait for a restart. When it suits your users: mtproxymax restart"
