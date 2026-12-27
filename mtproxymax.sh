@@ -7415,6 +7415,18 @@ EOF
     fi
 }
 
+# Result of the last DDNS check: "epoch|ok or failed|message"
+_DDNS_RESULT_FILE="${INSTALL_DIR}/.ddns_last"
+
+_ddns_failed() {
+    log_error "$1"
+    _ddns_result failed "$1"
+}
+
+_ddns_result() {
+    { printf '%s|%s|%s\n' "$(date +%s)" "$1" "${2//[|$'\n\r']/ }" > "$_DDNS_RESULT_FILE"; } 2>/dev/null || true
+}
+
 run_ddns() {
     local action="${1:-status}"
     case "$action" in
@@ -7427,8 +7439,9 @@ run_ddns() {
             DDNS_CF_TOKEN="$token"
             DDNS_CF_ZONE_ID="$zone"
             DDNS_RECORD_NAME="$record"
-            save_settings
+            save_settings || return 1
             log_success "Cloudflare DDNS configured for record: ${record}"
+            log_info "The background service checks it about every 5 minutes"
             run_ddns run
             ;;
         run|update)
@@ -7438,11 +7451,11 @@ run_ddns() {
                 log_error "DDNS is not enabled or configured. Run: mtproxymax ddns set <token> <zone_id> <record_name>"
                 return 1
             fi
-            [[ "${DDNS_CF_ZONE_ID:-}" =~ ^[A-Za-z0-9_-]+$ ]] || { log_error "Invalid Cloudflare Zone ID"; return 1; }
-            [[ "${DDNS_RECORD_NAME:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { log_error "Invalid Cloudflare DNS record name"; return 1; }
+            [[ "${DDNS_CF_ZONE_ID:-}" =~ ^[A-Za-z0-9_-]+$ ]] || { _ddns_failed "Invalid Cloudflare Zone ID"; return 1; }
+            [[ "${DDNS_RECORD_NAME:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { _ddns_failed "Invalid Cloudflare DNS record name"; return 1; }
             local cur_ip rec_type="A"
-            cur_ip=$(get_public_ip) || { log_error "Failed to detect public IP"; return 1; }
-            [ -z "$cur_ip" ] && { log_error "Failed to detect public IP"; return 1; }
+            cur_ip=$(get_public_ip) || { _ddns_failed "Failed to detect public IP"; return 1; }
+            [ -z "$cur_ip" ] && { _ddns_failed "Failed to detect public IP"; return 1; }
             [[ "$cur_ip" =~ : ]] && rec_type="AAAA"
             log_info "Checking Cloudflare DNS record '${DDNS_RECORD_NAME}' against IP ${cur_ip}..."
             local _cf_cfg; _cf_cfg=$(_mktemp) || return 1
@@ -7450,7 +7463,13 @@ run_ddns() {
             local rec_json
             rec_json=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${DDNS_CF_ZONE_ID}/dns_records?type=${rec_type}&name=${DDNS_RECORD_NAME}" \
                 -K "$_cf_cfg" \
-                -H "Content-Type: application/json" --max-time 10) || { rm -f "$_cf_cfg"; log_error "Failed to query Cloudflare API"; return 1; }
+                -H "Content-Type: application/json" --max-time 10) || { rm -f "$_cf_cfg"; _ddns_failed "Failed to query Cloudflare API"; return 1; }
+
+            if printf '%s' "$rec_json" | tr -d ' \n\r' | grep -c '"success":false' >/dev/null; then
+                rm -f "$_cf_cfg"
+                _ddns_failed "Cloudflare refused the request: $(printf '%s' "$rec_json" | tr -d '\n\r' | grep -oE '"message": *"[^"]*' | head -1 | cut -d'"' -f4 || true)"
+                return 1
+            fi
 
             local rec_id old_ip
             rec_id=$(echo "$rec_json" | tr -d ' \n\r' | grep -o '"id":"[^"]*' | head -1 | cut -d'"' -f4 || true)
@@ -7458,12 +7477,13 @@ run_ddns() {
 
             if [ -z "$rec_id" ]; then
                 rm -f "$_cf_cfg"
-                log_error "DNS record '${DDNS_RECORD_NAME}' not found in zone ${DDNS_CF_ZONE_ID}"
+                _ddns_failed "DNS record '${DDNS_RECORD_NAME}' (type ${rec_type}) not found in zone ${DDNS_CF_ZONE_ID}"
                 return 1
             fi
             if [ "$old_ip" = "$cur_ip" ]; then
                 rm -f "$_cf_cfg"
                 log_success "DNS record '${DDNS_RECORD_NAME}' is already up to date (${cur_ip})."
+                _ddns_result ok "${cur_ip}"
                 return 0
             fi
 
@@ -7472,12 +7492,13 @@ run_ddns() {
             update_res=$(curl -s -X PUT "https://api.cloudflare.com/client/v4/zones/${DDNS_CF_ZONE_ID}/dns_records/${rec_id}" \
                 -K "$_cf_cfg" \
                 -H "Content-Type: application/json" \
-                --data "{\"type\":\"${rec_type}\",\"name\":\"$(_json_escape "${DDNS_RECORD_NAME}")\",\"content\":\"${cur_ip}\",\"ttl\":120,\"proxied\":false}" --max-time 10)
+                --data "{\"type\":\"${rec_type}\",\"name\":\"$(_json_escape "${DDNS_RECORD_NAME}")\",\"content\":\"${cur_ip}\",\"ttl\":120,\"proxied\":false}" --max-time 10) || update_res=""
             rm -f "$_cf_cfg"
-            if echo "$update_res" | grep -c '"success":true' >/dev/null; then
+            if echo "$update_res" | tr -d ' \n\r' | grep -c '"success":true' >/dev/null; then
                 log_success "Cloudflare DDNS record '${DDNS_RECORD_NAME}' successfully updated to ${cur_ip}!"
+                _ddns_result ok "${cur_ip}"
             else
-                log_error "Failed to update Cloudflare DNS record."
+                _ddns_failed "Failed to update Cloudflare DNS record."
                 return 1
             fi
             ;;
@@ -7495,6 +7516,13 @@ run_ddns() {
                 echo -e "     Status:      ${GREEN}ACTIVE${NC}"
                 echo -e "     Record Name: ${CYAN}${DDNS_RECORD_NAME:-unknown}${NC}"
                 echo -e "     Zone ID:     ${DIM}${DDNS_CF_ZONE_ID:-unknown}${NC}"
+                local _at _state _text
+                if { IFS='|' read -r _at _state _text < "$_DDNS_RESULT_FILE"; } 2>/dev/null; then
+                    if [ "$_state" = ok ]; then _state="${GREEN}OK${NC}"; else _state="${RED}FAILED${NC}"; fi
+                    echo -e "     Last check:  $(_utc_from_epoch "$_at" '+%Y-%m-%d %H:%M UTC') ${_state} ${_text}"
+                else
+                    echo -e "     Last check:  ${DIM}none yet (the background service checks about every 5 minutes)${NC}"
+                fi
             else
                 echo -e "     Status:      ${YELLOW}DISABLED${NC}"
             fi
