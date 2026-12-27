@@ -3098,6 +3098,7 @@ secret_toggle() {
 
     local _now="${SECRETS_ENABLED[$idx]}"
     save_secrets || return 1
+    if [ "$_now" = true ]; then audit_log "secret enable ${label}"; else audit_log "secret disable ${label}"; fi
     reload_proxy_config || return 1
 
     log_success "Secret '${label}' is now ${_now}"
@@ -3199,6 +3200,7 @@ secret_set_limits() {
     [ -z "$expires" ] || SECRETS_EXPIRES[$idx]="$expires"
 
     save_secrets || return 1
+    audit_log "secret limits ${label}: conns=${SECRETS_MAX_CONNS[$idx]:-0} ips=${SECRETS_MAX_IPS[$idx]:-0} quota=${SECRETS_QUOTA[$idx]:-0} expires=${SECRETS_EXPIRES[$idx]:-0}"
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
@@ -3235,6 +3237,7 @@ secret_edit_note() {
 
     SECRETS_NOTES[$idx]="$note"
     save_secrets || return 1
+    audit_log "secret note ${label}"
     if [ -n "$note" ]; then
         log_success "Note set for '${label}': ${note}"
     else
@@ -3314,6 +3317,7 @@ secret_reenable() {
     SECRETS_ENABLED[$idx]="true"
     local _quota="${SECRETS_QUOTA[$idx]:-0}"
     save_secrets || return 1
+    audit_log "secret enable ${label}"
 
     # Offer quota reset
     if [ "$_quota" -gt 0 ] 2>/dev/null; then
@@ -3395,6 +3399,7 @@ secret_reset_traffic() {
         printf 'users-all\n' >> "$_pending"
         chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
         log_success "Traffic counters reset for all users"
+        audit_log "secret reset-traffic all"
     else
         # Verify label exists
         local found=false i
@@ -3426,6 +3431,7 @@ secret_reset_traffic() {
         printf 'user|%s|%s|%s\n' "$label" "$live_in" "$live_out" >> "$_pending"
         chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
         log_success "Traffic counters reset for '${label}'"
+        audit_log "secret reset-traffic ${label}"
     fi
 
     exec 9>&-
@@ -3520,6 +3526,7 @@ secret_rename() {
 
     SECRETS_LABELS[$idx]="$new_label"
     save_secrets || return 1
+    audit_log "secret rename ${old_label} → ${new_label}"
     reload_proxy_config || return 1
     log_success "Secret renamed: '${old_label}' → '${new_label}'"
 }
@@ -3558,6 +3565,7 @@ secret_clone() {
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
     save_secrets || return 1
+    audit_log "secret clone ${src_label} → ${new_label}"
     reload_proxy_config || return 1
 
     local full_secret server_ip
@@ -3612,6 +3620,7 @@ secret_bulk_extend() {
 
     if [ "${extended:-0}" -gt 0 ]; then
         save_secrets || return 1
+        audit_log "secret bulk-extend by ${days} days (${extended} secrets)"
         reload_proxy_config || return 1
         log_success "Extended ${extended} secret(s) by ${days} days"
     else
@@ -3800,6 +3809,7 @@ secret_disable_expired() {
 
     if [ "${disabled:-0}" -gt 0 ]; then
         save_secrets || return 1
+        audit_log "disabled ${disabled} expired secret(s)"
         reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
             telegram_send_message "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${disabled} user secret(s) whose expiration date passed:\n${_disabled_list}" || true
@@ -3845,6 +3855,7 @@ secret_extend() {
     # Re-enable if it was disabled due to expiry
     [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
     save_secrets || return 1
+    audit_log "secret extend ${label} by ${days} days → ${new_date%%T*}"
     reload_proxy_config || return 1
     log_success "Secret '${label}' expiry extended by ${days}d → ${new_date%%T*}"
 }
@@ -4361,6 +4372,7 @@ secret_archive() {
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
     save_secrets || return 1
+    audit_log "secret archive ${label}"
 
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     echo "$archived_row" >> "$archive_file"
@@ -4403,6 +4415,7 @@ secret_unarchive() {
     SECRETS_AD_TAGS+=("$_at")
 
     save_secrets || return 1
+    audit_log "secret unarchive ${label}"
 
     # Remove from archive only after save_secrets succeeds
     local tmp; tmp=$(_mktemp) || return 1
@@ -4593,6 +4606,7 @@ secret_rename_prefix() {
     done
     if [ "$count" -gt 0 ]; then
         save_secrets || return 1
+        audit_log "secret rename-prefix ${old_p} → ${new_p} (${count} secrets)"
         reload_proxy_config || return 1
         log_success "Renamed ${count} secret(s) with prefix '${old_p}'"
     else
@@ -5577,10 +5591,12 @@ secret_set_quota_reset_day() {
     if [ "$day" = "off" ] || [ "$day" = "clear" ] || [ -z "$day" ]; then
         mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
         log_success "Quota reset disabled for '${label}'"
+        audit_log "secret quota-reset ${label} off"
     elif [[ "$day" =~ ^[0-9]+$ ]] && [ "$day" -ge 1 ] && [ "$day" -le 31 ]; then
         echo "${label}|${day}" >> "$tmp"
         mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
         log_success "Quota for '${label}' will reset on day ${day} of each month"
+        audit_log "secret quota-reset ${label} day ${day}"
     else
         rm -f "$tmp"
         log_error "Day must be 1-31, 'off', or 'clear'"
@@ -7205,6 +7221,7 @@ run_quota_mode() {
             QUOTA_ENFORCEMENT_MODE="manager"
             save_settings
             reload_proxy_config
+            audit_log "quota-mode manager"
             log_success "Quota enforcement set to: manager (Smooth reset without container restart)"
             ;;
         engine)
@@ -7214,6 +7231,7 @@ run_quota_mode() {
             QUOTA_ENFORCEMENT_MODE="engine"
             save_settings
             restart_proxy_container
+            audit_log "quota-mode engine"
             log_success "Quota enforcement set to: engine (Strict telemt-side config, requires restart on reset)"
             ;;
         status|"")
@@ -12306,6 +12324,7 @@ voucher_create() {
         echo -e "  ${GREEN}✓${NC} Voucher #${i}: ${BOLD}${BRIGHT_GREEN}${code}${NC} (Tier: ${tier}, Quota: ${quota_str}, Valid: ${days}d)"
     done
     exec 8>&-
+    audit_log "voucher create: ${count} (${quota_str}, ${days} days, tier ${tier})"
     echo ""
 }
 
