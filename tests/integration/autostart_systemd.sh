@@ -51,6 +51,15 @@ if [ -e "$FAKE" ]; then
     cp -a "$FAKE" "$FAKE_BACKUP" 2>/dev/null && FAKE_WAS_PRESENT=1
 fi
 
+# The same for the unit of an installed MTProxyMax, with its state.
+UNIT_BACKUP="/tmp/mtproxymax-unit.backup"
+UNIT_WAS_PRESENT=0
+UNIT_WAS_ENABLED=$(systemctl is-enabled mtproxymax.service 2>/dev/null)
+UNIT_WAS_ACTIVE=$(systemctl is-active mtproxymax.service 2>/dev/null)
+if [ -e "$UNIT" ]; then
+    cp -a "$UNIT" "$UNIT_BACKUP" 2>/dev/null && UNIT_WAS_PRESENT=1
+fi
+
 # The generated unit declares `Requires=docker.service`, so `systemctl start` fails on the
 # unmet dependency rather than on the unit under test when that service is absent. GitHub's
 # ubuntu-24.04 runner has a real docker.service; a bare systemd container does not. Stub it
@@ -88,6 +97,13 @@ cleanup() {
         rm -f "$FAKE"
     fi
     rm -f "$FAKE_BACKUP"
+    if [ "$UNIT_WAS_PRESENT" -eq 1 ]; then
+        cp -a "$UNIT_BACKUP" "$UNIT" 2>/dev/null
+        systemctl daemon-reload >/dev/null 2>&1
+        [ "$UNIT_WAS_ENABLED" != enabled ] || systemctl enable mtproxymax.service >/dev/null 2>&1
+        [ "$UNIT_WAS_ACTIVE" != active ] || systemctl start mtproxymax.service >/dev/null 2>&1
+    fi
+    rm -f "$UNIT_BACKUP"
 }
 trap cleanup EXIT
 
@@ -99,9 +115,14 @@ printf '%s\n' "$*" >> /tmp/mtproxymax-fake.log
 exit 0
 FAKE_EOF
 chmod +x "$FAKE"
+
+# Stops only the unit: ExecStop is the test double now, so an installed proxy keeps running.
+# A unit that is active already would not run ExecStart below.
+systemctl stop mtproxymax.service >/dev/null 2>&1
 : >"$FAKE_LOG"
 
 MTPROXYMAX_SOURCE_ONLY=true source "$REPO_ROOT/mtproxymax.sh"
+trap 'cleanup; _cleanup' EXIT # the script has set one of its own
 set +e
 
 TESTS_RUN=0

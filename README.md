@@ -1143,7 +1143,7 @@ mtproxymax telegram sync-commands
 |---------|-------------|
 | `/mp_status` | Proxy status, uptime, connections |
 | `/mp_secrets` | List all users with active connections |
-| `/mp_link` | Get proxy details + QR code image |
+| `/mp_link [label]` | Get proxy details + QR code image, for all users or for one |
 | `/mp_add <label>` | Add new user |
 | `/mp_rotate <label>` | Generate new key for user |
 | `/mp_enable <label>` | Re-enable disabled user |

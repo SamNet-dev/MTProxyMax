@@ -2022,7 +2022,7 @@ build_faketls_secret() {
     domain="${domain// /}"
     # The engine config uses the same default
     domain="${domain:-cloudflare.com}"
-    if [ "${MASKING_ENABLED:-true}" = "false" ]; then
+    if ! _masking_on; then
         echo "dd${raw_secret}"
     else
         # Kept for the next call: the domain is the same for every user of a list
@@ -6100,11 +6100,12 @@ _ssh_connection() {
 }
 
 # Is a rule with comment $1 loaded right now? Without iptables the rules are in the
-# nftables table $2.
+# nftables table $2. $3: text in the rule of older versions, which had no comment. Such a
+# rule works until the next start replaces it.
 _firewall_rule_live() {
     if command -v iptables-save >/dev/null 2>&1 &&
        { iptables-save 2>/dev/null || true; ip6tables-save 2>/dev/null || true; } |
-       grep -cE -- "--comment \"?${1}\"?( |\$)" >/dev/null; then
+       grep -cE -- "--comment \"?${1}\"?( |\$)${3:+|$3}" >/dev/null; then
         return 0
     fi
     [ -n "${2:-}" ] && command -v nft >/dev/null 2>&1 || return 1
@@ -7183,7 +7184,7 @@ show_server_info() {
     local qos_st=""
     if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null; then
         qos_st="${QOS_LIMIT_MBPS} Mbps per IP"
-        [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos || ! is_proxy_running || qos_st+=" (set, but not loaded: mtproxymax start)"
+        [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos "" '--hashlimit-name mtproxy_qos_in ' || ! is_proxy_running || qos_st+=" (set, but not loaded: mtproxymax start)"
     fi
     load_speed_limits 2>/dev/null || true
     [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && qos_st+="${qos_st:+, }${#SPEED_LIMIT_TARGETS[@]} speed limit(s)"
@@ -8714,6 +8715,10 @@ run_client_mss() {
 # The cover shield always masks, whatever the two settings say (see _render_telemt_config).
 # What the engine really does:
 _masking_on() { [ "${MASKING_ENABLED:-true}" = true ] || [ "${COVER_SHIELD_ENABLED:-false}" = true ]; }
+# Without masking the links start with "dd"; with it the engine takes only FakeTLS links (ee)
+_warn_dd_links_stop() {
+    log_warn "Traffic masking was off. Now it is on, so links that start with 'dd' stop working: send your users the new ones (mtproxymax secret link <label>)"
+}
 _sni_action_now() {
     if [ "${COVER_SHIELD_ENABLED:-false}" = true ]; then echo mask; else echo "${UNKNOWN_SNI_ACTION:-mask}"; fi
 }
@@ -9224,7 +9229,7 @@ run_qos() {
             load_settings
             echo -e "\n  🏎️  ${BOLD}Per-IP Bandwidth Shaping (QoS):${NC}"
             if [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ]; then
-                if [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos || ! is_proxy_running; then
+                if [ "$(id -u)" -ne 0 ] || _firewall_rule_live mtproxymax_qos "" '--hashlimit-name mtproxy_qos_in ' || ! is_proxy_running; then
                     echo -e "     Status:      ${GREEN}ACTIVE (${QOS_LIMIT_MBPS} Mbps / IP)${NC}"
                 else
                     echo -e "     Status:      ${RED}NOT LOADED${NC} (${QOS_LIMIT_MBPS} Mbps / IP is set; 'mtproxymax start' loads it)"
@@ -12392,9 +12397,12 @@ run_honeypot() {
         on|enable)
             check_root
             engine_settings_begin
+            local _was_masking=true
+            _masking_on || _was_masking=false
             MASKING_ENABLED="true"
             HONEYPOT_ENABLED="true"
             apply_engine_settings "Masking is on: probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || return 1
+            [ "$_was_masking" = true ] || _warn_dd_links_stop
             ;;
         off|disable)
             check_root
@@ -13628,10 +13636,21 @@ _normal_port_closed() {
     return 0
 }
 
+# Closed, and the WEB endpoint is turned off as well: no link of the main proxy works
+_no_link_works() {
+    awk '/^[[:space:]]*\[/ { on = /^[[:space:]]*\[[[:space:]]*web[[:space:]]*\]/ }
+        on && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false/ { f = 1 }
+        END { exit !f }' "${CONFIG_DIR}/config.toml" 2>/dev/null && _normal_port_closed
+}
+
 # For everything that shows a normal link: tell when nobody can use it, and what helps
 _warn_normal_port_closed() {
     _normal_port_closed || return 0
-    log_warn "Port ${PROXY_PORT:-443} is closed: the engine has only a WEB endpoint. Normal links do not work, WEB links do."
+    if _no_link_works; then
+        log_warn "Port ${PROXY_PORT:-443} is closed and the WEB endpoint is off: normal links do not work, and WEB links do not work either."
+    else
+        log_warn "Port ${PROXY_PORT:-443} is closed: the engine has only a WEB endpoint. Normal links do not work, WEB links do."
+    fi
     echo -e "  To open the port, run: ${GREEN}$(_open_port_command)${NC}" >&2
 }
 
@@ -15247,8 +15266,9 @@ health_check() {
             echo -e "  Port ${_port}:     $(draw_status running 'Listening')"
         fi
     done
-    # Can be on purpose, so it does not make the check fail
+    # With WEB links it can be on purpose, so it does not make the check fail
     _warn_normal_port_closed 2>&1
+    ! _no_link_works || _bad=1
     local _maint
     ! _maint=$(_maintenance_note) || echo -e "  Maintenance: $(draw_status warning "Warning: ${_maint}")"
 
@@ -16289,7 +16309,7 @@ portal_export_data() (
     }
 
     local kind="MTProto FakeTLS (EE)" form
-    [ "${MASKING_ENABLED:-true}" != "false" ] || kind="MTProto Plain (DD)"
+    _masking_on || kind="MTProto Plain (DD)"
     form=$(build_faketls_secret "@")
 
     local label secret created enabled _mc _mi _q _ex _notes _adtag fs ips link link_url
@@ -16647,6 +16667,9 @@ portal_set_port() {
         portal_serve "$1"
         return
     fi
+    # The checks of portal_serve
+    _web_bind_check "$PORTAL_PID_FILE" "http.server" "$1" "${PORTAL_BIND:-}" || return 1
+    _check_not_redirected "$1" "${PORTAL_BIND:-}" || return 1
     PORTAL_PORT="$1"
     save_settings || return 1
     log_success "Portal port set to $1"
@@ -16899,7 +16922,8 @@ def build_native_users(env, settings):
     port = settings.get("PROXY_PORT", "443")
     ip = server_address(env, settings)
     closed = normal_port_closed(env)
-    masking = settings.get("MASKING_ENABLED", "true") != "false"
+    # As _masking_on in the manager: the cover shield always masks
+    masking = settings.get("MASKING_ENABLED", "true") != "false" or settings.get("COVER_SHIELD_ENABLED") == "true"
     dh = domain.encode("utf-8").hex()
     users = []
     if sf.is_file():
@@ -17504,7 +17528,8 @@ show_webui_menu() {
                 elif [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
                     if webui_is_running; then
                         webui_start --port "$wp" --bind "${WEBUI_BIND:-127.0.0.1}" || true
-                    else
+                    elif _web_bind_check "$WEBUI_PID_FILE" "webui_server.py" "$wp" "${WEBUI_BIND:-127.0.0.1}" &&
+                         _check_not_redirected "$wp" "${WEBUI_BIND:-127.0.0.1}"; then
                         WEBUI_PORT="$wp"; ! save_settings || log_success "Admin WebUI port set to $wp"
                     fi
                 else
@@ -18934,7 +18959,7 @@ load_tg_settings() {
             case "$key" in
                 PROXY_PORT|PROXY_DOMAIN|PROXY_METRICS_PORT|PROXY_CONCURRENCY|\
                 PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|MASKING_ENABLED|MASKING_HOST|MASKING_PORT|\
-                AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|AUTO_UPDATE_ENABLED|\
+                COVER_SHIELD_ENABLED|AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|AUTO_UPDATE_ENABLED|\
                 PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|\
                 TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
@@ -18944,6 +18969,8 @@ load_tg_settings() {
             esac
         fi
     done < "$SETTINGS_FILE"
+    # The cover shield always masks, so the engine takes only FakeTLS links (ee)
+    [ "${COVER_SHIELD_ENABLED:-false}" != true ] || MASKING_ENABLED=true
     # A leading zero or text is an error in bash arithmetic, which would stop the daemon
     local _num _key
     for _num in TELEGRAM_INTERVAL=6 TELEGRAM_HISTORY_INTERVAL_MIN=5 TELEGRAM_HISTORY_RETENTION_DAYS=7 QOS_LIMIT_MBPS=0; do
@@ -20381,7 +20408,7 @@ _process_cmd() {
                     ;;
             esac
             ;;
-        /mp_status|/mp_status@*)
+        /mp_status|/mp_status\ *)
             load_tg_settings
             if ! is_running; then
                 tg_send_to "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🔴 Status: Stopped"
@@ -20392,7 +20419,7 @@ _process_cmd() {
             tg_send_to_kb "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🟢 Status: Running\n⏱ Uptime: $(format_duration $up)\n👥 Connections: ${_sc}\n📊 Traffic: ↓ $(format_bytes ${_cum_out:-0}) ↑ $(format_bytes ${_cum_in:-0})\n🔗 Port: ${PROXY_PORT} | Domain: ${PROXY_DOMAIN}$(_port_note)" \
                 "$(_tg_button_bar "$chat_id")"
             ;;
-        /mp_secrets|/mp_secrets@*)
+        /mp_secrets|/mp_secrets\ *)
             load_tg_settings
             [ ! -f "$SECRETS_FILE" ] && { tg_send_to "$chat_id" "${hdr}📋 No secrets configured."; return; }
             local msg="📋 *Secrets*\n\n"
@@ -20419,7 +20446,9 @@ _process_cmd() {
             done < "$SECRETS_FILE"
             tg_send_to_kb "$chat_id" "${hdr}$msg" "$(_tg_button_bar "$chat_id")"
             ;;
-        /mp_link|/mp_link@*)
+        /mp_link|/mp_link\ *)
+            local _only; _only=$(echo "$text" | awk '{print $2}')
+            [[ "$_only" =~ ^[a-zA-Z0-9_-]*$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_link or /mp\\_link <label>"; return; }
             load_tg_settings
             local ip; ip=$(get_cached_ip)
             [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}❌ *Proxy Details*${_noip}"; return; }
@@ -20428,6 +20457,7 @@ _process_cmd() {
             [ "${MASKING_ENABLED:-true}" != "false" ] && _dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
             while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
+                [ -z "$_only" ] || [ "$label" = "$_only" ] || continue
                 [ -z "$secret" ] && continue
                 [ "$enabled" != "true" ] && continue
                 local fs
@@ -20435,6 +20465,14 @@ _process_cmd() {
                 [ -z "$_first_fs" ] && _first_fs="$fs"
                 msg+="🏷 *${label}*\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`\n\n"
             done < "$SECRETS_FILE"
+            if [ -n "$_only" ] && [ -z "$_first_fs" ]; then
+                if grep -q "^${_only}|" "$SECRETS_FILE" 2>/dev/null; then
+                    tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$_only")' is disabled, so its link does not work"
+                else
+                    tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$_only")' not found"
+                fi
+                return
+            fi
             tg_send_to "$chat_id" "${hdr}$msg$(_port_note)"
             # Send QR for first enabled secret
             [ -n "$_first_fs" ] && send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$_first_fs"
@@ -20540,7 +20578,7 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}❌ Failed to disable '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
-        /mp_health|/mp_health@*)
+        /mp_health|/mp_health\ *)
             health_out=$("${INSTALL_DIR}/mtproxymax" health 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | head -40) || true
             local hbody
             hbody=$(_tg_kv_lines <<< "$health_out")
@@ -20556,7 +20594,7 @@ _process_cmd() {
             fi
             tg_send_to_kb "$chat_id" "${hdr}🩺 *Health Check*${hbody}" "$(_tg_button_bar "$chat_id")"
             ;;
-        /mp_traffic|/mp_traffic@*)
+        /mp_traffic|/mp_traffic\ *)
             load_tg_settings
             local _ti _to _tc; read -r _ti _to _tc <<< "$(get_stats)"
             local msg="📊 *Traffic Report*\n\n"
@@ -20579,7 +20617,7 @@ _process_cmd() {
             _tg_update_card "" "$(_tg_check_update)"
             tg_send_to_kb "$chat_id" "${hdr}${_TG_CARD}" "$(_kb_json)"
             ;;
-        /mp_limits|/mp_limits@*)
+        /mp_limits|/mp_limits\ *)
             load_tg_settings
             [ ! -f "$SECRETS_FILE" ] && { tg_send_to "$chat_id" "${hdr}📋 No secrets configured."; return; }
             local msg="📋 *User Limits*\n\n"
@@ -20624,11 +20662,11 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}❌ Failed to set limits for *${sl_label}*: $(_tg_reason "$_err")"
             fi
             ;;
-        /mp_fleet|/mp_fleet@*)
+        /mp_fleet|/mp_fleet\ *)
             local _nodes; _nodes=$(_tg_fleet_lines)
             tg_send_to "$chat_id" "${hdr}🌐 *Fleet*${_nodes:-\n\n_No multi-server fleet telemetry collected yet._}"
             ;;
-        /mp_upstreams|/mp_upstreams@*)
+        /mp_upstreams|/mp_upstreams\ *)
             load_tg_settings
             local uf="${INSTALL_DIR}/upstreams.conf"
             if [ ! -f "$uf" ]; then
@@ -20670,7 +20708,7 @@ _process_cmd() {
                     ;;
             esac
             ;;
-        /mp_digest|/mp_digest@*)
+        /mp_digest|/mp_digest\ *)
             load_tg_settings
             load_traffic
             local _ip; _ip=$(get_cached_ip)
@@ -20719,8 +20757,8 @@ _process_cmd() {
             [ -z "$rest" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_broadcast <message>"; return; }
             _tg_broadcast "$chat_id" "$rest"
             ;;
-        /mp_help|/mp_help@*)
-            tg_send_to_kb "$chat_id" "${hdr}📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
+        /mp_help|/mp_help\ *)
+            tg_send_to_kb "$chat_id" "${hdr}📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR (one user: /mp\_link <label>)\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
             ;;
     esac
 }
@@ -22499,9 +22537,12 @@ _cb_web_limit_picker() {
 }
 
 _cb_apply_web_limit() {
-    local field="$1" label="$2" value="$3"
-    if _cb_label_ok "$label" && "${INSTALL_DIR}/mtproxymax" web setlimit "$label" "$field" "$value" >/dev/null 2>&1; then
-        _CB_TOAST="Limit saved. Telemt reload requested."
+    local field="$1" label="$2" value="$3" _out
+    if _cb_label_ok "$label" && _out=$("${INSTALL_DIR}/mtproxymax" web setlimit "$label" "$field" "$value" 2>&1); then
+        case "$_out" in
+            *"does not run"*) _CB_TOAST="Limit saved. The proxy does not run." ;;
+            *) _CB_TOAST="Limit saved. Telemt reload requested." ;;
+        esac
         return 0
     fi
     _CB_TOAST="WEB limit update failed. Check the value and configuration."
@@ -22574,6 +22615,9 @@ _cb_web_action() {
                 return 1
             fi
             case "$_out" in
+                *"normal links do not work either"*)
+                    _CB_TOAST="Removed. No WEB user is left, so the WEB endpoint is off. Port ${PROXY_PORT} is closed, so normal links do not work either. Run on the server: mtproxymax web open-port"
+                    _CB_ALERT="true" ;;
                 *"endpoint is off"*) _CB_TOAST="Removed. No WEB user is left, so the WEB endpoint is off. Normal links are not affected." ;;
                 *"does not run"*) _CB_TOAST="Access saved. The proxy does not run." ;;
                 *) _CB_TOAST="Access saved. Telemt reload requested." ;;
@@ -24564,10 +24608,11 @@ replication_test() {
     fi
 
     echo ""
-    local i
+    local i _tested=0 _failed=0
     for i in "${!REPL_HOSTS[@]}"; do
         [ -n "$target" ] && [ "${REPL_HOSTS[$i]}" != "$target" ] && \
             [ "${REPL_LABELS[$i]}" != "$target" ] && continue
+        _tested=$((_tested + 1))
 
         local host="${REPL_HOSTS[$i]}" port="${REPL_PORTS[$i]}" label="${REPL_LABELS[$i]}"
         echo -en "  ${label} (${host}:${port}) ... "
@@ -24583,13 +24628,17 @@ replication_test() {
             docker_status=$(echo "$result" | { grep -vE 'ssh_ok|^Warning: Permanently' || true; } | head -1)
             echo -e "${GREEN}SSH OK${NC} | docker: ${docker_status:-not running}"
         elif echo "$result" | grep -c 'sudo: ' >/dev/null; then
+            _failed=$((_failed + 1))
             echo -e "${RED}SSH OK, but a sync cannot work${NC} ($(echo "$result" | grep -m 1 'sudo: '))"
             echo -e "    The SSH user ${REPLICATION_SSH_USER} needs sudo without a password there, because ${INSTALL_DIR} is open to root only"
         else
+            _failed=$((_failed + 1))
             echo -e "${RED}FAILED${NC} ($(echo "$result" | tail -1))"
         fi
     done
+    [ "$_tested" -gt 0 ] || log_error "No slave named '${target}'. The names: mtproxymax replication list"
     echo ""
+    [ "$_tested" -gt 0 ] && [ "$_failed" -eq 0 ]
 }
 
 # Trigger immediate sync
@@ -26586,6 +26635,8 @@ cli_main() {
                         secret_rotate_all "true"
                     else
                         [ "${2:-}" != "--dry-run" ] || { log_error "--dry-run works only with --all: mtproxymax secret rotate --all --dry-run"; return 1; }
+                        # Existing scripts pass --no-restart, which the commands next to this one know
+                        [ $# -le 1 ] || { [ $# -eq 2 ] && [ "$2" = --no-restart ]; } || { log_error "Usage: mtproxymax secret rotate <label>. Nothing was changed."; return 1; }
                         secret_rotate "$1"
                     fi
                     ;;
@@ -29182,7 +29233,12 @@ change_web_access() (
         printf 'WEB access saved for %s. The proxy does not run; to start it: mtproxymax start\n' "$user"
     fi
     if [ "$action" = remove ] && [ -z "$(list_web_users 2>/dev/null)" ] && ! _web_enabled "$config"; then
-        printf 'No WEB user is left, so the WEB endpoint is off. Normal links are not affected. To turn it on again: mtproxymax web add <user>\n'
+        load_settings
+        if _no_link_works; then
+            printf 'No WEB user is left, so the WEB endpoint is off. Port %s is closed, so normal links do not work either. To open it: %s\nTo turn the WEB endpoint on again: mtproxymax web add <user>\n' "$PROXY_PORT" "$(_open_port_command)"
+        else
+            printf 'No WEB user is left, so the WEB endpoint is off. Normal links are not affected. To turn it on again: mtproxymax web add <user>\n'
+        fi
     fi
 )
 
@@ -29303,7 +29359,11 @@ open_normal_port() {
         if _pid_listens_on "${pid:-0}" "$PROXY_PORT"; then
             rm -f "$original"
             audit_log "web open-port"
-            log_success "Port ${PROXY_PORT} is open: normal links and WEB links work"
+            if _web_enabled "${CONFIG_DIR}/config.toml"; then
+                log_success "Port ${PROXY_PORT} is open: normal links and WEB links work"
+            else
+                log_success "Port ${PROXY_PORT} is open: normal links work"
+            fi
             return 0
         fi
     fi
@@ -30867,49 +30927,18 @@ show_settings_menu() {
             4)
                 echo -en "  ${BOLD}CPU cores [${PROXY_CPUS:-unlimited}] (or 'none' to reset):${NC} "
                 local c; read -r c || { _prompt_cancelled; continue; }
-                local _res_changed=false
-                local _new_cpus="$PROXY_CPUS"
-                local _new_memory="$PROXY_MEMORY"
-                if [ -n "$c" ]; then
-                    if [[ "$c" =~ ^(0|none|unlimited|clear|off|reset)$ ]]; then
-                        _new_cpus=""
-                        _res_changed=true
-                    elif [[ "$c" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk "BEGIN{exit ($c < 0.1)}" 2>/dev/null; then
-                        _new_cpus="$c"
-                        _res_changed=true
-                    else
-                        log_error "Invalid CPU value (must be >= 0.1, e.g. 1, 2, 0.5, or 'none' to reset)"
-                    fi
-                fi
                 echo -en "  ${BOLD}Memory, e.g. 256m, 1g [${PROXY_MEMORY:-unlimited}] (or 'none' to reset):${NC} "
                 local m; read -r m || { _prompt_cancelled; continue; }
-                if [ -n "$m" ]; then
-                    if [[ "$m" =~ ^(0|none|unlimited|clear|off|reset)$ ]]; then
-                        _new_memory=""
-                        _res_changed=true
-                    elif [[ "$m" =~ ^[0-9]+[bBkKmMgG]?$ ]]; then
-                        [[ "$m" =~ ^[0-9]+$ ]] && m="${m}m"
-                        _new_memory="$m"
-                        _res_changed=true
-                    else
-                        log_error "Invalid memory value (e.g. 256m, 1g, or 'none' to reset)"
-                    fi
-                fi
-                if $_res_changed; then
-                    if ! confirm_settings_restart "resource changes (CPU: ${_new_cpus:-unlimited}, Memory: ${_new_memory:-unlimited})"; then
-                        press_any_key
-                        continue
-                    fi
-                    engine_settings_begin
-                    PROXY_CPUS="$_new_cpus"
-                    PROXY_MEMORY="$_new_memory"
-                    apply_engine_settings "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})" || true
+                [ "$c" != reset ] || c=none
+                [ "$m" != reset ] || m=none
+                if [ -n "$c" ] || [ -n "$m" ]; then
+                    run_resources set "${c:-${PROXY_CPUS:-none}}" "${m:-${PROXY_MEMORY:-none}}" || true
                 fi
                 press_any_key
                 ;;
             5)
                 local _new_masking
-                if [ "$MASKING_ENABLED" = "true" ] && [ "${COVER_SHIELD_ENABLED:-false}" = true ]; then
+                if [ "${COVER_SHIELD_ENABLED:-false}" = true ]; then
                     log_error "The cover shield needs traffic masking. Turn the shield off first: mtproxymax cover-shield off. Nothing was changed."
                     press_any_key
                     continue
@@ -30921,7 +30950,9 @@ show_settings_menu() {
                 fi
                 engine_settings_begin
                 MASKING_ENABLED="$_new_masking"
-                apply_engine_settings "Traffic masking: ${MASKING_ENABLED}" || true
+                if apply_engine_settings "Traffic masking: ${MASKING_ENABLED}" && [ "$_new_masking" = true ]; then
+                    _warn_dd_links_stop
+                fi
                 press_any_key
                 ;;
             6)
