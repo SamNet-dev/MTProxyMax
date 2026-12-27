@@ -38,7 +38,7 @@ docker() { echo "$*" >> "$T/docker"; case "$1" in info) [ "$DOCKER" = up ] ;; *)
 is_proxy_running() { [ "$STATE" = running ]; }
 proxy_state() { echo "$STATE"; }
 curl() { echo "${*: -1}" >> "$T/curl"; }
-openssl() { [ "$1" = s_client ] || { command openssl "$@"; return; }; echo "$*" >> "$T/openssl"; echo CONNECTED; }
+openssl() { [ "$1" = s_client ] || { command openssl "$@"; return; }; cat >/dev/null; echo "$*" >> "$T/openssl"; echo CONNECTED; }
 timeout() { shift; "$@"; }
 get_public_ip() { echo 203.0.113.1; }
 detect_init_system() { echo systemd; }

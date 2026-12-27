@@ -13917,6 +13917,17 @@ _run_prepared_container() {
                 fi
             fi
 
+            # Often over in a moment, for example when systemd replaces itself during an update.
+            # The recovery below restarts all containers of this server, so try again first.
+            if ! is_proxy_running && printf '%s\n' "$_run_out" | grep -E -c "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)" >/dev/null; then
+                docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+                sleep 2
+                _run_out=$(docker run -d "${_docker_args[@]}" \
+                    --ulimit nofile=65535:65535 \
+                    -v "${CONFIG_DIR}:/etc/telemt:ro" \
+                    "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || true
+            fi
+
             if ! is_proxy_running; then
                 if echo "$_run_out" | grep -E -c "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)" >/dev/null; then
                     log_warn "Docker cgroup/D-Bus timeout detected on minimal/low-RAM VPS. Attempting auto-recovery..."
@@ -13924,6 +13935,8 @@ _run_prepared_container() {
                     if command -v systemctl &>/dev/null; then
                         systemctl daemon-reload 2>/dev/null || true
                         systemctl restart dbus 2>/dev/null || true
+                        # Without this every SSH login waits 25 seconds for it
+                        systemctl try-restart systemd-logind 2>/dev/null || true
                         sleep 1
                         systemctl restart docker 2>/dev/null || true
                         sleep 2
@@ -14536,8 +14549,7 @@ apply_engine_settings() {
         return 1
     fi
     # Another command can have stopped it for a restart, with the config from before
-    is_proxy_running || _wait_for_other_restart
-    if ! is_proxy_running; then
+    if ! is_proxy_running && { _wait_for_other_restart; ! is_proxy_running; }; then
         log_success "$_done"
         log_info "The proxy is not running; this applies when it starts"
         return 0
@@ -18125,6 +18137,13 @@ CLOUDBACKUP
     chmod 600 "$CLOUD_BACKUP_FILE"
 }
 
+# The target can come from an archive that somebody else made. No options, and no rclone
+# remote that is described in the target itself: such a description can run commands.
+_cloud_path_ok() {
+    case "$1" in "" | [-:]*) return 1 ;; esac
+    case "${1%%:*}" in *[,=\"]*) return 1 ;; esac
+}
+
 backup_cloud_toggle() {
     local mode="${1:-telegram}" target="$2"
     load_cloud_backup_config
@@ -18149,6 +18168,10 @@ backup_cloud_toggle() {
     }
     if [ "$mode" = telegram ] && ! [[ "$target" =~ ^(-?[1-9][0-9]*|@[A-Za-z][A-Za-z0-9_]{3,31})$ ]]; then
         log_error "'${target}' is not a chat. Use its number (for a channel or group: -100...) or its @name"
+        return 1
+    fi
+    if [ "$mode" != telegram ] && ! _cloud_path_ok "$target"; then
+        log_error "'${target}' is not a usable target. Use the name of a remote from 'rclone config', for example myremote:backups"
         return 1
     fi
     CLOUD_BACKUP_ENABLED="true"
@@ -18250,6 +18273,10 @@ _backup_cloud_upload() {
             return 1
         fi
     elif [ "$CLOUD_BACKUP_MODE" = "rclone" ] || [ "$CLOUD_BACKUP_MODE" = "s3" ]; then
+        if ! _cloud_path_ok "$CLOUD_BACKUP_TARGET"; then
+            _cloud_failed "The target '${CLOUD_BACKUP_TARGET}' is not usable. Set it again: mtproxymax backup-cloud ${CLOUD_BACKUP_MODE} <remote:path>"
+            return 1
+        fi
         if command -v rclone &>/dev/null && _err=$(rclone copy "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>&1); then
             log_success "Backup offloaded to ${CLOUD_BACKUP_TARGET} via rclone!"
             return 0
@@ -22811,6 +22838,12 @@ _tg_kv_lines() {
                 _icon="⚠️" ;;
             *) _icon="✅" ;;
         esac
+        # Lines of log_warn and log_error, and the hint below the one about a closed port
+        case "$_k" in
+            '[!] '*) _icon="⚠️" _k="${_k#'[!] '}" ;;
+            '[✗] '*) _icon="❌" _k="${_k#'[✗] '}" ;;
+            'To open the port, run') _icon="⚠️" ;;
+        esac
         printf '\n%s *%s*: %s' "$_icon" "${_k//\*/}" "$(_esc "$_v")"
         _n=$(( _n + 1 ))
     done
@@ -25768,6 +25801,10 @@ restore_backup() {
 
     local web_rc=0
     _restore_archived_web "$backup_file" restore "$_force" || web_rc=$?
+    if [ "$web_rc" -eq 0 ]; then
+        load_settings
+        _hint_web_services
+    fi
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
     # Extract safely into staging directory first
@@ -25809,6 +25846,7 @@ restore_backup() {
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
+    _hint_web_services
 }
 
 list_backups() {
@@ -28116,7 +28154,11 @@ cli_main() {
         # For the bot
         _internal-port-note)
             load_settings
-            ! _normal_port_closed || printf '\n\n⚠️ Port %s is closed: the engine has only a WEB endpoint, so normal links do not work. Run on the server: `%s`' "$PROXY_PORT" "$(_open_port_command)"
+            if _no_link_works; then
+                printf '\n\n⚠️ Port %s is closed and the WEB endpoint is off, so no link works. Run on the server: `%s`' "$PROXY_PORT" "$(_open_port_command)"
+            elif _normal_port_closed; then
+                printf '\n\n⚠️ Port %s is closed: the engine has only a WEB endpoint, so normal links do not work. Run on the server: `%s`' "$PROXY_PORT" "$(_open_port_command)"
+            fi
             [ ! -f "$MAINTENANCE_FILE" ] || printf '\n\n⚠️ Maintenance mode is on: new connections are rejected. Turn it off on the server: `mtproxymax maintenance off`'
             ;;
 
