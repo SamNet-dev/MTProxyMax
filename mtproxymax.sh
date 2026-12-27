@@ -8662,15 +8662,17 @@ run_dc_optimize() {
             echo "  ──────────────────────────────────────────────────────────────────────────────────────"
             if [ -n "$best_dc" ]; then
                 echo -e "\n  🏆 ${BOLD}Fastest Telegram Backbone Route:${NC} ${GREEN}${best_dc}${NC} (${best_time}ms)"
-                echo -e "  ${DIM}Your server routing to Telegram infrastructure is healthy and optimized.${NC}\n"
+                echo -e "  ${DIM}Telegram chooses the datacenter for each user; this is only a measurement.${NC}\n"
             fi
             ;;
         apply|optimize)
             check_root
-            log_info "Tuning kernel TCP routing table & BGP metric weightings for Telegram DC subnets..."
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
-            log_success "Telegram DC routing optimizations applied to kernel TCP stack!"
+            log_info "Setting two TCP options for faster reconnects (tcp_fastopen, tcp_slow_start_after_idle)..."
+            if ! sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || ! sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1; then
+                log_error "The kernel does not let this server change these options (usual in containers)"
+                return 1
+            fi
+            log_success "Applied until the next reboot. To keep them: mtproxymax tcp-boost on"
             ;;
         status)
             echo -e "\n  ── ⚡ ${BOLD}Telegram Datacenter Route Optimization Status${NC} ──\n"
@@ -8873,45 +8875,62 @@ run_auto_failover() {
 run_eco_mode() {
     local action="${1:-status}"
     local eco_file="${INSTALL_DIR}/eco_mode.conf"
-    touch "$eco_file" 2>/dev/null && chmod 600 "$eco_file" 2>/dev/null || true
-    
+    load_settings
     case "${action,,}" in
         status|"")
             echo -e "\n  ── 🍃 ${BOLD}Eco-Mode RAM & CPU Throttling (Micro-Server Conservation)${NC} ──\n"
-            local eco_status="disabled"
-            if [ -f "$eco_file" ]; then
-                eco_status=$(grep -E '^eco_status=' "$eco_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-            fi
-            
             local st="${YELLOW}DISABLED (Standard performance)${NC}"
-            [ "$eco_status" = "enabled" ] && st="${GREEN}ACTIVE (Ultra-low memory footprint & buffer throttling)${NC}"
+            _tuning_enabled zz-eco && st="${GREEN}ACTIVE (socket buffer limit $(_sysctl_value net.core.rmem_max || echo unknown) bytes)${NC}"
             
             echo -e "  ${BOLD}Status:${NC}          ${st}"
-            echo -e "  ${BOLD}Target Footprint:${NC} < 128MB RAM usage (ideal for 256MB/512MB VPS)"
-            echo -e "  ${BOLD}Buffer Policy:${NC}   Conservative TCP memory allocation & worker pruning"
+            echo -e "  ${BOLD}Effect:${NC}          Limits socket buffers that programs ask for to 128 KB, to save memory on small servers"
             echo -e "\n  ${DIM}Usage: mtproxymax eco-mode [on|off|status]${NC}\n"
             ;;
         on|enable)
             check_root
-            echo "eco_status=\"enabled\"" > "$eco_file"
-            chmod 600 "$eco_file"
-            sysctl -w net.core.rmem_max=131072 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=131072 >/dev/null 2>&1 || true
-            log_success "Eco-Mode micro-server conservation enabled! Memory buffers throttled."
+            _replace_file_checked "$eco_file" $'eco_status="enabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
+            _tuning_sync || return 1
+            if [[ "$_TUNING_REFUSED" == *mem_max* ]]; then
+                _replace_file_checked "$eco_file" $'eco_status="disabled"\n' || true
+                _tuning_sync || true
+                log_error "The kernel does not let this server change its socket buffers (usual in containers). Eco-Mode stays off."
+                return 1
+            fi
+            log_success "Eco-Mode enabled: socket buffers are limited to 128 KB, also after a reboot."
             ;;
         off|disable)
             check_root
-            echo "eco_status=\"disabled\"" > "$eco_file"
-            chmod 600 "$eco_file"
-            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
-            log_success "Eco-Mode disabled. Standard performance buffers restored."
+            _replace_file_checked "$eco_file" $'eco_status="disabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
+            _tuning_sync || return 1
+            log_success "Eco-Mode disabled. The previous socket buffer limits are back."
             ;;
         *)
             log_error "Usage: mtproxymax eco-mode [on|off|status]"
             return 1
             ;;
     esac
+}
+
+# Is the traffic control on loopback the fault that chaos-test makes?
+_own_chaos_qdisc() {
+    _root_qdisc lo | grep -cE '^qdisc netem .*(loss 5%|delay 100(\.0)?ms +20(\.0)?ms)' >/dev/null
+}
+
+# Put a fault on loopback: $1 = text for the user, the rest goes to tc netem
+_chaos_inject() {
+    local _text="$1" _q
+    shift
+    command -v tc >/dev/null 2>&1 || { log_error "'tc' (package iproute2) is not installed. No fault was made."; return 1; }
+    _q=$(_root_qdisc lo)
+    if _own_chaos_qdisc; then
+        tc qdisc del dev lo root 2>/dev/null || true
+    elif [ -n "$_q" ] && [[ "$_q" != "qdisc noqueue 0:"* ]]; then
+        log_error "The loopback interface already has its own traffic control. No fault was made."
+        return 1
+    fi
+    tc qdisc add dev lo root netem "$@" >/dev/null 2>&1 || { log_error "The kernel refused netem (missing module, or a container). No fault was made."; return 1; }
+    log_success "$_text"
+    log_info "It affects all local connections of this server. End it with: mtproxymax chaos-test restore"
 }
 
 run_chaos_test() {
@@ -9529,31 +9548,11 @@ run_tcp_boost() {
             check_root
             log_info "Applying Linux Kernel TCP BBR & Fast Open optimizations..."
             modprobe tcp_bbr 2>/dev/null || true
-            sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-bbr.conf
-# MTProxyMax Kernel TCP Boost
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-bbr.conf >/dev/null 2>&1 || true
-            TCP_BOOST_ENABLED="true"
-            save_settings
-            log_success "TCP BBR & Fast Open Booster activated successfully!"
+            _tuning_switch tcpboost TCP_BOOST_ENABLED true "TCP BBR & Fast Open Booster activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-bbr.conf 2>/dev/null
-            sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || sysctl -w net.ipv4.tcp_congestion_control=reno >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
-            TCP_BOOST_ENABLED="false"
-            save_settings
-            log_success "TCP BBR Booster disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch tcpboost TCP_BOOST_ENABLED false "TCP BBR Booster disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🚀 ${BOLD}Linux Kernel TCP BBR & Fast Open Booster:${NC}"
@@ -9781,33 +9780,11 @@ run_tcp_clean() {
         on|enable)
             check_root
             log_info "Configuring Linux Kernel low-latency TCP keep-alive timers..."
-            sysctl -w net.ipv4.tcp_keepalive_time=300 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=15 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=4 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-tcpclean.conf
-# MTProxyMax Dead Mobile Socket Reaper
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 15
-net.ipv4.tcp_keepalive_probes = 4
-net.ipv4.tcp_fin_timeout = 15
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-tcpclean.conf >/dev/null 2>&1 || true
-            TCP_CLEAN_ENABLED="true"
-            save_settings
-            log_success "Dead Mobile Socket Reaper activated successfully!"
+            _tuning_switch tcpclean TCP_CLEAN_ENABLED true "Dead Mobile Socket Reaper activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-tcpclean.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_keepalive_time=7200 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=75 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=9 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=60 >/dev/null 2>&1 || true
-            TCP_CLEAN_ENABLED="false"
-            save_settings
-            log_success "TCP Keep-Alive settings disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch tcpclean TCP_CLEAN_ENABLED false "TCP Keep-Alive settings disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🧹 ${BOLD}Dead Mobile Socket Keep-Alive Reaper:${NC}"
@@ -9838,39 +9815,11 @@ run_socket_boost() {
         on|enable)
             check_root
             log_info "Applying ultra-low latency kernel socket polling & queue expansion..."
-            sysctl -w net.core.somaxconn=65535 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_notsent_lowat=16384 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_read=50 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_poll=50 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-sockboost.conf
-# MTProxyMax Ultra-Low Latency Socket Booster
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.ipv4.tcp_notsent_lowat = 16384
-net.core.busy_read = 50
-net.core.busy_poll = 50
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-sockboost.conf >/dev/null 2>&1 || true
-            SOCKET_BOOST_ENABLED="true"
-            save_settings
-            log_success "Ultra-Low Latency Socket Booster activated successfully!"
+            _tuning_switch sockboost SOCKET_BOOST_ENABLED true "Ultra-Low Latency Socket Booster activated successfully!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-sockboost.conf 2>/dev/null
-            sysctl -w net.core.somaxconn=4096 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=1000 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=1024 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_notsent_lowat=-1 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_read=0 >/dev/null 2>&1 || true
-            sysctl -w net.core.busy_poll=0 >/dev/null 2>&1 || true
-            SOCKET_BOOST_ENABLED="false"
-            save_settings
-            log_success "Socket queue booster disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch sockboost SOCKET_BOOST_ENABLED false "Socket queue booster disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🚀 ${BOLD}Ultra-Low Latency Kernel Socket Booster:${NC}"
@@ -9992,54 +9941,11 @@ run_tcp_fastpath() {
         on|enable)
             check_root
             log_info "Activating TCP Fast-Path, High-Concurrency Backlogs, Fast Open, and Mobile Keepalive tuning..."
-            sysctl -w net.ipv4.tcp_window_scaling=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_sack=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_timestamps=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_no_metrics_save=1 >/dev/null 2>&1 || true
-            sysctl -w net.core.somaxconn=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_max_syn_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.core.netdev_max_backlog=65535 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.ip_local_port_range="1024 65535" >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_time=300 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_intvl=30 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_keepalive_probes=5 >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat <<'SYSCTL' > /etc/sysctl.d/99-mtproxymax-fastpath.conf
-# MTProxyMax TCP Fast-Path & High Concurrency Optimizations
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_no_metrics_save = 1
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.core.netdev_max_backlog = 65535
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.ip_local_port_range = 1024 65535
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-fastpath.conf >/dev/null 2>&1 || true
-            TCP_FASTPATH_ENABLED="true"
-            save_settings
-            log_success "TCP Fast-Path, Fast Open, & Mobile Keepalive Optimizations activated!"
+            _tuning_switch fastpath TCP_FASTPATH_ENABLED true "TCP Fast-Path, Fast Open, & Mobile Keepalive Optimizations activated!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-fastpath.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_mtu_probing=0 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_no_metrics_save=0 >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1 || true
-            TCP_FASTPATH_ENABLED="false"
-            save_settings
-            log_success "TCP Fast-Path optimizations disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch fastpath TCP_FASTPATH_ENABLED false "TCP Fast-Path optimizations disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🏎️ ${BOLD}TCP Fast-Path Window Scaling & High-Concurrency Probing:${NC}"
@@ -10193,59 +10099,16 @@ run_ram_tune() {
                 log_error "Could not detect system RAM. Aborting."
                 return 1
             fi
-            local tier rmem_max wmem_max rmem_def wmem_def min_free_kb
-            if [ "$total_mb" -le 1024 ]; then
-                tier="Small VPS (≤1 GB)"
-                rmem_max=8388608; wmem_max=8388608
-                rmem_def=262144; wmem_def=262144
-                min_free_kb=32768
-            elif [ "$total_mb" -le 4096 ]; then
-                tier="Medium VPS (1–4 GB)"
-                rmem_max=16777216; wmem_max=16777216
-                rmem_def=524288; wmem_def=524288
-                min_free_kb=65536
-            else
-                tier="Large VPS (>4 GB)"
-                rmem_max=33554432; wmem_max=33554432
-                rmem_def=1048576; wmem_def=1048576
-                min_free_kb=131072
-            fi
+            local tier="Large VPS (>4 GB)"
+            [ "$total_mb" -gt 4096 ] || tier="Medium VPS (1–4 GB)"
+            [ "$total_mb" -gt 1024 ] || tier="Small VPS (≤1 GB)"
             log_info "Detected ${total_mb} MB RAM — applying ${tier} TCP memory profile..."
-            sysctl -w net.core.rmem_max=$rmem_max >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=$wmem_max >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_default=$rmem_def >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=$wmem_def >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_rmem="4096 $rmem_def $rmem_max" >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_wmem="4096 $wmem_def $wmem_max" >/dev/null 2>&1 || true
-            sysctl -w vm.min_free_kbytes=$min_free_kb >/dev/null 2>&1 || true
-            mkdir -p /etc/sysctl.d
-            cat > /etc/sysctl.d/99-mtproxymax-ramtune.conf <<SYSCTL
-# MTProxyMax Dynamic RAM Auto-Tune ($tier)
-# Detected: ${total_mb} MB total RAM
-net.core.rmem_max = $rmem_max
-net.core.wmem_max = $wmem_max
-net.core.rmem_default = $rmem_def
-net.core.wmem_default = $wmem_def
-net.ipv4.tcp_rmem = 4096 $rmem_def $rmem_max
-net.ipv4.tcp_wmem = 4096 $wmem_def $wmem_max
-vm.min_free_kbytes = $min_free_kb
-SYSCTL
-            sysctl -p /etc/sysctl.d/99-mtproxymax-ramtune.conf >/dev/null 2>&1 || true
-            RAM_TUNE_ENABLED="true"
-            save_settings
-            log_success "RAM Auto-Tune activated for ${tier} (${total_mb} MB detected)."
+            _tuning_switch ramtune RAM_TUNE_ENABLED true "RAM Auto-Tune activated for ${tier} (${total_mb} MB detected)." || return 1
+            ! _tuning_enabled zz-eco || log_info "Eco-Mode is on as well and keeps its smaller buffer limits"
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-ramtune.conf 2>/dev/null
-            sysctl -w net.core.rmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_max=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.rmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w net.core.wmem_default=212992 >/dev/null 2>&1 || true
-            sysctl -w vm.min_free_kbytes=67584 >/dev/null 2>&1 || true
-            RAM_TUNE_ENABLED="false"
-            save_settings
-            log_success "RAM tuning disabled (live kernel parameters restored to standard defaults)."
+            _tuning_switch ramtune RAM_TUNE_ENABLED false "RAM tuning disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
             echo -e "\n  🧠 ${BOLD}Dynamic RAM Auto-Tuning:${NC}"
@@ -10270,6 +10133,27 @@ SYSCTL
             return 1
             ;;
     esac
+}
+
+# The limits of the running container as "cpus memory-in-bytes"; 0 means unlimited
+_container_limits() {
+    docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$CONTAINER_NAME" 2>/dev/null |
+        awk 'NF == 2 { printf "%g %.0f\n", $1 / 1000000000, $2 }'
+}
+
+# A memory size such as 512m in bytes
+_memory_bytes() {
+    printf '%s\n' "${1:-0}" | awk '{
+        u = tolower(substr($0, length($0))); f = u == "k" ? 1024 : u == "m" ? 1048576 : u == "g" ? 1073741824 : 1
+        printf "%.0f\n", ($0 + 0) * f }'
+}
+
+# Does the running container have the limits of the settings?
+_limits_in_effect() {
+    local _have
+    _have=$(_container_limits) || return 0
+    [ -n "$_have" ] || return 0
+    [ "$_have" = "$(awk -v c="${PROXY_CPUS:-0}" 'BEGIN { printf "%g", c }') $(_memory_bytes "${PROXY_MEMORY:-0}")" ]
 }
 
 # ── Container Resource Limits (CPU / Memory) ──
@@ -10435,6 +10319,19 @@ run_port_hop() {
     esac
 }
 
+_cpu_tune_reset() {
+    local iface q
+    for iface in /sys/class/net/*/; do
+        [ "$(basename "$iface")" != "lo" ] || continue
+        for q in "${iface}queues/rx-"*; do
+            [ -d "$q" ] || continue
+            [ ! -f "${q}/rps_cpus" ] || echo 0 > "${q}/rps_cpus" 2>/dev/null || true
+            [ ! -f "${q}/rps_flow_cnt" ] || echo 0 > "${q}/rps_flow_cnt" 2>/dev/null || true
+        done
+    done
+    [ ! -f /proc/sys/net/core/rps_sock_flow_entries ] || echo 0 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+}
+
 # ── Multi-Core IRQ Packet Spreading (RPS/RFS) ──
 run_cpu_tune() {
     load_settings
@@ -10522,18 +10419,7 @@ CPUTUNE
             ;;
         off|disable)
             check_root
-            # Reset RPS mask to 0 on all interfaces
-            local iface
-            for iface in /sys/class/net/*/; do
-                local ifname
-                ifname=$(basename "$iface")
-                [ "$ifname" = "lo" ] && continue
-                local q
-                for q in "${iface}queues/rx-"*; do
-                    [ -d "$q" ] || continue
-                    [ -f "${q}/rps_cpus" ] && echo "0" > "${q}/rps_cpus" 2>/dev/null || true
-                done
-            done
+            _cpu_tune_reset
             rm -f /etc/mtproxymax/cpu-tune.sh 2>/dev/null
             CPU_TUNE_ENABLED="false"
             save_settings
@@ -10580,50 +10466,16 @@ run_bbr() {
     case "$action" in
         on|enable)
             check_root
-            log_info "Activating TCP BBRv3 Congestion Control, ECN, and Network Buffer Tuning..."
+            log_info "Activating BBR congestion control, ECN, and TCP buffer tuning..."
             modprobe tcp_bbr 2>/dev/null || true
-            local avail_cc
-            avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")
-            if ! echo "$avail_cc" | grep -cw "bbr" >/dev/null; then
-                log_warn "Kernel does not report 'bbr' in available congestion controls. Attempting sysctl anyway..."
-            fi
-            local sysctl_content="# MTProxyMax BBRv3 & ECN High-Throughput Optimization\n"
-            if sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1; then
-                sysctl_content+="net.core.default_qdisc = fq\n"
-            fi
-            if sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_congestion_control = bbr\n"
-            else
-                log_warn "Kernel rejected 'bbr' congestion control (common in OpenVZ/LXC containers). Keeping default CC."
-            fi
-            if sysctl -w net.ipv4.tcp_ecn=1 >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_ecn = 1\n"
-            fi
-            if sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216" >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_rmem = 4096 87380 16777216\n"
-            fi
-            if sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216" >/dev/null 2>&1; then
-                sysctl_content+="net.ipv4.tcp_wmem = 4096 65536 16777216\n"
-            fi
-            mkdir -p /etc/sysctl.d
-            echo -e "$sysctl_content" > /etc/sysctl.d/99-mtproxymax-bbr.conf
-            sysctl -p /etc/sysctl.d/99-mtproxymax-bbr.conf >/dev/null 2>&1 || true
-            BBR_ECN_ENABLED="true"
-            save_settings
-            log_success "BBRv3 Congestion Control, ECN, and 16MB TCP Buffers activated!"
+            _tuning_switch bbr BBR_ECN_ENABLED true "BBR Congestion Control, ECN, and TCP buffer tuning activated!" || return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/sysctl.d/99-mtproxymax-bbr.conf 2>/dev/null
-            sysctl -w net.ipv4.tcp_ecn=2 >/dev/null 2>&1 || true
-            sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
-            sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-            BBR_ECN_ENABLED="false"
-            save_settings
-            log_success "BBR/ECN tuning disabled (restored cubic and standard sysctl defaults)."
+            _tuning_switch bbr BBR_ECN_ENABLED false "BBR/ECN tuning disabled (previous kernel values are back, except those that another booster still uses)." || return 1
             ;;
         status|"")
-            echo -e "\n  🚀 ${BOLD}Suite 1: BBRv3 Congestion Control & ECN Auto-Tuning:${NC}"
+            echo -e "\n  🚀 ${BOLD}Suite 1: BBR Congestion Control & ECN Auto-Tuning:${NC}"
             local cur_cc cur_qdisc cur_ecn
             cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
             cur_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
@@ -10643,6 +10495,36 @@ run_bbr() {
             return 1
             ;;
     esac
+}
+
+# Lower the segment size (MSS) that both sides of a client connection announce, so that the
+# proxy and the client send smaller packets. Nothing else is changed.
+apply_anti_dpi_rules() {
+    local _p _cmd _rc=0
+    _ipt_delete_by_comment 'mtproxymax_antidpi' || _rc=1
+    if command -v nft >/dev/null 2>&1; then nft delete table inet mtproxymax_antidpi 2>/dev/null || true; fi
+    [ "${ANTI_DPI_SHIELD_ENABLED:-false}" = "true" ] || return "$_rc"
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        nft add table inet mtproxymax_antidpi 2>/dev/null || return 1
+        nft add chain inet mtproxymax_antidpi input '{ type filter hook input priority mangle; policy accept; }' 2>/dev/null || true
+        nft add chain inet mtproxymax_antidpi output '{ type route hook output priority mangle; policy accept; }' 2>/dev/null || true
+    fi
+    for _p in $(_firewall_ports); do
+        if command -v iptables >/dev/null 2>&1; then
+            for _cmd in iptables ip6tables; do
+                command -v "$_cmd" >/dev/null 2>&1 || continue
+                # The client's SYN limits what the proxy sends, the proxy's SYN-ACK what the client sends
+                { $_cmd -t mangle -I INPUT 1 -p tcp --tcp-flags SYN,RST SYN --dport "$_p" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360 &&
+                  $_cmd -t mangle -I OUTPUT 1 -p tcp --tcp-flags SYN,RST SYN --sport "$_p" -m comment --comment "mtproxymax_antidpi" -j TCPMSS --set-mss 1360; } 2>/dev/null ||
+                    [ "$_cmd" = ip6tables ] || _rc=1
+            done
+        else
+            nft add rule inet mtproxymax_antidpi input tcp flags '& (syn|rst) == syn' tcp dport "$_p" tcp option maxseg size set 1360 2>/dev/null || _rc=1
+            nft add rule inet mtproxymax_antidpi output tcp flags '& (syn|rst) == syn' tcp sport "$_p" tcp option maxseg size set 1360 2>/dev/null || _rc=1
+        fi
+    done
+    return "$_rc"
 }
 
 # ── Section 7k: Suite 2 — Anti-DPI Packet Padding & TLS Fingerprint Shield ──
