@@ -2722,6 +2722,120 @@ _instance_snapshot_text() {
     for _k in "${!_XS_IN[@]}"; do _XS_TEXT+="${_k}|${_XS_IN[$_k]}|${_XS_OUT[$_k]}"$'\n'; done
 }
 
+# ── Traffic per day ──
+# Whatever is added to the totals is also added to the day it was counted on, in the same
+# step (_replace_files_checked), so the two cannot drift apart. Rows: user|day|in|out, with
+# "*" for the whole server; days are those of the server's clock.
+#   daily_traffic_now  the present day. Written every minute, so it has to stay small.
+#   daily_traffic      the days that are over. The sweep moves them there (_daily_close).
+# A traffic reset changes neither. Free hours count here: this is what was transferred, not
+# what a quota counts. The background service gets copies of _daily_add and _daily_now_text.
+_DAILY_KEEP=90
+declare -A _DAY_IN=() _DAY_OUT=()
+_DAY="" _DAILY_TEXT=""
+
+# Note $2 bytes in and $3 bytes out of user $1 on day $_DAY, for _daily_now_text
+_daily_add() {
+    [ "$2" -gt 0 ] || [ "$3" -gt 0 ] || [ "$1" = "*" ] || return 0
+    _DAY_IN["$1|$_DAY"]=$((${_DAY_IN["$1|$_DAY"]:-0} + $2))
+    _DAY_OUT["$1|$_DAY"]=$((${_DAY_OUT["$1|$_DAY"]:-0} + $3))
+}
+
+# Put daily_traffic_now with everything noted since into _DAILY_TEXT. Whoever writes that
+# empties _DAY_IN and _DAY_OUT.
+_daily_now_text() {
+    local _file="${INSTALL_DIR}/relay_stats/daily_traffic_now" _u _d _i _o _k
+    local -A _in=() _out=()
+    if [ -f "$_file" ]; then
+        while IFS='|' read -r _u _d _i _o || [ -n "$_u" ]; do
+            [[ "$_u" =~ ^([A-Za-z0-9_-]+|\*)$ ]] && [[ "$_d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] &&
+                [[ "$_i" =~ ^(0|[1-9][0-9]{0,17})$ ]] && [[ "$_o" =~ ^(0|[1-9][0-9]{0,17})$ ]] || continue
+            _in["$_u|$_d"]="$_i" _out["$_u|$_d"]="$_o"
+        done < "$_file"
+    fi
+    for _k in "${!_DAY_IN[@]}"; do
+        _in["$_k"]=$((${_in["$_k"]:-0} + ${_DAY_IN["$_k"]}))
+        _out["$_k"]=$((${_out["$_k"]:-0} + ${_DAY_OUT["$_k"]}))
+    done
+    _DAILY_TEXT=""
+    for _k in "${!_in[@]}"; do _DAILY_TEXT+="${_k}|${_in["$_k"]}|${_out["$_k"]}"$'\n'; done
+}
+
+# Called by the sweep: move the days that are over to daily_traffic. That keeps the last
+# _DAILY_KEEP days that have numbers. Not days of the calendar: a clock that is wrong for a
+# moment would delete everything.
+_daily_close() {
+    local _now="${STATS_DIR}/daily_traffic_now" _file="${STATS_DIR}/daily_traffic" _today _old=/dev/null _done _rest _rc=0
+    printf -v _today '%(%Y-%m-%d)T' -1
+    [ -s "$_now" ] && [ -n "$(awk -F'|' -v today="$_today" '$2 != today { print "x"; exit }' "$_now")" ] || return 0
+    exec 9>"${STATS_DIR}/.traffic.lock"
+    if ! _lock_fd 9; then
+        exec 9>&-
+        return 1
+    fi
+    _finish_replacing "$STATS_DIR"
+    [ ! -f "$_file" ] || _old="$_file"
+    _done=$(awk -F'|' -v today="$_today" -v keep="$_DAILY_KEEP" -v present="$_now" '
+        NF != 4 || $2 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || $3 $4 !~ /^[0-9]+$/ { next }
+        FILENAME == present && $2 == today { next }
+        {
+            k = $1 "|" $2
+            if (!(k in i)) { row[++n] = k; day[k] = $2 }
+            i[k] += $3; o[k] += $4
+            if (!($2 in seen)) {
+                # Newest first
+                seen[$2] = 1
+                for (p = ++days; p > 1 && d[p - 1] < $2; p--) d[p] = d[p - 1]
+                d[p] = $2
+            }
+        }
+        END {
+            oldest = (days > keep) ? d[keep] : ""
+            for (r = 1; r <= n; r++) if (day[row[r]] >= oldest) printf "%s|%.0f|%.0f\n", row[r], i[row[r]], o[row[r]]
+        }' "$_old" "$_now") && _rest=$(awk -F'|' -v today="$_today" '$2 == today' "$_now") &&
+        _replace_files_checked "$_file" "${_done}${_done:+$'\n'}" "$_now" "${_rest}${_rest:+$'\n'}" || _rc=1
+    exec 9>&-
+    return "$_rc"
+}
+
+# Print "since|<first day with numbers>", then for each of the last $1 days until today, but
+# not before that day: day|yes or no (are there numbers)|in|out, for user $2 ("*": the whole
+# server). With "*", "user|<user>|in|out" follows for everybody in that time.
+_daily_series() {
+    local _today _text="" _fd=""
+    printf -v _today '%(%Y-%m-%d)T' -1
+    # Both files from the same moment
+    if [ -d "$STATS_DIR" ] && _take_file_lock "${STATS_DIR}/.traffic.lock" 5; then
+        _fd="$_LOCK_FD"
+        _finish_replacing "$STATS_DIR"
+    fi
+    _text=$(cat "${STATS_DIR}/daily_traffic" "${STATS_DIR}/daily_traffic_now" 2>/dev/null || true)
+    _release_file_lock "$_fd"
+    printf '%s\n' "$_text" | awk -F'|' -v today="$_today" -v days="$1" -v who="$2" '
+        function before(day,  y, m, d) {
+            y = substr(day, 1, 4) + 0; m = substr(day, 6, 2) + 0; d = substr(day, 9, 2) - 1
+            if (d < 1) {
+                if (--m < 1) { m = 12; y-- }
+                d = (m == 2) ? ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0 ? 29 : 28) : (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31
+            }
+            return sprintf("%04d-%02d-%02d", y, m, d)
+        }
+        BEGIN {
+            day = today
+            for (n = days; n >= 1; n--) { at[n] = day; wanted[day] = 1; day = before(day) }
+        }
+        NF != 4 || $2 > today || $3 $4 !~ /^[0-9]+$/ { next }
+        $1 == "*" { have[$2] = 1; if (since == "" || $2 < since) since = $2 }
+        ($1 "") == (who "") { i[$2] += $3; o[$2] += $4 }
+        who == "*" && $1 != "*" && ($2 in wanted) { ui[$1] += $3; uo[$1] += $4 }
+        END {
+            print "since|" since
+            for (n = 1; n <= days && since != ""; n++)
+                if (at[n] >= since) printf "%s|%s|%.0f|%.0f\n", at[n], (at[n] in have) ? "yes" : "no", i[at[n]], o[at[n]]
+            for (u in ui) printf "user|%s|%.0f|%.0f\n", u, ui[u], uo[u]
+        }'
+}
+
 # Set up iptables tracking rules (fallback when Prometheus unavailable)
 # Idempotent — safe to call repeatedly, auto-handles port changes
 traffic_tracking_setup() {
@@ -3083,7 +3197,10 @@ flush_traffic_to_disk() {
 
     local cur_gin="$snap_gin" cur_gout="$snap_gout" in_happy="false" transport _i _o
     local -A _live_in=() _live_out=() _known=()
+    local all_in=0 all_out=0
     ! _in_free_window || in_happy="true"
+    _DAY_IN=() _DAY_OUT=()
+    printf -v _DAY '%(%Y-%m-%d)T' -1
     if $_have_metrics; then
         if _engine_is_new "$_start"; then
             snap_gin=0 snap_gout=0
@@ -3098,6 +3215,7 @@ flush_traffic_to_disk() {
         [ "$gd_out" -lt 0 ] 2>/dev/null && gd_out=$cur_gout
         cum_in=$((cum_in + gd_in))
         cum_out=$((cum_out + gd_out))
+        all_in="$gd_in" all_out="$gd_out"
 
         # One pass over the metrics: an awk per user took seconds with 300 users
         while IFS='|' read -r label _i _o; do
@@ -3128,6 +3246,10 @@ flush_traffic_to_disk() {
             _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
             _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
         fi
+        # Seen for the first time: older than today if it is more than everybody had since then
+        if [ -n "${_fu_snap_in["$label"]+present}" ] || [ $((di + doo)) -le $((all_in + all_out)) ]; then
+            _daily_add "$label" "$di" "$doo"
+        fi
         _fu_snap_in["$label"]=$ui
         _fu_snap_out["$label"]=$uo
     done < <(
@@ -3141,8 +3263,11 @@ flush_traffic_to_disk() {
 
     # The extra instances
     cum_in=$((cum_in + _XD_TOTAL_IN)) cum_out=$((cum_out + _XD_TOTAL_OUT))
+    _daily_add "*" "$((all_in + _XD_TOTAL_IN))" "$((all_out + _XD_TOTAL_OUT))"
     for label in "${!_XD_IN[@]}"; do
-        [ -n "${_known[$label]:-}" ] && [ "$in_happy" != true ] || continue
+        [ -n "${_known[$label]:-}" ] || continue
+        _daily_add "$label" "${_XD_IN["$label"]}" "${_XD_OUT["$label"]}"
+        [ "$in_happy" != true ] || continue
         _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + ${_XD_IN["$label"]} ))
         _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + ${_XD_OUT["$label"]} ))
     done
@@ -3156,6 +3281,9 @@ flush_traffic_to_disk() {
     local -a _files=("${_stats_dir}/.traffic_reset_pending" $'flush\n'
         "$_tf" "${cum_in}|${cum_out}"$'\n' "$_utf" "$_users" "$_snap" "$_snaps"
         "${_stats_dir}/global_traffic_snapshot" "${cur_gin}|${cur_gout}"$'\n')
+    _daily_now_text
+    _DAY_IN=() _DAY_OUT=()
+    _files+=("${_stats_dir}/daily_traffic_now" "$_DAILY_TEXT")
     ! $_have_metrics || _files+=("${_stats_dir}/engine_traffic_start" "${_start}${_start:+$'\n'}")
     if [ "$_XS_CHANGED" = true ]; then
         _instance_snapshot_text
@@ -3545,6 +3673,11 @@ _move_user_data() {
         for _f in "${STATS_DIR}/user_traffic" "${STATS_DIR}/.quota_alerts_sent" \
             "${STATS_DIR}/.engine_quota_seen" "${STATS_DIR}/.expiry_alerts_sent"; do
             [ -s "$_f" ] && _text=$(_rename_rows "$_map" < "$_f") || continue
+            _files+=("$_f" "${_text}${_text:+$'\n'}")
+        done
+        # The daily numbers can be 1 MB, so not without a reason
+        for _f in "${STATS_DIR}/daily_traffic_now" "${STATS_DIR}/daily_traffic"; do
+            [ -s "$_f" ] && _text=$(_rename_rows "$_map" < "$_f") && [ "$_text" != "$(cat "$_f")" ] || continue
             _files+=("$_f" "${_text}${_text:+$'\n'}")
         done
         # Start both names at what the engine has counted under them
@@ -4450,8 +4583,8 @@ _reset_users_traffic() {
     local -a _files=()
     [ "$#" -gt 0 ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null
-    # What the extra instances counted so far belongs to the time before the reset
-    _flush_before_change
+    # What was counted so far belongs to the time before the reset
+    flush_traffic_to_disk 2>/dev/null || true
     if ! _metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_metrics" ]; then
         log_error "Cannot reset traffic: live metrics are unavailable."
         return 1
@@ -4523,7 +4656,7 @@ secret_reset_traffic() {
     local _pending="${STATS_DIR}/.traffic_reset_pending"
     mkdir -p "${STATS_DIR}" 2>/dev/null
 
-    _flush_before_change
+    flush_traffic_to_disk 2>/dev/null || true
     # A reset needs a live baseline. Without it the engine's lifetime
     # Prometheus counters would appear as newly consumed traffic immediately.
     local _reset_metrics
@@ -7922,7 +8055,8 @@ _mtproxymax_completion() {
     [ "$cmd" = "resources" ] && [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status clear set" -- "${cur}") )
     case "$cmd" in
         traffic)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "reset-all reset-global reset-users help" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "daily reset-all reset-global reset-users help" -- "${cur}") )
+            [ "$COMP_CWORD" -gt 2 ] && [ "${COMP_WORDS[2]}" = daily ] && COMPREPLY=( $(compgen -W "--days --json" -- "${cur}") )
             ;;
         secret)
             if [ "$COMP_CWORD" -eq 2 ]; then
@@ -10205,6 +10339,119 @@ EOF
 
 # ── Suite 2: Commercial & Quota Intelligence Suite ─────────────────────────────
 
+# mtproxymax traffic daily [user] [--days N] [--json]
+run_traffic_daily() {
+    local user="" days=30 json=false options=true usage="Usage: mtproxymax traffic daily [user] [--days 1-${_DAILY_KEEP}] [--json]"
+    while [ $# -gt 0 ]; do
+        case "$options $1" in
+            "true --json") json=true ;;
+            "true --days"|"true --days="*)
+                if [ "$1" = --days ]; then shift; else set -- "${1#--days=}" "${@:2}"; fi
+                _valid_uint_limit "${1:-}" "$_DAILY_KEEP" && [ "$_VALID_VALUE" -gt 0 ] ||
+                    { log_error "Days must be a number from 1 to ${_DAILY_KEEP}"; return 1; }
+                days="$_VALID_VALUE" ;;
+            "true --") options=false ;;
+            "true -"*) log_error "$usage"; return 1 ;;
+            *)
+                [ -z "$user" ] && [ -n "$1" ] || { log_error "$usage"; return 1; }
+                user="$1" ;;
+        esac
+        shift
+    done
+    if [ -n "$user" ] && ! [[ "$user" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+        log_error "Invalid user name"
+        return 1
+    fi
+
+    local series since="" day has i o sum_in=0 sum_out=0 max=0 text="" n
+    local -a rows=() top=()
+    series=$(_daily_series "$days" "${user:-*}") || { log_error "Could not read the daily traffic"; return 1; }
+    while IFS='|' read -r day has i o; do
+        case "$day" in
+            since) since="$has" ;;
+            user) top+=("${has}|${i}|${o}") ;;
+            [0-9]*)
+                rows+=("${day}|${has}|${i}|${o}")
+                sum_in=$((sum_in + i)) sum_out=$((sum_out + o))
+                [ $((i + o)) -le "$max" ] || max=$((i + o)) ;;
+        esac
+    done <<< "$series"
+    if [ -n "$user" ] && [ "$max" -eq 0 ] && [ "$(_get_secret_idx "$user")" = "-1" ] &&
+       ! { list_web_users 2>/dev/null || true; } | grep -c "^${user}|" >/dev/null; then
+        log_error "There is no user '${user}'"
+        return 1
+    fi
+    [ ${#top[@]} -eq 0 ] || mapfile -t top < <(printf '%s\n' "${top[@]}" | awk -F'|' '{ printf "%.0f|%s\n", $2 + $3, $0 }' | sort -t'|' -k1,1nr -k2,2 | cut -d'|' -f2-)
+
+    if [ "$json" = true ]; then
+        printf '{"user":%s,"days":%d,"recorded_since":%s,"download":%s,"upload":%s,"daily":[' \
+            "$([ -z "$user" ] && echo null || printf '"%s"' "$user")" "$days" \
+            "$([ -z "$since" ] && echo null || printf '"%s"' "$since")" "$sum_out" "$sum_in"
+        for n in "${!rows[@]}"; do
+            IFS='|' read -r day has i o <<< "${rows[$n]}"
+            [ "$has" = yes ] || i=null o=null
+            [ "$n" -eq 0 ] || text+=","
+            text+="{\"date\":\"${day}\",\"download\":${o},\"upload\":${i}}"
+        done
+        printf '%s]' "$text"
+        if [ -z "$user" ]; then
+            text=""
+            for n in "${!top[@]}"; do
+                IFS='|' read -r day i o <<< "${top[$n]}"
+                [ "$n" -eq 0 ] || text+=","
+                text+="{\"user\":\"${day}\",\"download\":${o},\"upload\":${i}}"
+            done
+            printf ',"users":[%s]' "$text"
+        fi
+        printf '}\n'
+        return 0
+    fi
+
+    echo ""
+    draw_header "DAILY TRAFFIC${user:+: ${user}}"
+    echo ""
+    if [ -z "$since" ]; then
+        log_info "No numbers yet. The first ones appear within a minute while the proxy runs."
+        telegram_service_running || log_warn "The background service (mtproxymax-telegram) is not running, so these numbers are incomplete."
+        echo ""
+        return 0
+    fi
+    local f_i f_o f_s bar width=$((TERM_WIDTH - 50))
+    [ "$width" -ge 10 ] || width=10
+    printf "  ${BOLD}%-10s  %10s  %10s  %10s${NC}\n" "Day" "Download" "Upload" "Total"
+    for n in "${rows[@]}"; do
+        IFS='|' read -r day has i o <<< "$n"
+        if [ "$has" != yes ]; then
+            printf "  %-10s  ${DIM}%10s${NC}\n" "$day" "no data"
+            continue
+        fi
+        _format_bytes_to f_i "$i"; _format_bytes_to f_o "$o"; _format_bytes_to f_s "$((i + o))"
+        bar=""
+        if [ $((i + o)) -gt 0 ]; then
+            # Enough digits for large numbers, and never past 64 bits
+            bar=$(awk -v v="$((i + o))" -v m="$max" -v w="$width" 'BEGIN { printf "%d", v * w / m + 0.5 }')
+            if [ "$bar" -gt 0 ]; then bar=$(_repeat '█' "$bar"); else bar='▏'; fi
+        fi
+        printf "  %-10s  %10s  %10s  %10s  ${CYAN}%s${NC}\n" "$day" "$f_o" "$f_i" "$f_s" "$bar"
+    done
+    _format_bytes_to f_i "$sum_in"; _format_bytes_to f_o "$sum_out"; _format_bytes_to f_s "$((sum_in + sum_out))"
+    printf "  ${BOLD}%-10s  %10s  %10s  %10s${NC}\n\n" "Sum" "$f_o" "$f_i" "$f_s"
+    if [ ${#top[@]} -gt 0 ]; then
+        echo -e "  ${BOLD}Most traffic in this time${NC}"
+        for n in "${top[@]:0:5}"; do
+            IFS='|' read -r day i o <<< "$n"
+            _format_bytes_to f_s "$((i + o))"
+            printf "  %-32s %10s\n" "$day" "$f_s"
+        done
+        echo ""
+    fi
+    echo -e "  ${DIM}Counted since ${since}, by the clock of this server ($(date +%Z)); the last day is today.${NC}"
+    echo -e "  ${DIM}Resets do not change it, and free hours count too, so it can be more than a quota shows.${NC}"
+    [ -n "$user" ] || echo -e "  ${DIM}The server total includes users who are removed by now.${NC}"
+    telegram_service_running || log_warn "The background service (mtproxymax-telegram) is not running, so these numbers are incomplete."
+    echo ""
+}
+
 run_traffic_reset_global() {
     local force="${1:-}"
     check_root
@@ -10223,6 +10470,7 @@ run_traffic_reset_global() {
     local _stats_dir="${INSTALL_DIR}/relay_stats"
     mkdir -p "$_stats_dir"
     
+    flush_traffic_to_disk 2>/dev/null || true
     log_info "Fetching current live metrics baseline..."
     local _metrics
     if ! _metrics=$(curl -fsS --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null); then
@@ -10235,7 +10483,6 @@ run_traffic_reset_global() {
     cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
     
     log_info "Resetting cumulative counters..."
-    _flush_before_change
     exec 9>"${_stats_dir}/.traffic.lock"
     if ! _lock_fd 9; then
         log_error "Could not acquire traffic lock. Daemon may be busy."
@@ -18878,7 +19125,7 @@ TELEGRAM_HDR
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
     # So must the traffic of the extra instances, and a write must work completely or not at all
     declare -f _write_file_checked _replace_files_checked _finish_replacing _instance_metrics _engine_start_time \
-        _read_instance_traffic _instance_snapshot_text >> "$script_path"
+        _read_instance_traffic _instance_snapshot_text _daily_add _daily_now_text >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -19499,6 +19746,9 @@ declare -A _seen_user_in _seen_user_out
 # See _read_instance_traffic. _XS_UNSAVED: the copy in memory is newer than the file.
 declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
 _XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
+# See _daily_add. Not on the disk yet; kept while the disk is full.
+declare -A _DAY_IN=() _DAY_OUT=()
+_DAY="" _DAILY_TEXT=""
 # See _engine_is_new
 _engine_start=""
 
@@ -19555,6 +19805,7 @@ load_traffic() {
     # A user that was renamed or removed must not come back from memory
     _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
     _XS_UNSAVED=false
+    _DAY_IN=() _DAY_OUT=()
     if [ -f "$TRAFFIC_FILE" ]; then
         IFS='|' read -r _cum_in _cum_out < "$TRAFFIC_FILE"
     fi
@@ -19652,11 +19903,14 @@ _save_traffic_locked() {
         _instance_snapshot_text
         _files+=("${_tdir}/instance_traffic_snapshot" "$_XS_TEXT")
     fi
+    _daily_now_text
+    _files+=("${_tdir}/daily_traffic_now" "$_DAILY_TEXT")
     if ! _replace_files_checked "${_files[@]}"; then
         echo "mtproxymax: could not write the traffic counters (is the disk full?), trying again later" >&2
         return 1
     fi
     _XS_UNSAVED=false
+    _DAY_IN=() _DAY_OUT=()
 }
 
 save_traffic() {
@@ -19757,6 +20011,8 @@ update_traffic() {
     [ "$_XS_CHANGED" = false ] || _XS_UNSAVED=true
     _cum_in=$((_cum_in + _XD_TOTAL_IN)) _cum_out=$((_cum_out + _XD_TOTAL_OUT))
     _bucket_in=$((_bucket_in + _XD_TOTAL_IN)) _bucket_out=$((_bucket_out + _XD_TOTAL_OUT))
+    printf -v _DAY '%(%Y-%m-%d)T' -1
+    _daily_add "*" "$((delta_in + _XD_TOTAL_IN))" "$((delta_out + _XD_TOTAL_OUT))"
     _bucket_conns="${_conns:-0}"
     for _pu in "${!_XC[@]}"; do _bucket_conns=$((_bucket_conns + ${_XC["$_pu"]})); done
     if [ "${_prev_uptime:-0}" -gt 0 ] 2>/dev/null && [ "${_up:-0}" -gt 0 ] 2>/dev/null && \
@@ -19810,6 +20066,10 @@ update_traffic() {
             _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
             _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
         fi
+        # Seen for the first time: older than today if it is more than everybody had since then
+        if [ -n "${_prev_user_in[$label]+present}" ] || [ $((du + dou)) -le $((delta_in + delta_out)) ]; then
+            _daily_add "$label" "$du" "$dou"
+        fi
         _prev_user_in["$label"]=$ui
         _prev_user_out["$label"]=$uo
     done < <(
@@ -19835,6 +20095,7 @@ update_traffic() {
         _seen_user_out["$label"]=$(( ${_seen_user_out["$label"]:-0} + dou ))
         _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
         _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
+        _daily_add "$label" "$du" "$dou"
     done
 
     _save_traffic_locked || true
@@ -25955,6 +26216,7 @@ show_cli_help() {
     echo ""
     echo -e "  ${BOLD}Monitoring:${NC}"
     echo -e "    ${GREEN}traffic${NC}                 Show traffic stats"
+    echo -e "    ${GREEN}traffic daily${NC} [user] [--days 1-90] [--json]  Traffic of each day (default: the last 30)"
     echo -e "    ${GREEN}connections${NC}             Show live active connections per user"
     echo -e "    ${GREEN}metrics${NC}                 Show live engine metrics (connections, upstream, users, ME)"
     echo -e "    ${GREEN}doctor${NC}                  Comprehensive diagnostics (port, TLS, secrets, disk, bot)"
@@ -27082,6 +27344,7 @@ cli_main() {
             secret_check_quota_resets 2>/dev/null || true
             secret_check_auto_rotate 2>/dev/null || true
             secret_enforce_limits >/dev/null 2>&1 || true
+            _daily_close >/dev/null 2>&1 || true
             _publish_users_if_changed >/dev/null 2>&1 || true
             _engine_quota_refresh >/dev/null 2>&1 || true
             _finish_voucher_use_if_cut >/dev/null 2>&1 || true
@@ -27544,6 +27807,12 @@ cli_main() {
         traffic)
             local subcmd="${1:-}"
             case "$subcmd" in
+                daily)
+                    shift
+                    load_settings
+                    load_secrets
+                    run_traffic_daily "$@"
+                    ;;
                 reset-global)
                     shift
                     run_traffic_reset_global "$@"
@@ -27565,6 +27834,8 @@ cli_main() {
                     echo ""
                     echo "  Subcommands:"
                     echo "    (none)         Show server-wide total and per-user traffic breakdown"
+                    echo "    daily [user] [--days 1-90] [--json]"
+                    echo "                   Show the traffic of each day, for the server or one user"
                     echo "    reset-all      Reset BOTH server-wide total and all per-user traffic counters"
                     echo "    reset-global   Reset server-wide total counter only (leaves user quotas intact)"
                     echo "    reset-users    Reset all per-user traffic counters (alias for secret reset-traffic all)"
@@ -31265,7 +31536,10 @@ show_traffic_menu() {
     if ! is_proxy_running; then
         echo ""
         echo -e "  ${DIM}Proxy is not running${NC}"
-        press_any_key
+        echo ""
+        echo -e "  ${DIM}[6]${NC} Traffic of each day"
+        echo -e "  ${DIM}[0]${NC} Back"
+        [ "$(read_choice "Choice" "0")" != 6 ] || _daily_traffic_page
         return
     fi
 
@@ -31302,6 +31576,7 @@ show_traffic_menu() {
     echo -e "  ${DIM}[3]${NC} Engine metrics"
     echo -e "  ${DIM}[4]${NC} Engine metrics (live)"
     echo -e "  ${DIM}[5]${NC} Active connections"
+    echo -e "  ${DIM}[6]${NC} Traffic of each day"
     echo -e "  ${DIM}[0]${NC} Back"
 
     local choice
@@ -31330,7 +31605,18 @@ show_traffic_menu() {
             )
             ;;
         5) show_connections; press_any_key ;;
+        6) _daily_traffic_page ;;
     esac
+}
+
+_daily_traffic_page() {
+    local _user _days
+    echo -en "  ${BOLD}User (Enter: the whole server):${NC} "
+    read -r _user || { _prompt_cancelled; return 0; }
+    echo -en "  ${BOLD}How many days, 1-${_DAILY_KEEP} [30]:${NC} "
+    read -r _days || { _prompt_cancelled; return 0; }
+    run_traffic_daily --days "${_days:-30}" -- ${_user:+"$_user"} || true
+    press_any_key
 }
 
 # ── Info & Help Sub-Pages ────────────────────────────────────
