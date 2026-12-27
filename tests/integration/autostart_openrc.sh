@@ -102,6 +102,7 @@ chmod +x "$FAKE"
 : >"$FAKE_LOG"
 
 MTPROXYMAX_SOURCE_ONLY=true source "$REPO_ROOT/mtproxymax.sh"
+trap 'cleanup; _cleanup' EXIT # the script has set one of its own
 set +e
 
 TESTS_RUN=0
