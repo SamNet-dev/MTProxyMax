@@ -9218,8 +9218,7 @@ _ssh_shield_remove() {
 }
 
 run_ssh_shield() {
-    load_settings
-    local action="${1:-status}"
+    local action="${1:-status}" _i _ip _ignore _log
     case "$action" in
         on|enable)
             check_root
@@ -9228,61 +9227,84 @@ run_ssh_shield() {
                 if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq fail2ban;
                 elif command -v dnf >/dev/null 2>&1; then dnf install -y -q fail2ban;
                 elif command -v yum >/dev/null 2>&1; then yum install -y -q fail2ban;
-                elif command -v apk >/dev/null 2>&1; then apk add --no-cache fail2ban; fi
-            fi
-            if command -v fail2ban-client >/dev/null 2>&1; then
-                mkdir -p /etc/fail2ban/jail.d
-                local log_target="logpath = /var/log/auth.log"
-                if [ ! -f /var/log/auth.log ]; then
-                    if [ -f /var/log/secure ]; then
-                        log_target="logpath = /var/log/secure"
-                    elif command -v journalctl >/dev/null 2>&1; then
-                        log_target="backend = systemd"
-                    fi
+                elif command -v apk >/dev/null 2>&1; then apk add --no-cache fail2ban; fi || true
+                if ! command -v fail2ban-client >/dev/null 2>&1; then
+                    log_error "Could not install fail2ban automatically."
+                    return 1
                 fi
-                cat <<F2B > /etc/fail2ban/jail.d/mtproxymax-ssh.conf
+                mkdir -p "$_HOST_STATE_DIR"
+                : > "$_FAIL2BAN_MARK"
+            fi
+            mkdir -p /etc/fail2ban/jail.d
+            _log="logpath = /var/log/auth.log"
+            if [ ! -f /var/log/auth.log ]; then
+                if [ -f /var/log/secure ]; then
+                    _log="logpath = /var/log/secure"
+                elif command -v journalctl >/dev/null 2>&1; then
+                    _log="backend = systemd"
+                fi
+            fi
+            # Never ban who runs this command; keep the addresses that are ignored already
+            _ip=$(_ssh_connection); _ip="${_ip%% *}"
+            # shellcheck disable=SC2046
+            _ignore=$(printf '%s\n' 127.0.0.1/8 ::1 "$_ip" $({ fail2ban-client get sshd ignoreip 2>/dev/null || true; } |
+                awk '/^[^0-9a-fA-F:]*- / { print $NF }') | awk 'NF && !seen[$0]++' | tr '\n' ' ') || _ignore="127.0.0.1/8 ::1 ${_ip}"
+            # shellcheck disable=SC2046
+            cat <<F2B > "$_SSH_JAIL_FILE"
 [sshd]
 enabled = true
-port = ssh
+port = $(echo $(_ssh_ports) | tr ' ' ',')
 filter = sshd
-${log_target}
+${_log}
 maxretry = 3
 findtime = 600
 bantime = 86400
+ignoreip = ${_ignore}
 F2B
-                if command -v systemctl >/dev/null 2>&1; then
-                    systemctl enable fail2ban 2>/dev/null || true
-                    systemctl restart fail2ban 2>/dev/null || true
-                else
-                    service fail2ban restart 2>/dev/null || true
-                fi
-                SSH_SHIELD_ENABLED="true"
-                save_settings
-                log_success "SSH Intrusion Shield enabled (max 3 failed retries -> 24h ban)."
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl enable fail2ban >/dev/null 2>&1 || true
+                systemctl restart fail2ban >/dev/null 2>&1 || true
             else
-                log_error "Could not install fail2ban automatically."
-                return 1
+                rc-update add fail2ban default >/dev/null 2>&1 || true
+                service fail2ban restart >/dev/null 2>&1 || true
             fi
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                if fail2ban-client status sshd >/dev/null 2>&1; then
+                    log_success "SSH Intrusion Shield enabled (max 3 failed retries -> 24h ban)."
+                    [ -z "$_ip" ] || log_info "Your address ${_ip} is never banned"
+                    return 0
+                fi
+                sleep 1
+            done
+            _ssh_shield_remove
+            log_error "fail2ban does not start with the SSH rule, so it was removed again. See: journalctl -u fail2ban"
+            return 1
             ;;
         off|disable)
             check_root
-            rm -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf 2>/dev/null
-            if command -v fail2ban-client >/dev/null 2>&1; then
-                fail2ban-client reload >/dev/null 2>&1 || true
+            if [ ! -f "$_SSH_JAIL_FILE" ]; then
+                log_info "SSH Intrusion Shield is not on"
+                return 0
             fi
-            SSH_SHIELD_ENABLED="false"
-            save_settings
-            log_success "SSH Intrusion Shield disabled."
+            _ssh_shield_remove
+            log_success "SSH Intrusion Shield disabled, all addresses banned from SSH are free again."
+            if fail2ban-client status sshd >/dev/null 2>&1; then
+                log_info "fail2ban itself keeps running with the rules of your system, which also watch SSH"
+            fi
             ;;
         status|"")
             echo -e "\n  🛡️  ${BOLD}SSH Intrusion Shield (fail2ban jail):${NC}"
-            if [ "${SSH_SHIELD_ENABLED:-false}" = "true" ] && command -v fail2ban-client >/dev/null 2>&1; then
-                local banned_cnt=0
-                banned_cnt=$(fail2ban-client status sshd 2>/dev/null | grep 'Currently banned:' | awk '{print $NF}' || echo "0")
+            if [ ! -f "$_SSH_JAIL_FILE" ]; then
+                echo -e "     Status:          ${YELLOW}DISABLED${NC}"
+            elif [ "$(id -u)" -ne 0 ]; then
+                echo -e "     Status:          ${GREEN}ENABLED${NC}"
+            elif fail2ban-client status sshd >/dev/null 2>&1; then
+                local banned_cnt
+                banned_cnt=$(fail2ban-client status sshd 2>/dev/null | awk '/Currently banned:/ { print $NF }') || banned_cnt=0
                 echo -e "     Status:          ${GREEN}ACTIVE${NC}"
                 echo -e "     Currently Banned: ${RED}${BOLD}${banned_cnt:-0} malicious IPs${NC}"
             else
-                echo -e "     Status:          ${YELLOW}DISABLED${NC}"
+                echo -e "     Status:          ${RED}NOT RUNNING${NC} (enabled, but fail2ban does not run; try 'mtproxymax ssh-shield on')"
             fi
             echo -e "  Usage: mtproxymax ssh-shield [on|off|status]\n"
             ;;
@@ -9651,31 +9673,30 @@ run_tcp_boost() {
 }
 
 run_leak_scan() {
-    load_secrets
-    local thresh="${1:-3}"
-    if ! [[ "$thresh" =~ ^[0-9]+$ ]]; then thresh=3; fi
-    echo -e "\n  🕵️  ${BOLD}Subscription Leak & Account Sharing Scanner (Threshold: >${thresh} subnets)${NC}\n"
-    if [ ! -f "$CONNECTION_LOG" ]; then
-        log_warn "Connection log (${CONNECTION_LOG}) not found or empty. No live traffic logged yet."
-        return 0
+    load_settings
+    local thresh="${1:-3}" _m _user _ips leaks_found=0
+    if ! _valid_uint_limit "$thresh" 100000 || [ "$_VALID_VALUE" -lt 1 ]; then
+        log_error "Usage: mtproxymax leak-scan [number of IP addresses, default 3]"
+        return 1
     fi
-    local leaks_found=0
-    local i label
-    for i in "${!SECRETS_LABELS[@]}"; do
-        label="${SECRETS_LABELS[$i]}"
-        [ "${SECRETS_ENABLED[$i]}" != "true" ] && continue
-        local subnet_cnt
-        subnet_cnt=$(tail -n 10000 "$CONNECTION_LOG" 2>/dev/null | grep -F "|${label}|" | awk -F'|' '{ip=$3; if(ip ~ /\./){split(ip,a,"."); print a[1]"."a[2]"."a[3]} else if(ip ~ /:/){split(ip,a,":"); print a[1]":"a[2]":"a[3]":"a[4]}}' | sort -u | grep -c '^[0-9a-fA-F]' || true)
-        subnet_cnt="${subnet_cnt%%$'\n'*}"
-        if [ "${subnet_cnt:-0}" -ge "$thresh" ]; then
-            leaks_found=$((leaks_found + 1))
-            echo -e "  🚨 ${RED}${BOLD}LEAK DETECTED:${NC} Secret ${YELLOW}${BOLD}${label}${NC} connected from ${RED}${BOLD}${subnet_cnt}${NC} distinct /24 or /64 IP subnets!"
-        fi
-    done
+    thresh="$_VALID_VALUE"
+    echo -e "\n  🕵️  ${BOLD}Account Sharing Scanner (more than ${thresh} IP addresses at the same time)${NC}\n"
+    if ! _m=$(_fetch_metrics); then
+        log_error "The engine's statistics are not available, so nothing was checked. Is the proxy running?"
+        return 1
+    fi
+    while read -r _user _ips; do
+        [ -n "$_user" ] && [ "$_ips" -gt "$thresh" ] || continue
+        leaks_found=$((leaks_found + 1))
+        echo -e "  🚨 ${RED}${BOLD}POSSIBLE SHARING:${NC} Secret ${YELLOW}${BOLD}${_user}${NC} is connected from ${RED}${BOLD}${_ips}${NC} different IP addresses right now"
+    done < <(printf '%s\n' "$_m" | awk '/^telemt_user_unique_ips_current\{/ {
+        user = $0; sub(/.*user="/, "", user); sub(/".*/, "", user)
+        printf "%s %d\n", user, $NF }')
     if [ "$leaks_found" -eq 0 ]; then
-        echo -e "  ✅ ${GREEN}Clean Scan:${NC} No active secrets exceeded ${thresh} simultaneous subnets."
+        echo -e "  ✅ ${GREEN}Clean Scan:${NC} No secret is connected from more than ${thresh} IP addresses right now."
     fi
-    echo -e "  Usage: mtproxymax leak-scan [threshold_subnets]\n"
+    echo -e "  ${DIM}Only current connections count. One phone can have 2 addresses while it changes between Wi-Fi and mobile data.${NC}"
+    echo -e "  Usage: mtproxymax leak-scan [number of IP addresses]\n"
 }
 
 run_cert_check() {
@@ -10240,6 +10261,11 @@ run_resources() {
             echo -e "\n  🖥️  ${BOLD}Container Resource Limits:${NC}"
             echo -e "     CPU Cores:  ${CYAN}${PROXY_CPUS:-unlimited}${NC}"
             echo -e "     Memory:     ${CYAN}${PROXY_MEMORY:-unlimited}${NC}"
+            if is_proxy_running && ! _limits_in_effect; then
+                local _have; _have=$(_container_limits)
+                echo -e "     ${YELLOW}The running proxy has other limits:${NC} CPU ${_have%% *}, memory ${_have##* } bytes (0 = unlimited)."
+                echo -e "     Docker refused the values above, or they wait for: mtproxymax restart"
+            fi
             echo -e "\n  Usage: mtproxymax resources [status|clear|set <cpus|none> <memory|none>]\n"
             ;;
         clear|reset|none|off)
@@ -10264,6 +10290,12 @@ run_resources() {
                 parsed_c=""
             elif [[ "$new_c" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk "BEGIN{exit ($new_c < 0.1)}" 2>/dev/null; then
                 parsed_c="$new_c"
+                local _ncpu; _ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null) || _ncpu=""
+                [[ "$_ncpu" =~ ^[1-9][0-9]*$ ]] || _ncpu=$(nproc 2>/dev/null) || _ncpu=""
+                if [ -n "$_ncpu" ] && awk "BEGIN{exit !($new_c > $_ncpu)}"; then
+                    log_error "This server has only ${_ncpu} CPU(s). Nothing was changed."
+                    return 1
+                fi
             else
                 log_error "Invalid CPU value (must be >= 0.1 or 'none')"
                 return 1
@@ -10274,6 +10306,10 @@ run_resources() {
             elif [[ "$new_m" =~ ^[0-9]+[bBkKmMgG]?$ ]]; then
                 [[ "$new_m" =~ ^[0-9]+$ ]] && new_m="${new_m}m"
                 parsed_m="$new_m"
+                if awk -v b="$(_memory_bytes "$new_m")" 'BEGIN { exit !(b < 6291456) }'; then
+                    log_error "Docker needs at least 6m for a container. Nothing was changed."
+                    return 1
+                fi
             else
                 log_error "Invalid memory value (e.g. 256m, 1g, or 'none')"
                 return 1
@@ -10285,7 +10321,15 @@ run_resources() {
             engine_settings_begin
             PROXY_CPUS="$parsed_c"
             PROXY_MEMORY="$parsed_m"
-            apply_engine_settings "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})" || return 1
+            local _done="Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})"
+            apply_engine_settings "Resource settings saved" || return 1
+            if is_proxy_running && ! _limits_in_effect; then
+                PROXY_CPUS="" PROXY_MEMORY=""
+                save_settings || true
+                log_error "Docker on this server refuses these limits (usual in small containers). The proxy runs without limits, and the setting is cleared."
+                return 1
+            fi
+            log_success "$_done"
             ;;
         *)
             log_error "Usage: mtproxymax resources [status|clear|set <cpus|none> <memory|none>]"
@@ -11322,7 +11366,8 @@ run_proxy_container() {
             # Check if failure was caused by resource limits (CPU/Memory cgroup rejection in unprivileged LXC/containers)
             if [ -n "${PROXY_MEMORY}" ] || [ -n "${PROXY_CPUS}" ]; then
                 if echo "$_run_out" | grep -E -iq "(cgroup|permission denied|OCI runtime create failed|memory|swap|cpus)"; then
-                    log_warn "Host cgroup rejected container CPU/memory constraints (e.g. unprivileged LXC). Retrying without resource limits..."
+                    log_warn "Docker refused the CPU/memory limits: $(printf '%s\n' "$_run_out" | awk '/rror/ { l = $0 } END { print l }')"
+                    log_warn "Starting without limits. Set others with: mtproxymax resources set <cpus> <memory>"
                     _docker_args=(
                         --name "$CONTAINER_NAME"
                         --restart unless-stopped
