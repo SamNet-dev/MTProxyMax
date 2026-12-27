@@ -17,7 +17,7 @@
     <a href="#-web-ui--self-service-portal">Web UI &amp; Portal</a> &bull;
     <a href="#-telemt-web-proxy">Telemt WEB</a> &bull;
     <a href="#-features">Features</a> &bull;
-    <a href="#-telegram-bot-27-commands">Telegram Bot</a> &bull;
+    <a href="#-telegram-bot-28-commands">Telegram Bot</a> &bull;
     <a href="#-comparison">Comparison</a> &bull;
     <a href="#-cli-reference">CLI Reference</a> &bull;
     <a href="#-changelog">Changelog</a> &bull;
@@ -72,7 +72,7 @@ Most MTProxy tools give you a proxy and a link. That's it. MTProxyMax gives you 
 - 🔐 **Multi-user secrets** with individual bandwidth quotas, device limits, and expiry dates
 - 🏷️ **Tags & templates** — group users by category, onboard in seconds with reusable limit sets
 - 📅 **Monthly quota reset** — subscription-style automatic traffic resets per user
-- 🤖 **Telegram bot** with 27 commands — manage users, view health digests, and trigger lockdowns from chat
+- 🤖 **Telegram bot** with 28 commands — manage users, view health digests, and trigger lockdowns from chat
 - 🗂️ **Replication** — sync config to slave servers automatically via rsync+SSH
 - 📦 **Server migration** — tarball-based export/import with one command
 - 💾 **Encrypted backups** — AES-256 backups with autoclean policy
@@ -218,7 +218,10 @@ mtproxymax portal generate          # Rebuild static portal files & hashed user 
 mtproxymax portal serve             # Enable the portal and start its web server (stop with: portal stop)
 mtproxymax portal serve 8080 --bind 127.0.0.1   # Only reachable from this server (all = every address)
 mtproxymax portal disable           # Stop the server and delete all user pages
+mtproxymax language [en|fa|ru]      # Default language of the portal and of the bot for customers
 ```
+
+**English, Persian and Russian:** the page opens in the language of the visitor's browser when it is one of the three, otherwise in your default (`mtproxymax language`). A visitor can switch at the top of the page, and the browser keeps that choice. Persian is shown from right to left; keys, links and dates stay from left to right. The page loads no fonts or scripts from other sites. Dates are Gregorian and in UTC.
 
 <details>
 <summary><b>How Portal v2 Zero-Enumeration Hashing Works</b></summary>
@@ -1102,7 +1105,7 @@ source /etc/bash_completion.d/mtproxymax
 
 ---
 
-## 🤖 Telegram Bot (27 Commands)
+## 🤖 Telegram Bot (28 Commands)
 
 Full proxy management from your phone. Setup takes 60 seconds:
 
@@ -1126,7 +1129,7 @@ mtproxymax telegram sync-commands
 ```
 
 <details>
-<summary><b>📱 View All 27 Telegram Bot Commands &amp; Automatic Alerts</b></summary>
+<summary><b>📱 View All 28 Telegram Bot Commands &amp; Automatic Alerts</b></summary>
 
 **Public self-service** — every user, including ones with no admin role:
 
@@ -1137,6 +1140,9 @@ mtproxymax telegram sync-commands
 | `/redeem <code>` | Redeem a voucher |
 | `/voucher <code>` | Alias for `/redeem` |
 | `/support <message>` | Send a ticket to the admins |
+| `/language [en\|fa\|ru]` | Choose English, Persian or Russian |
+
+**Languages:** customers get the answers to these commands in the language of their Telegram app when it is English, Persian or Russian, otherwise in the default of the server (`mtproxymax language en|fa|ru`). With `/language` they choose another one; the choice is part of backups. Group chats use the language of the person who writes. Everything for administrators and resellers is in English, unless they choose a language themselves; then only these customer answers change.
 
 **Admin Control Plane** (`admin` and above):
 | Command | Description |
@@ -1286,7 +1292,7 @@ button. An unanswered prompt expires after five minutes.
 | **Multi-User Secrets** | ✅ (unlimited) | ❌ (1 secret) | Multi-secret | Usually 1 |
 | **Per-User Limits** | ✅ (conns, IPs, quota, expiry) | ❌ | ❌ | ❌ |
 | **Per-User Traffic Stats** | ✅ (Prometheus) | ❌ | ❌ | ❌ |
-| **Telegram Bot** | ✅ (27 commands) | ❌ | ❌ | ❌ |
+| **Telegram Bot** | ✅ (28 commands) | ❌ | ❌ | ❌ |
 | **Interactive TUI** | ✅ | ❌ | ❌ | ❌ |
 | **Proxy Chaining** | ✅ (SOCKS5/4, weighted) | ✅ (SOCKS5) | ❌ | ❌ |
 | **Master-Slave Replication** | ✅ (rsync+SSH, systemd) | ❌ | ❌ | ❌ |
@@ -1655,6 +1661,7 @@ mtproxymax admin checkrole <id>             # Show the role of an ID
 mtproxymax admin remove <chat_id>           # Remove role-based Telegram admin
 mtproxymax admin list                       # List configured Telegram admins
 mtproxymax portal [enable|disable|port|generate|serve|stop|status] # Manage Self-Service Portal v2
+mtproxymax language [en|fa|ru]              # Default language for customers (portal and bot)
 mtproxymax webui [start|stop|status|token]  # Manage Token-Protected Admin Web UI
 mtproxymax scanner-shield [enable|disable|update|status]  # Block known scanner networks
 mtproxymax fleet [status|collect|nodes]     # State of the slave servers (nodes: one line each, for scripts)

@@ -360,7 +360,7 @@ cap_leaks() {
             # /mp_remove, /mp_restart, /mp_update, /mp_lockdown.
             a:rotall|c:rotall|a:restart|c:restart|a:update|c:update|a:lockdown|c:lockdown)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
-            n|m|m:h|p|p:x)
+            n|m|m:h|l|p|p:x)
                 [ "$cap" = "public" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             *)
                 printf 'unclassified:%s\n' "$key" ;;

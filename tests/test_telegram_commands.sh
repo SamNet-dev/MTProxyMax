@@ -93,8 +93,8 @@ call_count() { wc -l < "$CALLS_FILE" 2>/dev/null | tr -d ' '; }
 csv_count() { printf '%s' "$1" | tr ',' '\n' | grep -c .; }
 csv_uniq_count() { printf '%s' "$1" | tr ',' '\n' | sort -u | grep -c .; }
 
-PUBLIC="my_status,redeem,start,support,voucher"
-RESELLER="mp_voucher,$PUBLIC"
+PUBLIC="language,my_status,redeem,start,support,voucher"
+RESELLER="language,mp_voucher,my_status,redeem,start,support,voucher"
 SUPERADMIN="mp_add,mp_broadcast,mp_digest,mp_disable,mp_enable,mp_fleet,mp_health,mp_help,
 mp_limits,mp_link,mp_lockdown,mp_remove,mp_restart,mp_rotate,mp_secrets,mp_setlimit,mp_status,mp_traffic,mp_update,mp_upstreams,mp_voucher,reply"
 SUPERADMIN=$(printf '%s' "$SUPERADMIN" | tr -d '\n')
