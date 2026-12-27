@@ -12304,7 +12304,8 @@ _check_new_script() {
     fi
 }
 
-# Usage: self_update [--yes]. --yes installs without asking, for the bot and scripts.
+# Usage: self_update [--yes|--check]. --yes installs without asking, for the bot and
+# scripts. --check only tells whether there is something new.
 self_update() {
     local _lock _rc=0
     # Prevent concurrent updates
@@ -12341,6 +12342,7 @@ _self_update_locked() {
             log_warn "Running v${VERSION} in memory but disk has v${_NEW_SCRIPT_VERSION} — restart required"
             _SCRIPT_NEEDS_REEXEC=true
         fi
+        [ "${1:-}" != --check ] || return 0
         "${INSTALL_DIR}/mtproxymax" post-update --engine </dev/null
         return
     fi
@@ -12349,6 +12351,7 @@ _self_update_locked() {
     log_info "Update found: v${_NEW_SCRIPT_VERSION} (installed: v${VERSION})"
     _version_gte "$_NEW_SCRIPT_VERSION" "$VERSION" ||
         log_warn "The published version is older than the installed one"
+    [ "${1:-}" != --check ] || { rm -f "$_tmp"; return 0; }
     if [ "${1:-}" != --yes ]; then
         echo -en "  ${BOLD}Update now? [y/N]:${NC} "
         read -r _confirm || true
@@ -20560,17 +20563,20 @@ _host_tuning() {
 
 # Take away everything outside INSTALL_DIR that changes how this server treats traffic
 _remove_host_state() {
+    # First the features that remember what the server had before
+    _host_tuning off
+    [ ! -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf ] || (run_ssh_shield off) >/dev/null 2>&1 || true
+    # Switching one firewall feature off can apply the others again, so the full clean-up
+    # comes after it
+    (scanner_shield_off) >/dev/null 2>&1 || true
     geoblock_remove_all
-    _firewall_remove_all 2>/dev/null || true
     traffic_tracking_teardown
     speed_limit_clear >/dev/null 2>&1 || true
-    (scanner_shield_off) >/dev/null 2>&1 || true
+    _firewall_remove_all 2>/dev/null || true
     if command -v nft >/dev/null 2>&1; then
         nft delete table inet mtproxymax_scanners 2>/dev/null || true
         nft delete table inet mtproxymax_geo 2>/dev/null || true
     fi
-    _host_tuning off
-    [ ! -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf ] || (run_ssh_shield off) >/dev/null 2>&1 || true
     rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* /etc/mtproxymax/cpu-tune.sh 2>/dev/null || true
     rmdir /etc/mtproxymax 2>/dev/null || true
 }
@@ -21240,7 +21246,7 @@ show_cli_help() {
     echo -e "  ${BOLD}System:${NC}"
     echo -e "    ${GREEN}install${NC}                 Run installation wizard"
     echo -e "    ${GREEN}menu${NC}                    Open interactive menu"
-    echo -e "    ${GREEN}update${NC} [--yes]          Update script and engine (--yes: without asking)"
+    echo -e "    ${GREEN}update${NC} [--yes|--check]  Update script and engine (--yes: without asking)"
     echo -e "    ${GREEN}uninstall${NC}               Remove MTProxyMax"
     echo -e "    ${GREEN}version${NC}                 Show version"
     echo -e "    ${GREEN}help${NC}                    Show this help"

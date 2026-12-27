@@ -262,6 +262,9 @@ SERVE="$TEST_ROOT/bad.sh"; sed 's/^cli_main() {/cli_main() { return 1;/' "$NEW" 
 check "a script that does not run is refused" "1 $before" "$? $(cksum < "$INSTALL_DIR/mtproxymax")"
 SERVE="$NEW"; echo n | self_update >/dev/null 2>&1
 check "without a yes nothing is installed" "$before" "$(cksum < "$INSTALL_DIR/mtproxymax")"
+SERVE="$NEW"; self_update --check > "$TEST_ROOT/out" 2>/dev/null </dev/null
+check "--check tells about an update and installs nothing" "$? yes no" "0 $(yes_if grep -q "Update found" "$TEST_ROOT/out") $(yes_if cmp -s "$NEW" "$INSTALL_DIR/mtproxymax")"
+
 # The new script continues the update: make it note its call too
 sed "s#^main() {#main() { [ \"\$1\" != post-update ] || { echo \"\$*\" >> '$TEST_ROOT/calls'; exit 0; }#" "$NEW" > "$TEST_ROOT/serve.sh"
 SERVE="$TEST_ROOT/serve.sh"; echo y | self_update > "$TEST_ROOT/out" 2>&1
@@ -283,6 +286,18 @@ build_telemt_image() { echo "3.5.17-1111111" > "$INSTALL_DIR/.telemt_version"; }
 restart_proxy_container() { grep -c 0000000 "$INSTALL_DIR/.telemt_version" >/dev/null; }
 RUNNING=true; _update_engine >/dev/null 2>&1
 check "an engine that does not start is taken back" "1 3.5.17-0000000" "$? $(cat "$INSTALL_DIR/.telemt_version")"
+
+# ── Uninstall (A15) ──────────────────────────────────────────
+# Everything that would touch this machine only notes its name
+last_firewall_step() (
+    for _f in _host_tuning run_ssh_shield scanner_shield_off geoblock_remove_all traffic_tracking_teardown speed_limit_clear _firewall_remove_all; do
+        eval "$_f() { echo $_f >> '$TEST_ROOT/steps'; }"
+    done
+    nft() { :; }; rm() { :; }; rmdir() { :; }
+    : > "$TEST_ROOT/steps"; _remove_host_state >/dev/null 2>&1
+    tail -n 1 "$TEST_ROOT/steps"
+)
+check "the full firewall clean-up comes last" _firewall_remove_all "$(last_firewall_step)"
 
 # ── Update notice (A31) ──────────────────────────────────────
 curl() { echo contacted >> "$LOG"; }
