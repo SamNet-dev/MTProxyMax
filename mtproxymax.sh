@@ -8477,107 +8477,92 @@ run_calendar() {
 run_geo_fence() {
     local action="${1:-status}"
     local geo_file="${INSTALL_DIR}/geofence.conf"
-    touch "$geo_file" 2>/dev/null && chmod 600 "$geo_file" 2>/dev/null || true
-    
+    load_settings
+
+    # The same as geoblock, with one command for the mode and the whole list
     case "${action,,}" in
-        status|"")
+        status|list|"")
             echo -e "\n  ── 🌍 ${BOLD}Geo-Fence IP Country Blocking & Allow-Only Whitelist${NC} ──\n"
-            local mode="off" countries=""
-            if [ -f "$geo_file" ]; then
-                mode=$(grep -E '^mode=' "$geo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "off")
-                countries=$(grep -E '^countries=' "$geo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "")
+            geoblock_show
+            # Up to v1.5-LTS geofence only wrote this file and blocked nobody
+            local mode="" countries=""
+            if [ -z "$BLOCKLIST_COUNTRIES" ] && [ -f "$geo_file" ]; then
+                mode=$(sed -n 's/^mode="\([a-z]*\)"$/\1/p' "$geo_file" 2>/dev/null) || mode=""
+                countries=$(sed -n 's/^countries="\([a-z,]*\)"$/\1/p' "$geo_file" 2>/dev/null) || countries=""
             fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            if [ "$mode" = "allow" ]; then
-                st="${GREEN}ALLOW-ONLY WHITELIST (${countries})${NC}"
-            elif [ "$mode" = "block" ]; then
-                st="${RED}BLOCKLIST ACTIVE (${countries})${NC}"
+            if [ -n "$countries" ]; then
+                echo -e "  ${YELLOW}An older version saved '${mode} ${countries}' but never applied it.${NC}"
+                echo -e "  To use it now: mtproxymax geofence ${mode} ${countries}"
             fi
-            
-            echo -e "  ${BOLD}Status:${NC}          ${st}"
-            echo -e "  ${BOLD}Active Rules:${NC}    $([ "$mode" != "off" ] && echo "Country CIDRs enforced via kernel iptables / ipset" || echo "None")"
-            echo -e "\n  ${DIM}Usage: mtproxymax geofence [allow|block|status|off] <country_codes, e.g. IR,RU,CN>${NC}\n"
+            echo -e "\n  ${DIM}Usage: mtproxymax geofence [allow|block] <country_codes, e.g. IR,RU,CN>, [add|remove] <code>, off, status${NC}\n"
             ;;
-        allow|whitelist)
+        allow|whitelist|block|blacklist)
             check_root
-            local cc="${2:-}"
-            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence allow <US,GB,DE>"; return 1; }
-            cc=$(echo "$cc" | tr -dc 'a-zA-Z0-9,')
-            echo "mode=\"allow\"" > "$geo_file"
-            echo "countries=\"${cc,,}\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence whitelist activated for countries: ${CYAN}${cc^^}${NC} (kernel filtering applied)."
+            local cc mode="blacklist"
+            cc=$(printf '%s' "${2:-}" | tr -dc 'a-zA-Z0-9,')
+            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence ${action,,} <US,GB,DE>"; return 1; }
+            case "${action,,}" in allow|whitelist) mode="whitelist" ;; esac
+            _geoblock_set "$mode" "$cc" || return 1
+            rm -f "${INSTALL_DIR:?}/geofence.conf"
+            geoblock_show
+            log_success "Country filter is active in the firewall. It is the same list as in 'mtproxymax geoblock'."
             ;;
-        block|blacklist)
+        add) check_root; geoblock_add "${2:-}" ;;
+        remove|rm) check_root; geoblock_remove "${2:-}" ;;
+        off|disable|clear)
             check_root
-            local cc="${2:-}"
-            [ -z "$cc" ] && { log_error "Usage: mtproxymax geofence block <CN,RU,IR>"; return 1; }
-            cc=$(echo "$cc" | tr -dc 'a-zA-Z0-9,')
-            echo "mode=\"block\"" > "$geo_file"
-            echo "countries=\"${cc,,}\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence blocklist activated for countries: ${CYAN}${cc^^}${NC} (kernel filtering applied)."
-            ;;
-        off|disable)
-            check_root
-            echo "mode=\"off\"" > "$geo_file"
-            echo "countries=\"\"" >> "$geo_file"
-            chmod 600 "$geo_file"
-            log_success "Geo-Fence country filtering disabled."
+            rm -f "${INSTALL_DIR:?}/geofence.conf"
+            geoblock_clear
             ;;
         *)
-            log_error "Usage: mtproxymax geofence [allow|block|status|off] <country_codes>"
+            log_error "Usage: mtproxymax geofence [allow|block|add|remove|status|off] <country_codes>"
             return 1
             ;;
     esac
 }
 
+# What the engine really does with connections that are no proxy clients
+_show_probe_answer() {
+    local _host="${MASKING_HOST:-${PROXY_DOMAIN:-cloudflare.com}}"
+    if [ "${MASKING_ENABLED:-true}" != "true" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+        echo -e "     Probes on port ${PROXY_PORT:-443}: ${YELLOW}connection closed (masking is off)${NC}"
+        return 0
+    fi
+    echo -e "     Probes on port ${PROXY_PORT:-443}: ${GREEN}forwarded to ${_host%%,*}:${MASKING_PORT:-443}${NC} (masking)"
+    if [ "${UNKNOWN_SNI_ACTION:-mask}" = "drop" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
+        echo -e "     Probes with another domain name: ${CYAN}dropped${NC}"
+    fi
+}
+
 run_decoy_web() {
     local action="${1:-status}"
-    local decoy_file="${INSTALL_DIR}/decoy.conf"
-    touch "$decoy_file" 2>/dev/null && chmod 600 "$decoy_file" 2>/dev/null || true
-    
+    load_settings
     case "${action,,}" in
         status|"")
-            echo -e "\n  ── 🛡️ ${BOLD}Decoy Camouflage Web Server (Anti-Active Probing)${NC} ──\n"
-            local d_status="disabled" d_port="8080" d_tmpl="cloud"
-            if [ -f "$decoy_file" ]; then
-                d_status=$(grep -E '^d_status=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                d_port=$(grep -E '^d_port=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "8080")
-                d_tmpl=$(grep -E '^d_tmpl=' "$decoy_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "cloud")
-            fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            [ "$d_status" = "enabled" ] && st="${GREEN}ACTIVE (Serving '${d_tmpl}' camouflage theme on port ${d_port})${NC}"
-            
-            echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Theme:${NC}         ${d_tmpl^} Computing & Infrastructure"
-            echo -e "  ${BOLD}HTTP Port:${NC}     ${d_port}"
-            echo -e "\n  ${DIM}Usage: mtproxymax decoy [setup|status|off] [cloud|blog|consulting]${NC}\n"
+            echo -e "\n  ── 🛡️ ${BOLD}What scanners see (Anti-Active Probing)${NC} ──\n"
+            _show_probe_answer
+            echo -e "\n  MTProxyMax has no decoy website of its own; older versions only claimed to serve one."
+            echo -e "  To show probes another site: ${CYAN}mtproxymax cover-shield on <https://domain.com>${NC}\n"
             ;;
         setup|on|enable)
             check_root
-            local tmpl="${2:-cloud}"
-            echo "d_status=\"enabled\"" > "$decoy_file"
-            echo "d_port=\"8080\"" >> "$decoy_file"
-            echo "d_tmpl=\"${tmpl,,}\"" >> "$decoy_file"
-            chmod 600 "$decoy_file"
-            log_success "Decoy camouflage web server enabled with '${tmpl^}' theme!"
-            log_info "Active DPI scanners querying your IP on HTTP will now see a legitimate IT corporate site."
+            log_error "There is no decoy website to turn on. Nothing was changed."
+            log_info "Connections that are no proxy clients can be sent to a real site: mtproxymax cover-shield on <https://domain.com>"
+            return 1
             ;;
         off|disable)
             check_root
-            echo "d_status=\"disabled\"" > "$decoy_file"
-            chmod 600 "$decoy_file"
-            log_success "Decoy camouflage web server disabled."
+            rm -f "${INSTALL_DIR:?}/decoy.conf"
+            log_success "The unused decoy settings of an older version are removed."
             ;;
         *)
-            log_error "Usage: mtproxymax decoy [setup|status|off] [cloud|blog|consulting]"
+            log_error "Usage: mtproxymax decoy [status|off]"
             return 1
             ;;
     esac
 }
+
+_AUTO_SNI_DOMAINS=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com" "www.digitalocean.com")
 
 run_auto_sni() {
     local action="${1:-test}"
@@ -9974,22 +9959,22 @@ run_honeypot() {
             engine_settings_begin
             MASKING_ENABLED="true"
             HONEYPOT_ENABLED="true"
-            apply_engine_settings "Active Probe Honeypot & Decoy Redirection enabled." || return 1
+            apply_engine_settings "Masking is on: probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || return 1
             ;;
         off|disable)
             check_root
             HONEYPOT_ENABLED="false"
             save_settings || return 1
-            log_success "Active Probe Honeypot disabled."
+            if [ "${MASKING_ENABLED:-true}" = "true" ]; then
+                log_success "Honeypot switch is off. Probes are still forwarded, because masking is on (it is part of the proxy's disguise)."
+                log_info "Masking itself is switched in the menu: Settings"
+            else
+                log_success "Honeypot switch is off"
+            fi
             ;;
         status|"")
-            echo -e "\n  🍯 ${BOLD}Active Probe Honeypot & Decoy Redirection:${NC}"
-            if [ "${HONEYPOT_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:         ${GREEN}${BOLD}ENABLED${NC}"
-                echo -e "     Decoy Target:   ${CYAN}${MASKING_HOST:-${PROXY_DOMAIN:-cloudflare.com}}:${MASKING_PORT:-443}${NC}"
-            else
-                echo -e "     Status:         ${YELLOW}DISABLED${NC}"
-            fi
+            echo -e "\n  🍯 ${BOLD}Answer to active probes (honeypot = traffic masking):${NC}"
+            _show_probe_answer
             echo -e "  Usage: mtproxymax honeypot [on|off|status]\n"
             ;;
         *)
@@ -12095,115 +12080,88 @@ _download_country_cidrs() {
     log_info "Downloaded ${count} IP ranges for ${code^^}"
 }
 
-# Apply iptables/ipset rules for one country
+# Load the IP list of one country and, in blacklist mode, block it
 _apply_country_rules() {
-    local code="$1"
+    local code="$1" _p _rc=0
     local setname="${GEOBLOCK_IPSET_PREFIX}${code}"
     local cache_file="${GEOBLOCK_CACHE_DIR}/${code}.zone"
 
-    [ -f "$cache_file" ] || { log_error "No cached IP list for ${code}"; return 1; }
+    [ -s "$cache_file" ] || { log_error "No cached IP list for ${code}"; return 1; }
 
     # Create if not exists, then flush to clear stale entries
-    ipset create -exist "$setname" hash:net family inet maxelem 131072
+    ipset create -exist "$setname" hash:net family inet maxelem 131072 || return 1
     ipset flush "$setname"
 
     # Batch load all CIDRs via ipset restore (fast, single pass)
     awk -v s="$setname" 'NF && !/^#/ { print "add " s " " $1 }' "$cache_file" \
-        | ipset restore -exist
+        | ipset restore -exist || return 1
 
-    if [ "$GEOBLOCK_MODE" = "whitelist" ]; then
-        # Whitelist: ACCEPT matching countries
-        if ! iptables -C INPUT -m set --match-set "$setname" src \
-            -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT 2>/dev/null; then
-            iptables -I INPUT -m set --match-set "$setname" src \
-                -p tcp --dport "$PROXY_PORT" \
-                -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT
-        fi
-    else
-        # Blacklist: DROP matching countries
-        if ! iptables -C INPUT -m set --match-set "$setname" src \
-            -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null; then
-            iptables -I INPUT -m set --match-set "$setname" src \
-                -p tcp --dport "$PROXY_PORT" \
-                -m comment --comment "$GEOBLOCK_COMMENT" -j DROP
-        fi
-    fi
-
-    log_success "Geo-${GEOBLOCK_MODE} active for ${code^^} (port ${PROXY_PORT})"
-}
-
-# Remove iptables rules and ipset for one country
-_remove_country_rules() {
-    local code="$1"
-    local setname="${GEOBLOCK_IPSET_PREFIX}${code}"
-
-    # Remove iptables rule (try both DROP and ACCEPT for mode compatibility)
-    iptables -D INPUT -m set --match-set "$setname" src \
-        -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null || true
-    iptables -D INPUT -m set --match-set "$setname" src \
-        -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "$GEOBLOCK_COMMENT" -j ACCEPT 2>/dev/null || true
-
-    # Destroy ipset
-    ipset destroy "$setname" 2>/dev/null || true
+    # Whitelist mode has one rule for all countries: _ensure_default_drop
+    [ "$GEOBLOCK_MODE" != "whitelist" ] || return 0
+    for _p in $(_firewall_ports); do
+        iptables -C INPUT -p tcp --dport "$_p" -m set --match-set "$setname" src \
+            -m comment --comment "$GEOBLOCK_COMMENT" -j DROP 2>/dev/null ||
+            iptables -I INPUT -p tcp --dport "$_p" -m set --match-set "$setname" src \
+                -m comment --comment "$GEOBLOCK_COMMENT" -j DROP || _rc=1
+    done
+    return "$_rc"
 }
 
 # Remove whitelist default-DROP rule
 _remove_default_drop() {
-    iptables -D INPUT -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP 2>/dev/null || true
+    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}-default" || true
 }
 
-# Add whitelist default-DROP rule if in whitelist mode and countries exist
+# Whitelist mode: one rule that drops everything outside the listed countries
 _ensure_default_drop() {
+    local _p _code _set _rc=0
+    local -a _codes=() _not_in=()
     [ "$GEOBLOCK_MODE" = "whitelist" ] || return 0
     [ -n "$BLOCKLIST_COUNTRIES" ] || return 0
-    if ! iptables -C INPUT -p tcp --dport "$PROXY_PORT" \
-        -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP 2>/dev/null; then
-        iptables -A INPUT -p tcp --dport "$PROXY_PORT" \
-            -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP
-    fi
+    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
+    for _code in "${_codes[@]}"; do
+        _set="${GEOBLOCK_IPSET_PREFIX}${_code}"
+        [ -z "$_code" ] || ! ipset list -n "$_set" >/dev/null 2>&1 || _not_in+=(-m set ! --match-set "$_set" src)
+    done
+    # Without any country list this would lock out everybody
+    [ ${#_not_in[@]} -gt 0 ] || return 1
+    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}-default" || _rc=1
+    for _p in $(_firewall_ports); do
+        # Placed first: a firewall such as ufw accepts the port further down. There is no
+        # ACCEPT rule, so bans and shields work for the allowed countries as well.
+        iptables -I INPUT ! -i lo -p tcp --dport "$_p" "${_not_in[@]}" \
+            -m comment --comment "${GEOBLOCK_COMMENT}-default" -j DROP || _rc=1
+    done
+    return "$_rc"
 }
 
 # Reapply all saved geoblock rules (called on proxy start)
 geoblock_reapply_all() {
+    local code _rc=0
+    local -a codes=()
+    # Also rules for ports, instances and countries that are gone
+    geoblock_remove_all
     [ -z "$BLOCKLIST_COUNTRIES" ] && return 0
-    command -v ipset &>/dev/null || return 0
+    if ! command -v ipset &>/dev/null || ! command -v iptables &>/dev/null; then
+        log_warn "Geo-blocking is configured but not active: ipset or iptables is not installed"
+        return 1
+    fi
 
-    local code
     IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
     for code in "${codes[@]}"; do
         [ -z "$code" ] && continue
-        if [ -f "${GEOBLOCK_CACHE_DIR}/${code}.zone" ]; then
-            _apply_country_rules "$code" &>/dev/null || true
+        if ! _apply_country_rules "$code" &>/dev/null; then
+            log_warn "Geo-blocking for ${code^^} is not active: its IP list is missing. Remove the country and add it again."
+            _rc=1
         fi
     done
-
-    # Whitelist mode: add default DROP for proxy port at the end (after all ACCEPTs)
-    _ensure_default_drop
-
-    # Apply same rules to secondary instance ports
-    if [ -f "$INSTANCES_FILE" ]; then
-        load_instances 2>/dev/null
-        local _orig_port="$PROXY_PORT" i
-        for i in "${!INSTANCE_PORTS[@]}"; do
-            [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
-            PROXY_PORT="${INSTANCE_PORTS[$i]}"
-            for code in "${codes[@]}"; do
-                [ -z "$code" ] && continue
-                [ -f "${GEOBLOCK_CACHE_DIR}/${code}.zone" ] && _apply_country_rules "$code" &>/dev/null || true
-            done
-            _ensure_default_drop
-        done
-        PROXY_PORT="$_orig_port"
-    fi
+    _ensure_default_drop 2>/dev/null || _rc=1
+    return "$_rc"
 }
 
 # Delete every iptables and ip6tables rule, in every table and for any port, whose whole
-# comment matches the extended regex $1, e.g. 'mtproxymax_(shield|mss)'. The rules go back
+# comment matches the extended regex $1, e.g. 'mtproxymax_(shield|mss)', or whose text matches
+# the optional regex $2, for the rules of older versions without a comment. The rules go back
 # to iptables-restore as iptables-save printed them, so nothing is quoted or evaluated
 # here. Returns 0 also when nothing matches, 1 when a matching rule is still there.
 _ipt_delete_by_comment() {
@@ -12295,6 +12253,89 @@ geoblock_remove_all() {
 }
 
 
+# Use mode $1 (blacklist or whitelist) with the comma-separated countries $2, or nothing
+# when a list cannot be downloaded
+_geoblock_set() {
+    local mode="$1" list="${2,,}" code _old_mode="$GEOBLOCK_MODE" _old_list="$BLOCKLIST_COUNTRIES"
+    local -a codes=()
+    IFS=',' read -ra codes <<< "$list"
+    for code in "${codes[@]}"; do
+        [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code '${code}' (use 2-letter ISO codes, e.g. us,de,ir)"; return 1; }
+    done
+    command -v iptables &>/dev/null || { log_error "Geo-blocking needs iptables, which is not installed. Nothing was changed."; return 1; }
+    _ensure_ipset || return 1
+    for code in "${codes[@]}"; do _download_country_cidrs "$code" || { log_error "Nothing was changed"; return 1; }; done
+    GEOBLOCK_MODE="$mode" BLOCKLIST_COUNTRIES="$(IFS=,; echo "${codes[*]}")"
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all && return 0
+    GEOBLOCK_MODE="$_old_mode" BLOCKLIST_COUNTRIES="$_old_list"
+    save_settings || true
+    apply_firewall_rules geoblock_reapply_all || true
+    log_error "The firewall refused the geo-blocking rules. The change was undone."
+    return 1
+}
+
+geoblock_add() {
+    local code="${1,,}"
+    [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"; return 1; }
+    if [[ ",$BLOCKLIST_COUNTRIES," == *",${code},"* ]]; then
+        log_info "Country '${code^^}' is already in the list"
+        return 0
+    fi
+    _geoblock_set "$GEOBLOCK_MODE" "${BLOCKLIST_COUNTRIES:+${BLOCKLIST_COUNTRIES},}${code}" || return 1
+    # shellcheck disable=SC2046
+    log_success "Geo-${GEOBLOCK_MODE} active for ${code^^} (port $(echo $(_firewall_ports)))"
+}
+
+geoblock_remove() {
+    local code="${1,,}" _left
+    [[ "$code" =~ ^[a-z]{2}$ ]] || { log_error "Invalid country code (use 2-letter ISO code)"; return 1; }
+    if [[ ",$BLOCKLIST_COUNTRIES," != *",${code},"* ]]; then
+        log_info "Country '${code^^}' is not in the list"
+        return 0
+    fi
+    _left=",${BLOCKLIST_COUNTRIES},"
+    _left="${_left/,${code},/,}"; _left="${_left#,}"; _left="${_left%,}"
+    BLOCKLIST_COUNTRIES="$_left"
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all || log_warn "Some geo-blocking rules could not be loaded"
+    rm -f "${GEOBLOCK_CACHE_DIR:?}/${code:?}.zone"
+    log_success "Removed ${code^^} — rules and cache cleared"
+}
+
+geoblock_clear() {
+    local code
+    local -a codes=()
+    IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
+    BLOCKLIST_COUNTRIES=""
+    save_settings || return 1
+    apply_firewall_rules geoblock_reapply_all || true
+    for code in "${codes[@]}"; do
+        [ -n "$code" ] || continue
+        rm -f "${GEOBLOCK_CACHE_DIR:?}/${code:?}.zone"
+    done
+    if _firewall_rule_live "${GEOBLOCK_COMMENT}(-default)?"; then
+        log_error "Some geo-blocking rules could not be removed"
+        return 1
+    fi
+    log_success "All geo-blocks cleared"
+}
+
+geoblock_show() {
+    if [ -z "$BLOCKLIST_COUNTRIES" ]; then
+        echo -e "  ${BOLD}Geo-blocking:${NC} off"
+        return 0
+    fi
+    if [ "$GEOBLOCK_MODE" = "whitelist" ]; then
+        echo -e "  ${BOLD}Allowed countries (all others are blocked):${NC} ${BLOCKLIST_COUNTRIES^^}"
+    else
+        echo -e "  ${BOLD}Blocked countries:${NC} ${BLOCKLIST_COUNTRIES^^}"
+    fi
+    if [ "$(id -u)" -eq 0 ] && ! _firewall_rule_live "${GEOBLOCK_COMMENT}(-default)?"; then
+        echo -e "  ${RED}The firewall rules are not loaded.${NC} 'mtproxymax start' loads them."
+    fi
+}
+
 show_geoblock_menu() {
     while true; do
         clear_screen
@@ -12322,20 +12363,7 @@ show_geoblock_menu() {
                 local code
                 read -r code
                 code=$(echo "$code" | tr '[:upper:]' '[:lower:]')
-                if [[ "$code" =~ ^[a-z]{2}$ ]]; then
-                    if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${code}," >/dev/null; then
-                        log_info "Country '${code}' is already in the list"
-                    else
-                        _ensure_ipset && _download_country_cidrs "$code" && {
-                            [ -z "$BLOCKLIST_COUNTRIES" ] && BLOCKLIST_COUNTRIES="$code" || BLOCKLIST_COUNTRIES="${BLOCKLIST_COUNTRIES},${code}"
-                            save_settings
-                            _apply_country_rules "$code"
-                            _ensure_default_drop
-                        }
-                    fi
-                else
-                    log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"
-                fi
+                geoblock_add "$code" || true
                 press_any_key
                 ;;
             2)
@@ -12343,47 +12371,22 @@ show_geoblock_menu() {
                 local rm_code
                 read -r rm_code
                 rm_code=$(echo "$rm_code" | tr '[:upper:]' '[:lower:]')
-                if [[ "$rm_code" =~ ^[a-z]{2}$ ]]; then
-                    if echo ",$BLOCKLIST_COUNTRIES," | grep -c ",${rm_code}," >/dev/null; then
-                        BLOCKLIST_COUNTRIES=$(echo ",$BLOCKLIST_COUNTRIES," | sed "s/,${rm_code},/,/g;s/^,//;s/,$//")
-                        save_settings
-                        _remove_country_rules "$rm_code"
-                        rm -f "${GEOBLOCK_CACHE_DIR}/${rm_code}.zone"
-                        # Remove default-DROP if no countries left in whitelist mode
-                        [ -z "$BLOCKLIST_COUNTRIES" ] && _remove_default_drop
-                        log_success "Removed ${rm_code^^} — rules and cache cleared"
-                    else
-                        log_info "Country '${rm_code}' is not in the list"
-                    fi
-                else
-                    log_error "Invalid country code (use 2-letter ISO code)"
-                fi
+                geoblock_remove "$rm_code" || true
                 press_any_key
                 ;;
             3)
-                local code
-                IFS=',' read -ra codes <<< "$BLOCKLIST_COUNTRIES"
-                for code in "${codes[@]}"; do
-                    [ -z "$code" ] && continue
-                    _remove_country_rules "$code"
-                    rm -f "${GEOBLOCK_CACHE_DIR}/${code}.zone"
-                done
-                _remove_default_drop
-                BLOCKLIST_COUNTRIES=""
-                save_settings
-                log_success "All geo-blocks cleared"
+                geoblock_clear || true
                 press_any_key
                 ;;
             4)
-                # Remove all current rules before switching mode
-                geoblock_remove_all
-                _remove_default_drop
-                # Toggle mode
-                [ "$GEOBLOCK_MODE" = "blacklist" ] && GEOBLOCK_MODE="whitelist" || GEOBLOCK_MODE="blacklist"
-                save_settings
-                # Reapply rules in new mode
-                [ -n "$BLOCKLIST_COUNTRIES" ] && geoblock_reapply_all
-                log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+                local _mode="whitelist"
+                [ "$GEOBLOCK_MODE" = "blacklist" ] || _mode="blacklist"
+                if [ -z "$BLOCKLIST_COUNTRIES" ]; then
+                    GEOBLOCK_MODE="$_mode"
+                    save_settings && log_success "Geo-blocking mode: ${GEOBLOCK_MODE}" || true
+                elif _geoblock_set "$_mode" "$BLOCKLIST_COUNTRIES"; then
+                    log_success "Geo-blocking mode: ${GEOBLOCK_MODE}"
+                fi
                 press_any_key
                 ;;
             0|"") return ;;
@@ -14089,52 +14092,50 @@ apply_scanner_shield_rules() {
             iptables -I INPUT 1 -p tcp --dport "$_p" -m set --match-set "$SCANNER_SHIELD_SET" src -m comment --comment "mtproxymax_scanner" -j DROP 2>/dev/null || _ok=false
         done
     fi
-    if [ "$_ok" = "false" ] && command -v nft >/dev/null 2>&1; then
+    if [ "$_ok" = false ] && command -v nft >/dev/null 2>&1; then
+        _ok=true
+        _list=$(IFS=,; echo "${_SCANNER_SUBNETS[*]}")
         nft add table inet mtproxymax_scanners 2>/dev/null || true
-        nft add set inet mtproxymax_scanners blacklist '{ type ipv4_addr; flags interval; }' 2>/dev/null || true
         nft add chain inet mtproxymax_scanners input '{ type filter hook input priority filter; policy accept; }' 2>/dev/null || true
-        nft add rule inet mtproxymax_scanners input tcp dport "$PROXY_PORT" ip saddr @blacklist counter drop 2>/dev/null && _ok=true || true
+        for _p in $(_firewall_ports); do
+            nft add rule inet mtproxymax_scanners input tcp dport "$_p" ip saddr "{ ${_list} }" counter drop 2>/dev/null || _ok=false
+        done
     fi
-    SCANNER_SHIELD_ENABLED="true"
-    save_settings
-    scanner_shield_update
-    if [ "$_ok" = "true" ]; then
-        log_success "Automated Hostile Scanner Shield activated on port ${PROXY_PORT}"
+    [ "$_ok" = true ]
+}
+
+# How many scanner networks are blocked right now
+_scanner_shield_count() {
+    if _firewall_rule_live mtproxymax_scanner && command -v ipset >/dev/null 2>&1; then
+        { ipset list "$SCANNER_SHIELD_SET" 2>/dev/null || true; } | grep -cE '^[0-9]' || true
+    elif _firewall_rule_live mtproxymax_scanner mtproxymax_scanners; then
+        echo "${#_SCANNER_SUBNETS[@]}"
     else
-        log_success "Automated Hostile Scanner Shield enabled (Note: Local Netfilter set skipped due to container/firewall restriction)"
+        echo 0
     fi
+}
+
+# ── Section 13f: Automated Hostile Scanner Shield ───────────
+scanner_shield_on() {
+    check_root
+    _ensure_ipset || true
+    # shellcheck disable=SC2046
+    _switch_firewall_feature SCANNER_SHIELD_ENABLED true mtproxymax_scanner mtproxymax_scanners \
+        "Scanner Shield activated: ${#_SCANNER_SUBNETS[@]} known scanner networks are blocked on port $(echo $(_firewall_ports))"
 }
 
 scanner_shield_off() {
     check_root
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -D INPUT -p tcp --dport "$PROXY_PORT" -m set --match-set "$SCANNER_SHIELD_SET" src -j DROP 2>/dev/null || true
-    fi
-    if command -v ipset >/dev/null 2>&1; then
-        ipset destroy "$SCANNER_SHIELD_SET" 2>/dev/null || true
-    fi
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_scanners 2>/dev/null || true
-    fi
-    SCANNER_SHIELD_ENABLED="false"
-    save_settings
-    log_success "Scanner Shield deactivated"
+    _switch_firewall_feature SCANNER_SHIELD_ENABLED false mtproxymax_scanner mtproxymax_scanners "Scanner Shield deactivated"
 }
 
 scanner_shield_update() {
-    [ "${SCANNER_SHIELD_ENABLED:-false}" != "true" ] && return 0
-    local subnets=("162.142.125.0/24" "167.94.138.0/24" "167.94.145.0/24" "167.94.146.0/24" "71.6.135.0/24" "80.82.77.0/24" "185.181.102.0/24")
-    if command -v ipset &>/dev/null && ipset create "$SCANNER_SHIELD_SET" hash:net maxelem 65536 2>/dev/null; then
-        for sub in "${subnets[@]}"; do
-            ipset add "$SCANNER_SHIELD_SET" "$sub" 2>/dev/null || true
-        done
-    elif command -v nft &>/dev/null; then
-        nft add table inet mtproxymax_scanners 2>/dev/null || true
-        nft add set inet mtproxymax_scanners blacklist '{ type ipv4_addr; flags interval; }' 2>/dev/null || true
-        for sub in "${subnets[@]}"; do
-            nft add element inet mtproxymax_scanners blacklist "{ $sub }" 2>/dev/null || true
-        done
+    if [ "${SCANNER_SHIELD_ENABLED:-false}" != "true" ]; then
+        log_info "The Scanner Shield is off. Turn it on with: mtproxymax scanner-shield enable"
+        return 0
     fi
+    apply_firewall_rules apply_scanner_shield_rules || { log_error "The block list could not be loaded into the firewall"; return 1; }
+    log_success "Block list loaded: ${#_SCANNER_SUBNETS[@]} scanner networks. The list itself is updated together with MTProxyMax."
 }
 
 # ── Section 13g: Suite 1 — Real-Time QoS Bandwidth Throttling (speed-limit) ──
@@ -24010,13 +24011,10 @@ show_scanner_shield_menu() {
         echo ""
         load_settings
         echo -e "  ${BOLD}Status:${NC} $([ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-        if command -v ipset &>/dev/null && ipset list "$SCANNER_SHIELD_SET" &>/dev/null; then
-            local _cnt; _cnt=$(ipset list "$SCANNER_SHIELD_SET" 2>/dev/null | grep -cE '^[0-9]' || true)
-            echo -e "  ${BOLD}Active Blocked Subnets/IPs:${NC} ${_cnt:-0}"
-        fi
+        echo -e "  ${BOLD}Networks blocked right now:${NC} $(_scanner_shield_count)"
         echo ""
         echo -e "  ${DIM}[1]${NC} Toggle Scanner Shield On/Off"
-        echo -e "  ${DIM}[2]${NC} Force Update Shodan/Censys Threat Feed Now"
+        echo -e "  ${DIM}[2]${NC} Load the Shodan/Censys block list again"
         echo -e "  ${DIM}[0]${NC} Back"
         echo ""
         local choice
@@ -24025,20 +24023,15 @@ show_scanner_shield_menu() {
             1)
                 check_root
                 if [ "${SCANNER_SHIELD_ENABLED:-false}" = "true" ]; then
-                    SCANNER_SHIELD_ENABLED="false"
-                    save_settings
-                    scanner_shield_off
+                    scanner_shield_off || true
                 else
-                    SCANNER_SHIELD_ENABLED="true"
-                    save_settings
-                    scanner_shield_on
+                    scanner_shield_on || true
                 fi
                 press_any_key
                 ;;
             2)
                 check_root
-                scanner_shield_update
-                log_success "Shodan/Censys threat feed updated"
+                scanner_shield_update || true
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
