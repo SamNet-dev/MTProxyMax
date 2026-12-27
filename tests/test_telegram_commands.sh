@@ -96,7 +96,7 @@ csv_uniq_count() { printf '%s' "$1" | tr ',' '\n' | sort -u | grep -c .; }
 PUBLIC="my_status,redeem,start,support,voucher"
 RESELLER="mp_voucher,$PUBLIC"
 SUPERADMIN="mp_add,mp_broadcast,mp_digest,mp_disable,mp_enable,mp_fleet,mp_health,mp_help,
-mp_limits,mp_link,mp_lockdown,mp_remove,mp_restart,mp_rotate,mp_secrets,mp_setlimit,mp_status,mp_traffic,mp_update,mp_upstreams,mp_voucher,reply"
+mp_limits,mp_link,mp_lockdown,mp_reach,mp_remove,mp_restart,mp_rotate,mp_secrets,mp_setlimit,mp_status,mp_traffic,mp_update,mp_upstreams,mp_voucher,reply"
 SUPERADMIN=$(printf '%s' "$SUPERADMIN" | tr -d '\n')
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ for _c in mp_add mp_link mp_broadcast reply mp_remove mp_restart mp_update mp_lo
     assert_eq "reseller is not offered /$_c" "" "$(scope_commands 333 | tr ',' '\n' | grep -x "$_c")"
 done
 # ...while the superadmin must be.
-for _c in mp_remove mp_restart mp_update mp_lockdown; do
+for _c in mp_remove mp_restart mp_update mp_lockdown mp_reach; do
     assert_eq "superadmin is offered /$_c" "$_c" "$(scope_commands 111 | tr ',' '\n' | grep -x "$_c")"
 done
 
