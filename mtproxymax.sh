@@ -2356,6 +2356,7 @@ _load_all_cumulative_user_stats() {
 
     # Load cumulative from disk (one read)
     declare -A _saved_in _saved_out _snap_in _snap_out
+    local _l _i _o _lc
     if [ -f "$_ut_file" ]; then
         while IFS='|' read -r _l _i _o || [ -n "$_l" ]; do
             [[ "$_l" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
@@ -13617,6 +13618,7 @@ scanner_shield_update() {
 # ── Section 13g: Suite 1 — Real-Time QoS Bandwidth Throttling (speed-limit) ──
 
 load_speed_limits() {
+    local target type down up enabled
     [ -f "$SPEED_LIMITS_FILE" ] || return 0
     SPEED_LIMIT_TARGETS=()
     SPEED_LIMIT_TYPES=()
@@ -13635,6 +13637,7 @@ load_speed_limits() {
 }
 
 save_speed_limits() {
+    local i
     local tmp; tmp=$(_mktemp) || return 1
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         echo "${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}" >> "$tmp"
@@ -18890,6 +18893,7 @@ save_replication() {
 
 # Load replication.conf
 load_replication() {
+    local _rl_h _rl_p _rl_l _rl_e _rl_ls _rl_st
     REPL_HOSTS=()
     REPL_PORTS=()
     REPL_LABELS=()
@@ -19111,6 +19115,7 @@ declare -a REPL_LAST_SYNC=()
 declare -a REPL_STATUS=()
 
 load_sync_replication() {
+    local host port label enabled last_sync status
     REPL_HOSTS=(); REPL_PORTS=(); REPL_LABELS=()
     REPL_ENABLED=(); REPL_LAST_SYNC=(); REPL_STATUS=()
     [ -f "$REPLICATION_FILE" ] || return
