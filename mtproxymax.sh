@@ -564,6 +564,28 @@ _version_gte() {
 _PUBLIC_IP_CACHE=""
 _PUBLIC_IP_CACHE_AGE=0
 
+# Is the time $1 (epoch) less than $2 seconds ago? A time in the future is not: the clock
+# was wrong then, and waiting for it could take hours. $3: the time now, when it is known.
+_is_recent() {
+    local _age=$((${3:-$(date +%s)} - $1))
+    [ "$_age" -ge 0 ] && [ "$_age" -lt "$2" ]
+}
+
+# Was file $1 changed less than $2 seconds ago?
+_file_is_recent() {
+    local _changed
+    _changed=$(stat -c %Y "$1" 2>/dev/null) && _is_recent "$_changed" "$2"
+}
+
+# Sets _UPTIME to the seconds since the boot. For waiting times: setting the clock does not
+# change it, but does change SECONDS and date.
+_read_uptime() {
+    _UPTIME=""
+    { read -r _UPTIME _ < /proc/uptime; } 2>/dev/null || true
+    _UPTIME="${_UPTIME%%.*}"
+    [[ "$_UPTIME" =~ ^[0-9]+$ ]] || _UPTIME=$(date +%s)
+}
+
 get_public_ip() {
     # Return custom IP if configured
     if [ -n "${CUSTOM_IP}" ]; then
@@ -572,7 +594,7 @@ get_public_ip() {
     fi
     local now; now=$(date +%s)
     # Return cached IP if less than 5 minutes old
-    if [ -n "$_PUBLIC_IP_CACHE" ] && [ $(( now - _PUBLIC_IP_CACHE_AGE )) -lt 300 ]; then
+    if [ -n "$_PUBLIC_IP_CACHE" ] && _is_recent "$_PUBLIC_IP_CACHE_AGE" 300 "$now"; then
         echo "$_PUBLIC_IP_CACHE"
         return 0
     fi
@@ -879,11 +901,9 @@ sync_domain_cert_len() {
     local now_s; now_s=$(date +%s)
     if [ "$force" != "true" ] && [ -f "$stamp_file" ]; then
         local last_s; last_s=$(cat "$stamp_file" 2>/dev/null)
-        if [[ "$last_s" =~ ^[0-9]+$ ]]; then
-            # Run at most once every 24 hours (86400 seconds)
-            if [ $((now_s - last_s)) -lt 86400 ]; then
-                return 0
-            fi
+        # Run at most once every 24 hours (86400 seconds)
+        if [[ "$last_s" =~ ^[0-9]{1,12}$ ]] && _is_recent "$last_s" 86400 "$now_s"; then
+            return 0
         fi
     fi
 
@@ -2508,6 +2528,15 @@ _engine_restart_pending() {
     [ "${started:-0}" -gt 0 ] 2>/dev/null && [ "$started" -lt "$changed" ]
 }
 
+# A new engine has the newest config. When the clock was ahead at the last change, its start
+# would still count as older, and a restart would seem to be due for hours.
+_forget_future_change() {
+    local _s _n _changed _state="${STATS_DIR}/.engine_config_state"
+    { read -r _s _n _changed < "$_state"; } 2>/dev/null || return 0
+    [[ "$_changed" =~ ^[1-9][0-9]*$ ]] && [ "$_changed" -gt "$(date +%s)" ] || return 0
+    { printf '%s %s 0\n' "$_s" "$_n" > "$_state"; } 2>/dev/null || true
+}
+
 # Get comma-separated quoted list of enabled labels for config
 get_enabled_labels_quoted() {
     local result="" first=true
@@ -2537,7 +2566,7 @@ _METRICS_CACHE_AGE=0
 _fetch_metrics() {
     local now
     now=$(date +%s)
-    if [ -n "$_METRICS_CACHE" ] && [ $((now - _METRICS_CACHE_AGE)) -lt 2 ]; then
+    if [ -n "$_METRICS_CACHE" ] && _is_recent "$_METRICS_CACHE_AGE" 2 "$now"; then
         echo "$_METRICS_CACHE"
         return 0
     fi
@@ -2957,18 +2986,19 @@ _flock_supports_wait() {
 # Returns 0 when the lock is held, non-zero when it could not be taken. A host with no
 # flock at all proceeds unlocked, which is the long-standing behaviour in that case.
 _lock_fd() {
-    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _end
+    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _left
     command -v flock >/dev/null 2>&1 || return 0
     if _flock_supports_wait; then
         flock -w "$_wait" "$_fd" 2>/dev/null
         return
     fi
     # busybox: -w is unavailable, so ask again until the time is up. Giving up at once
-    # would make two commands started together fail on Alpine.
-    _end=$((SECONDS + _wait))
+    # would make two commands started together fail on Alpine. Counted in tenths of a second
+    # and not with the clock, which can be set meanwhile.
+    _left=$((_wait * 10))
     until flock -n "$_fd" 2>/dev/null; do
-        [ "$SECONDS" -lt "$_end" ] || return 1
-        sleep 0.1 2>/dev/null || sleep 1
+        [ "$_left" -gt 0 ] || return 1
+        if sleep 0.1 2>/dev/null; then _left=$((_left - 1)); else sleep 1; _left=$((_left - 10)); fi
     done
 }
 
@@ -7219,9 +7249,15 @@ secret_check_quota_resets() {
     mkdir -p "$(dirname "$_QUOTA_RESET_LOG")"
     touch "$_QUOTA_RESET_LOG"; chmod 600 "$_QUOTA_RESET_LOG"
 
-    # A day after the end of this month (31 in February) means its last day
+    # A reset in a later month: the clock was ahead. It counts as the one of this month, so
+    # the user neither gets a second one now nor waits until that month.
     local label
     local -a due=()
+    while read -r label; do due+=("$label"); done < <(awk -F'|' -v m="$today_month" '$1 != "" && $2 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]$/ && ($2 "") > (m "") { print $1 }' "$_QUOTA_RESET_LOG")
+    [ ${#due[@]} -eq 0 ] || _mark_quota_reset "$today_month" "${due[@]}" || true
+    due=()
+
+    # A day after the end of this month (31 in February) means its last day
     while read -r label; do
         [ "$(_get_secret_idx "$label")" = "-1" ] || due+=("$label")
     done < <(awk -F'|' -v d="$today_day" -v last="$last_day" -v m="$today_month" '
@@ -7287,6 +7323,14 @@ secret_check_auto_rotate() {
         [[ "$last" =~ ^[0-9]+$ ]] || last=0
         [ "${SECRETS_CREATED[$i]:-0}" -le "$last" ] 2>/dev/null || last="${SECRETS_CREATED[$i]}"
         [[ "$last" =~ ^[0-9]+$ ]] || continue
+        if [ "$last" -gt "$now" ]; then
+            # The clock was ahead then. When that time is noted already, it is the one that counts.
+            last="${_rotated[$label]:-0}"
+            [[ "$last" =~ ^[0-9]+$ ]] && [ "$last" -gt 0 ] && [ "$last" -le "$now" ] || {
+                _change_file "$_AUTO_ROTATE_LOG" _put_row "$label" "${label}|${now}" || true
+                continue
+            }
+        fi
         local age=$((now - last))
         if [ "$age" -ge "$threshold" ]; then
             if secret_rotate "$label" &>/dev/null; then
@@ -13618,8 +13662,9 @@ proxy_state() {
 # keeps crashing, 2 when it is still starting after $3 seconds (default 25).
 # Usage: _wait_proxy_healthy [container] [port] [seconds]
 _wait_proxy_healthy() {
-    local _cname="${1:-$CONTAINER_NAME}" _port="${2:-}" _end=$((SECONDS + ${3:-25}))
-    local _state _restarts
+    local _cname="${1:-$CONTAINER_NAME}" _port="${2:-}" _end _state _restarts _UPTIME
+    _read_uptime
+    _end=$((_UPTIME + ${3:-25}))
     while :; do
         _state=$(proxy_state "$_cname" "$_port")
         case "$_state" in
@@ -13631,7 +13676,8 @@ _wait_proxy_healthy() {
                 [ "${_restarts:-2}" -lt 2 ] 2>/dev/null || return 1
                 ;;
         esac
-        if [ "$SECONDS" -ge "$_end" ]; then
+        _read_uptime
+        if [ "$_UPTIME" -ge "$_end" ]; then
             [ "$_state" = starting ] && return 2
             return 1
         fi
@@ -13829,6 +13875,7 @@ _run_prepared_container() {
             fi
         }
 
+    _forget_future_change
     # The engine needs about 10 seconds before it opens its port. Until then a bad
     # address, a busy port or a config error looks like a good start.
     log_info "Waiting for the engine to open port ${_ports}..."
@@ -14028,7 +14075,7 @@ _remove_unlisted_instances() {
         # Only containers that run our config
         docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$_name" 2>/dev/null |
             grep -cF "$CONFIG_DIR" >/dev/null || continue
-        [ "${1:-}" = now ] || [ -z "$(find "${CONFIG_DIR}/config-${_port}.toml" -mmin -2 2>/dev/null)" ] || continue
+        [ "${1:-}" = now ] || ! _file_is_recent "${CONFIG_DIR}/config-${_port}.toml" 120 || continue
         docker rm -f "$_name" >/dev/null 2>&1 && log_info "Removed the container of the deleted instance on port ${_port}" || true
     done
     for _cfg in "${CONFIG_DIR}"/config-*.toml; do
@@ -14036,7 +14083,7 @@ _remove_unlisted_instances() {
         _port="${_cfg##*/config-}"
         _port="${_port%.toml}"
         [[ "$_known" != *" $_port "* ]] || continue
-        [ "${1:-}" = now ] || [ -z "$(find "$_cfg" -mmin -2 2>/dev/null)" ] || continue
+        [ "${1:-}" = now ] || ! _file_is_recent "$_cfg" 120 || continue
         docker inspect "mtproxymax-${_port}" >/dev/null 2>&1 || rm -f "$_cfg"
     done
 }
@@ -14548,7 +14595,8 @@ get_proxy_uptime() {
     local start_epoch now_epoch
     start_epoch=$(_iso_to_epoch "$started_at")
     now_epoch=$(date +%s)
-    [ "$start_epoch" -gt 0 ] 2>/dev/null && echo $((now_epoch - start_epoch)) || echo "0"
+    # Started while the clock was ahead: not known
+    [ "$start_epoch" -gt 0 ] 2>/dev/null && [ "$start_epoch" -le "$now_epoch" ] && echo $((now_epoch - start_epoch)) || echo "0"
 }
 
 get_container_uptime() {
@@ -14704,7 +14752,7 @@ _download_country_cidrs() {
     mkdir -p "$GEOBLOCK_CACHE_DIR"
 
     # Use cached file if less than 24 hours old
-    if [ -f "$cache_file" ] && [ $(( $(date +%s) - $(stat -c %Y "$cache_file" 2>/dev/null || echo 0) )) -lt 86400 ]; then
+    if _file_is_recent "$cache_file" 86400; then
         return 0
     fi
 
@@ -15900,7 +15948,7 @@ admin_list() {
 _server_address() {
     local _file="${INSTALL_DIR}/.public_ip" _ip=""
     if [ -n "${CUSTOM_IP:-}" ]; then printf '%s\n' "$CUSTOM_IP"; return 0; fi
-    if [ -n "$(find "$_file" -mmin -60 2>/dev/null)" ]; then read -r _ip < "$_file" || true; fi
+    if _file_is_recent "$_file" 3600; then read -r _ip < "$_file" || true; fi
     if [ -z "$_ip" ]; then
         _ip=$(get_public_ip 2>/dev/null) || _ip=""
         if [ -n "$_ip" ]; then
@@ -16024,12 +16072,15 @@ _web_server_kill() {
 
 # Wait up to 10 seconds until the server of PID file $1 ($2 as above) listens on port $3
 _web_server_wait() {
-    local _pid _end=$((SECONDS + 10))
-    while [ "$SECONDS" -lt "$_end" ]; do
+    local _pid _end _UPTIME
+    _read_uptime
+    _end=$((_UPTIME + 10))
+    while [ "$_UPTIME" -lt "$_end" ]; do
         # Asked again at the end: it can have died in between, on a port that was not free
         if _pid=$(_web_server_pid "$1" "$2") && _port_listening "$3" && _pid_listens_on "$_pid" "$3" &&
            _web_server_pid "$1" "$2" >/dev/null; then return 0; fi
         sleep 0.3 2>/dev/null || sleep 1
+        _read_uptime
     done
     return 1
 }
@@ -16707,11 +16758,11 @@ _failed_lock = threading.Lock()
 
 def note_failed_login(address):
     # One line a minute for each address, so that guessing cannot fill the disk
-    now = time.time()
+    now = time.monotonic()
     with _failed_lock:
         if len(_failed_logins) > 1000:
             _failed_logins.clear()
-        if now - _failed_logins.get(address, 0) < 60:
+        if now - _failed_logins.get(address, -60) < 60:
             return
         _failed_logins[address] = now
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -18037,14 +18088,14 @@ _backup_cloud_daily() {
     { IFS='|' read -r tried state _ < "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
     [[ "$last" =~ ^[0-9]+$ ]] || last=0
     [[ "$tried" =~ ^[0-9]+$ ]] || tried=0
-    [ $((now - last)) -ge 86400 ] || return 0
+    ! _is_recent "$last" 86400 "$now" || return 0
     if [ "$state" = failed ]; then
-        [ $((now - tried)) -ge 3600 ] || return 0
+        ! _is_recent "$tried" 3600 "$now" || return 0
         local f
         for f in "$BACKUP_DIR"/mtproxymax-[0-9]*.tar.gz; do
             if [ -z "$file" ] || [ "$f" -nt "$file" ]; then file="$f"; fi
         done
-        [ -n "$(find "$file" -mmin -1440 2>/dev/null)" ] || file=""
+        _file_is_recent "$file" 86400 || file=""
     fi
     backup_cloud_push "$file"
 }
@@ -19311,7 +19362,8 @@ get_uptime() {
     local sa; sa=$(docker inspect --format '{{.State.StartedAt}}' mtproxymax 2>/dev/null)
     [ -z "$sa" ] && echo 0 && return
     local se; se=$(_iso_to_epoch "$sa")
-    [ "$se" -gt 0 ] 2>/dev/null && echo $(( $(date +%s) - se )) || echo 0
+    local now; now=$(date +%s)
+    [ "$se" -gt 0 ] 2>/dev/null && [ "$se" -le "$now" ] && echo $(( now - se )) || echo 0
 }
 
 
@@ -19449,18 +19501,19 @@ _flock_supports_wait() {
 # Returns 0 when the lock is held, non-zero when it could not be taken. A host with no
 # flock at all proceeds unlocked, which is the long-standing behaviour in that case.
 _lock_fd() {
-    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _end
+    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _left
     command -v flock >/dev/null 2>&1 || return 0
     if _flock_supports_wait; then
         flock -w "$_wait" "$_fd" 2>/dev/null
         return
     fi
     # busybox: -w is unavailable, so ask again until the time is up. Giving up at once
-    # would make two commands started together fail on Alpine.
-    _end=$((SECONDS + _wait))
+    # would make two commands started together fail on Alpine. Counted in tenths of a second
+    # and not with the clock, which can be set meanwhile.
+    _left=$((_wait * 10))
     until flock -n "$_fd" 2>/dev/null; do
-        [ "$SECONDS" -lt "$_end" ] || return 1
-        sleep 0.1 2>/dev/null || sleep 1
+        [ "$_left" -gt 0 ] || return 1
+        if sleep 0.1 2>/dev/null; then _left=$((_left - 1)); else sleep 1; _left=$((_left - 10)); fi
     done
 }
 
@@ -19943,7 +19996,8 @@ _consume_updates() {
 process_commands() {
     # The setup wizard reads the messages itself for a moment. A forgotten mark expires.
     local _setup; _setup=$(cat "${INSTALL_DIR}/relay_stats/.tg_setup" 2>/dev/null)
-    if [[ "$_setup" =~ ^[1-9][0-9]{0,11}$ ]] && [ $(( $(date +%s) - _setup )) -lt 600 ]; then
+    # One from the future was written before the clock was set back.
+    if [[ "$_setup" =~ ^[1-9][0-9]{0,11}$ ]] && _setup=$(( $(date +%s) - _setup )) && [ "$_setup" -ge 0 ] && [ "$_setup" -lt 600 ]; then
         sleep 2
         return
     fi
@@ -19989,6 +20043,16 @@ _check_tg_role() {
     echo "$role"
 }
 
+# Seconds since the boot. For everything that is done every few minutes: setting the clock
+# does not change it. At the boot the clock is often wrong until the time is synchronised.
+_tg_uptime() {
+    local _s=""
+    { read -r _s _ < /proc/uptime; } 2>/dev/null
+    _s="${_s%%.*}"
+    [[ "$_s" =~ ^[0-9]+$ ]] || _s=$(date +%s)
+    printf '%s\n' "$_s"
+}
+
 # Ask Telegram for the administrators of a group with a role, at most once a minute.
 # Without an answer the last known list stays; with none, nobody is an administrator.
 _TG_FROM=""
@@ -19996,8 +20060,8 @@ declare -A _TG_GROUP_ADMINS=() _TG_GROUP_ADMINS_AT=()
 _tg_load_group_admins() {
     local chat="$1" now resp
     [ "$(_tg_listed_role "$chat")" != "none" ] || return 0
-    now=$(date +%s)
-    [ $(( now - ${_TG_GROUP_ADMINS_AT["$chat"]:-0} )) -ge 60 ] || return 0
+    now=$(_tg_uptime)
+    [ -z "${_TG_GROUP_ADMINS_AT["$chat"]:-}" ] || [ $(( now - ${_TG_GROUP_ADMINS_AT["$chat"]} )) -ge 60 ] || return 0
     resp=$(_tg_post_method getChatAdministrators "chat_id=${chat}")
     [[ "$resp" == *'"ok":true'* ]] || return 0
     _TG_GROUP_ADMINS["$chat"]=$(printf '%s' "$resp" | tr -d '[:space:]' | \
@@ -20637,7 +20701,7 @@ _tg_pending_take() {
     while IFS='|' read -r _c _v _t _e; do
         [ -z "$_c" ] && continue
         if [ "$_c" = "$chat" ]; then
-            if [ "${_e:-0}" -gt "$now" ] 2>/dev/null; then
+            if [ "${_e:-0}" -gt "$now" ] 2>/dev/null && [ "$_e" -le $(( now + ${_TG_PENDING_TTL:-300} )) ]; then
                 out="${_v}|${_t}"; matched=0
             fi
             continue
@@ -23041,17 +23105,18 @@ load_traffic
 [ "${TELEGRAM_ENABLED:-false}" = "true" ] && "${INSTALL_DIR}/mtproxymax" telegram sync-commands &>/dev/null &
 [ "${TELEGRAM_ENABLED:-false}" = "true" ] && { exec 7>&-; _tg_report_cut_broadcasts; } &>/dev/null &
 
-_last_report=0
+# These are times of _tg_uptime, not of the clock. The first two are due at once.
+_last_report=-1000000000
 _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
-_last_traffic_update=0
+_last_traffic_update=-1000000000
 # Stagger the initial health check and maintenance sweep so neither fires on
 # pass 1 immediately after daemon start when Docker may still be initializing.
-_last_health=$(date +%s)
-_last_enforcement=$(( $(date +%s) - 150 ))
+_last_health=$(_tg_uptime)
+_last_enforcement=$(( _last_health - 150 ))
 # Seeded to now so the first tick after a restart does not immediately write a
 # near-empty bucket for the seconds since the process started.
-_last_hist_sample=$(date +%s)
-_last_hist_prune=$(date +%s)
+_last_hist_sample=$_last_health
+_last_hist_prune=$_last_health
 # Like the counters they are compared with (_seen_user_*), these start at 0 with the service
 declare -A _prev_log_in=()
 declare -A _prev_log_out=()
@@ -23066,8 +23131,9 @@ while true; do
     _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
     # Update traffic counters every 60 seconds (always, even if bot is disabled)
     _now=$(date +%s)
-    if [ $((_now - _last_traffic_update)) -ge 60 ] && is_running; then
-        _last_traffic_update=$_now
+    _tick=$(_tg_uptime)
+    if [ $((_tick - _last_traffic_update)) -ge 60 ] && is_running; then
+        _last_traffic_update=$_tick
         # Deliberately not silenced: save_traffic() reports a failed lock on stderr, and
         # discarding that is what let unpersisted counters go unnoticed in production.
         update_traffic
@@ -23077,13 +23143,13 @@ while true; do
         # TELEGRAM_ENABLED guard below, so history keeps recording even while
         # the bot is switched off.
         if [ "${TELEGRAM_HISTORY_ENABLED:-true}" = "true" ] && \
-           [ $(( _now - _last_hist_sample )) -ge $(( ${TELEGRAM_HISTORY_INTERVAL_MIN:-5} * 60 )) ]; then
-            _last_hist_sample=$_now
+           [ $(( _tick - _last_hist_sample )) -ge $(( ${TELEGRAM_HISTORY_INTERVAL_MIN:-5} * 60 )) ]; then
+            _last_hist_sample=$_tick
             history_sample "$_now"
         fi
         if [ "${TELEGRAM_HISTORY_ENABLED:-true}" = "true" ] && \
-           [ $(( _now - _last_hist_prune )) -ge 86400 ]; then
-            _last_hist_prune=$_now
+           [ $(( _tick - _last_hist_prune )) -ge 86400 ]; then
+            _last_hist_prune=$_tick
             history_prune "${TELEGRAM_HISTORY_RETENTION_DAYS:-7}" "$_now" &
         fi
         [ "${PORTAL_ENABLED:-false}" = "true" ] && "${INSTALL_DIR}/mtproxymax" portal generate &>/dev/null
@@ -23111,8 +23177,8 @@ while true; do
     fi
 
     # Quotas, pools, expiry and other regular work every 5 min (also without Telegram)
-    if [ $((_now - _last_enforcement)) -ge 300 ]; then
-        _last_enforcement=$_now
+    if [ $((_tick - _last_enforcement)) -ge 300 ]; then
+        _last_enforcement=$_tick
 
         # Quota, pool and expiry limits, monthly reset, auto-rotate, daily report, autoclean
         "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null || true
@@ -23165,8 +23231,8 @@ while true; do
     [ "$TELEGRAM_ENABLED" != "true" ] || process_commands 2>/dev/null
 
     # Health check every 5 minutes
-    if [ $((_now - _last_health)) -ge 300 ]; then
-        _last_health=$_now
+    if [ $((_tick - _last_health)) -ge 300 ]; then
+        _last_health=$_tick
         # Asked twice: during a restart the proxy is away for a few seconds
         if [ "$_alerts" = "true" ] && ! is_running && sleep 10 && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
             tg_send "🔴 *Alert*: Proxy is down! Attempting auto-restart..."
@@ -23182,8 +23248,8 @@ while true; do
     [ "$TELEGRAM_ENABLED" != "true" ] && sleep 30 && continue
 
     # Periodic report
-    if [ $((_now - _last_report)) -ge $_report_interval ]; then
-        _last_report=$_now
+    if [ $((_tick - _last_report)) -ge $_report_interval ]; then
+        _last_report=$_tick
         if is_running; then
             _tg_periodic_report "$_now" 86400
         fi
@@ -23270,13 +23336,16 @@ _background_service_current() {
 # The same, for a service that was restarted a moment ago. systemd stops the old daemon at
 # once; OpenRC waits until it ends its present step, which can take 30 seconds.
 _wait_background_service() {
-    local _end=$SECONDS
+    local _end _UPTIME
+    _read_uptime
+    _end="$_UPTIME"
     case "$(detect_init_system)" in
         systemd) _end=$((_end + 5)) ;;
         openrc) _end=$((_end + 40)) ;;
     esac
     until _background_service_current; do
-        [ "$SECONDS" -lt "$_end" ] || return 1
+        _read_uptime
+        [ "$_UPTIME" -lt "$_end" ] || return 1
         sleep 0.5 2>/dev/null || sleep 1
     done
 }
@@ -23614,7 +23683,7 @@ replication_list() {
         local sync_fmt="never"
         if [[ "$ts" =~ ^[0-9]+$ ]] && [ "$ts" -gt 0 ]; then
             local now; now=$(date +%s)
-            local ago=$(( now - ts ))
+            local ago=$(( now > ts ? now - ts : 0 ))
             if   [ "${ago:-0}" -lt 120 ];  then sync_fmt="${ago}s ago"
             elif [ "${ago:-0}" -lt 3600 ]; then sync_fmt="$((ago/60))m ago"
             else                         sync_fmt="$((ago/3600))h ago"
