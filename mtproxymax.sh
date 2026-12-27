@@ -8696,11 +8696,13 @@ run_guest() {
     local note="🔥 Burner link (${limit_str})"
     local quota=0 expires=""
     
-    if [[ "${limit_str,,}" =~ ^([0-9]+)h(ours?)?$ ]]; then
-        local hours="${BASH_REMATCH[1]}"
+    if [[ "${limit_str,,}" =~ ^([0-9]{1,6})h(ours?)?$ ]]; then
+        local hours="$((10#${BASH_REMATCH[1]}))"
+        [ "$hours" -gt 0 ] || { log_error "The duration must be longer than 0"; return 1; }
         expires=$(_utc_now_plus "$((hours * 3600))" "+%Y-%m-%dT%H:%M:%SZ")
-    elif [[ "${limit_str,,}" =~ ^([0-9]+)d(ays?)?$ ]]; then
-        local days="${BASH_REMATCH[1]}"
+    elif [[ "${limit_str,,}" =~ ^([0-9]{1,5})d(ays?)?$ ]]; then
+        local days="$((10#${BASH_REMATCH[1]}))"
+        [ "$days" -gt 0 ] || { log_error "The duration must be longer than 0"; return 1; }
         expires=$(_utc_now_plus "$((days * 86400))" "+%Y-%m-%d")
     elif [[ "${limit_str,,}" =~ ^([0-9]+)(mb|gb|kb|b)$ ]]; then
         quota=$(parse_human_bytes "$limit_str") || {
@@ -8718,9 +8720,7 @@ run_guest() {
     fi
     
     log_info "Creating disposable guest link '${guest_label}'..."
-    secret_add "$guest_label" "" "true" || return 1
-    secret_set_limits "$guest_label" "0" "0" "${quota}" "${expires}" "true" || return 1
-    secret_edit_note "$guest_label" "$note" || return 1
+    secret_add "$guest_label" "" "true" "0" "0" "${quota}" "${expires}" "$note" || return 1
     reload_proxy_config || return 1
     log_success "Burner link '${guest_label}' created successfully!"
 }
@@ -9728,6 +9728,7 @@ run_onboard_wizard() {
         read -rp "  Enter User Label (e.g. VIP_Alice): " label
     fi
     if [ -z "$label" ]; then log_error "User label cannot be empty."; return 1; fi
+    [ "$(_get_secret_idx "$label")" = "-1" ] || { log_error "Secret '${label}' already exists"; return 1; }
 
     local dev_choice conns=15
     read -rp "  Device Tier [1=1 phone (9 conns), 2=2 phones (15 conns), 3=Family (30 conns)] (default: 2): " dev_choice
@@ -9738,7 +9739,7 @@ run_onboard_wizard() {
     esac
 
     local quota
-    read -rp "  Monthly Bandwidth Quota [e.g. 50G, 100G, 0=unlimited] (default: 50G): " quota
+    read -rp "  Data Quota [e.g. 50G, 100G, 0=unlimited] (default: 50G): " quota
     quota="${quota:-50G}"
 
     local days
@@ -9746,13 +9747,14 @@ run_onboard_wizard() {
     days="${days:-30}"
 
     local expires=""
+    _valid_uint_limit "$days" 36500 || { log_error "Days must be a number from 0 to 36500"; return 1; }
+    days="$_VALID_VALUE"
     if [ "$days" -gt 0 ] 2>/dev/null; then
         expires=$(_utc_now_plus "$((days * 86400))" "+%Y-%m-%d")
     fi
 
     log_info "Creating user '${label}' with limits: conns=${conns}, quota=${quota}, expires=${expires:-none}..."
-    secret_add "$label" "" "true"
-    secret_set_limits "$label" "$conns" "" "${quota}" "${expires}" "false"
+    secret_add "$label" "" "false" "$conns" "" "${quota}" "${expires}" || return 1
 
     log_success "User onboarding complete! Here is their connection profile:"
     secret_info "$label" || true
