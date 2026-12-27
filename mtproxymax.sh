@@ -5069,12 +5069,23 @@ _keep_local_replication() {
     _replace_file_checked "$1" "${_text}"$'\n' || { log_error "Could not prepare the settings"; return 1; }
 }
 
+# The country IP lists are not part of a save or a bundle, so a new server has none
+_fetch_missing_geo_lists() {
+    local _code
+    local -a _codes=()
+    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
+    for _code in "${_codes[@]}"; do
+        [ -n "$_code" ] && [ ! -f "${GEOBLOCK_CACHE_DIR}/${_code}.zone" ] || continue
+        _ensure_ipset && _download_country_cidrs "$_code" ||
+            log_warn "Geo-blocking for ${_code^^} is set but not active: its IP list could not be loaded"
+    done
+}
+
 # Make the system follow the managed files that were just replaced: engine, extra
 # instances, bans and geo-blocking. Returns 1, with a message, when the proxy does not
 # serve with them.
 _activate_restored_state() {
-    local _name _code _ok=true
-    local -a _codes=()
+    local _name _ok=true
     load_settings || return 1
     load_secrets
     load_upstreams
@@ -5089,13 +5100,7 @@ _activate_restored_state() {
     # Starting only adds rules, so the old ones have to go first
     _ipt_delete_by_comment 'mtproxymax-ban' || true
     geoblock_remove_all
-    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
-    for _code in "${_codes[@]}"; do
-        [ -n "$_code" ] && [ ! -f "${GEOBLOCK_CACHE_DIR}/${_code}.zone" ] || continue
-        # The lists are not part of a save; on a new server they are missing
-        _ensure_ipset && _download_country_cidrs "$_code" ||
-            log_warn "Geo-blocking for ${_code^^} is set but not active: its IP list could not be loaded"
-    done
+    _fetch_missing_geo_lists
     if is_proxy_running; then
         restart_proxy_container || _ok=false
     elif generate_telemt_config; then
@@ -9463,6 +9468,7 @@ run_bootstrap() {
 
     if [ "$_fresh" = true ]; then
         load_upstreams
+        _fetch_missing_geo_lists
         _install_program_files && _finish_install || return 1
         show_install_summary
     else
@@ -12230,6 +12236,11 @@ _UPDATE_BADGE="/tmp/.mtproxymax_update_available"
 
 # Background SHA check — non-blocking, ~40 bytes over the wire
 check_update_sha_bg() {
+    # "Update notice" in the settings menu. The setting never installed anything by itself.
+    if [ "${AUTO_UPDATE_ENABLED:-true}" != true ]; then
+        rm -f "$_UPDATE_BADGE" 2>/dev/null
+        return 0
+    fi
     {
         local _remote_sha
         _remote_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
@@ -12258,164 +12269,173 @@ check_update_sha_bg() {
     } &
 }
 
-self_update() {
-    # Prevent concurrent updates
-    if command -v flock &>/dev/null; then
-        local _lfd
-        exec {_lfd}>/tmp/.mtproxymax_update.lock
-        if ! flock -n "$_lfd" 2>/dev/null; then
-            log_warn "Another update check is already in progress."
-            exec {_lfd}>&- 2>/dev/null
-            return 1
-        fi
-        # Ensure lock FD is released when function returns
-        trap "exec ${_lfd}>&- 2>/dev/null" RETURN
+# Remember the newest commit, so that the update notice stays away until the next one
+_store_update_sha() {
+    local _sha
+    _sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+        "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
+        -H "Accept: application/vnd.github.sha" 2>/dev/null) || return 0
+    [[ "$_sha" =~ ^[a-f0-9]{40} ]] && echo "${_sha:0:40}" > "$_UPDATE_SHA_FILE" 2>/dev/null || true
+}
+
+# Is $1 a complete MTProxyMax script that works here? Prints the reason when it is not.
+# Sets _NEW_SCRIPT_VERSION.
+_check_new_script() {
+    local _file="$1" _size _out
+    _NEW_SCRIPT_VERSION=""
+    if ! grep -c '^GITHUB_REPO="SamNet-dev/MTProxyMax"$' "$_file" >/dev/null 2>&1; then
+        log_error "Downloaded file doesn't look like MTProxyMax — aborting"; return 1
     fi
+    # The last line proves that nothing is missing: a file cut off between two functions
+    # has a valid syntax, but no command in it does anything.
+    _size=$(wc -c < "$_file") || _size=0
+    if [ "$_size" -lt 100000 ] || [ "$(tail -n 1 "$_file")" != "# END OF MTPROXYMAX" ]; then
+        log_error "The download is incomplete (${_size} bytes) — aborting. Try again later."; return 1
+    fi
+    if ! bash -n "$_file" 2>/dev/null; then
+        log_error "Downloaded script has syntax errors — aborting"; return 1
+    fi
+    _NEW_SCRIPT_VERSION=$(sed -n 's/^VERSION="\([0-9][A-Za-z0-9._-]*\)"$/\1/p' "$_file" | head -n 1)
+    _out=$(bash "$_file" version </dev/null 2>/dev/null) || _out=""
+    if [ -z "$_NEW_SCRIPT_VERSION" ] || [[ "$_out" != *"v${_NEW_SCRIPT_VERSION}"* ]]; then
+        log_error "The downloaded script does not run on this server — aborting"; return 1
+    fi
+}
 
-    local _script_updated=false
-    local _url="https://raw.githubusercontent.com/${GITHUB_REPO}/main/mtproxymax.sh"
+# Usage: self_update [--yes]. --yes installs without asking, for the bot and scripts.
+self_update() {
+    local _lock _rc=0
+    # Prevent concurrent updates
+    _take_file_lock "${INSTALL_DIR}/.update.lock" 1 || {
+        log_warn "Another update check is already in progress."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    _self_update_locked "$@" || _rc=$?
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
 
+_self_update_locked() {
+    local _tmp _confirm="" _backup
     echo ""
     log_info "Checking for script updates..."
 
-    local _tmp
-    _tmp=$(_mktemp) || return 1
-
-    if curl -fsSL --max-time 60 --max-filesize 5242880 -o "$_tmp" "$_url" 2>/dev/null; then
-        # Validate: bash syntax + sanity check
-        if ! bash -n "$_tmp" 2>/dev/null; then
-            log_error "Downloaded script has syntax errors — aborting"
-            rm -f "$_tmp"; return 1
-        fi
-        if ! grep -q "GITHUB_REPO=\"SamNet-dev/MTProxyMax\"" "$_tmp" 2>/dev/null; then
-            log_error "Downloaded file doesn't look like MTProxyMax — aborting"
-            rm -f "$_tmp"; return 1
-        fi
-        local _dl_size
-        _dl_size=$(wc -c < "$_tmp")
-        if [ "$_dl_size" -lt 10000 ]; then
-            log_error "Downloaded file too small (${_dl_size} bytes) — possible truncated download"
-            rm -f "$_tmp"; return 1
-        fi
-
-        local _new_ver
-        _new_ver=$(grep -m1 '^VERSION="' "$_tmp" | cut -d'"' -f2)
-
-        # Compare SHA256 — if identical, already up to date
-        local _local_hash _remote_hash
-        _local_hash=$(sha256sum "${INSTALL_DIR}/mtproxymax" 2>/dev/null | cut -d' ' -f1)
-        _remote_hash=$(sha256sum "$_tmp" | cut -d' ' -f1)
-
-        if [ "$_local_hash" = "$_remote_hash" ]; then
-            log_success "Script is already up to date (v${_new_ver:-${VERSION}})"
-            rm -f "$_tmp" "$_UPDATE_BADGE"
-            # Update stored SHA so background check doesn't re-trigger the badge
-            local _new_sha
-            _new_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
-                "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
-                -H "Accept: application/vnd.github.sha" 2>/dev/null) || true
-            [ -n "$_new_sha" ] && [ ${#_new_sha} -ge 40 ] && echo "${_new_sha:0:40}" > "$_UPDATE_SHA_FILE" 2>/dev/null || true
-            # Detect stale in-memory version (file on disk is newer than running process)
-            if [ -n "$_new_ver" ] && [ "$_new_ver" != "$VERSION" ]; then
-                log_warn "Running v${VERSION} in memory but disk has v${_new_ver} — restart required"
-                _SCRIPT_NEEDS_REEXEC=true
-            fi
-        else
-            log_info "Update found: v${_new_ver:-?} (installed: v${VERSION})"
-            echo -en "  ${BOLD}Update now? [y/N]:${NC} "
-            local _confirm; read -r _confirm
-            if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
-                log_info "Skipped"
-                rm -f "$_tmp"
-            else
-                mkdir -p "$BACKUP_DIR"
-                cp "${INSTALL_DIR}/mtproxymax" \
-                   "${BACKUP_DIR}/mtproxymax.v${VERSION}.$(date +%s)" 2>/dev/null || true
-                chmod +x "$_tmp"
-                mv "$_tmp" "${INSTALL_DIR}/mtproxymax"
-                log_success "Script updated to v${_new_ver:-?}"
-                _script_updated=true
-                _SCRIPT_NEEDS_REEXEC=true
-                rm -f "$_UPDATE_BADGE"
-
-                # Save new commit SHA as baseline
-                local _new_sha
-                _new_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
-                    "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
-                    -H "Accept: application/vnd.github.sha" 2>/dev/null) || true
-                if [ -n "$_new_sha" ] && [ ${#_new_sha} -ge 40 ]; then
-                    _new_sha="${_new_sha:0:40}"
-                    case "$_new_sha" in
-                        *[!a-f0-9]*) : ;;
-                        *) echo "$_new_sha" > "$_UPDATE_SHA_FILE" 2>/dev/null || true ;;
-                    esac
-                fi
-            fi
-        fi
-    else
-        log_error "Download failed — check your internet connection"
+    # In the install folder, so that it can be swapped in with one rename
+    _tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot write to ${INSTALL_DIR}"; return 1; }
+    if ! curl -fsSL --max-time 60 --max-filesize 5242880 -o "$_tmp" "$_SCRIPT_URL" 2>/dev/null; then
         rm -f "$_tmp"
+        log_error "Download failed — check your internet connection"
         return 1
     fi
 
-    # This process still runs the old code, so the new script finishes the update
-    if [ "$_script_updated" = true ]; then
-        "${INSTALL_DIR}/mtproxymax" post-update </dev/null >/dev/null 2>&1 || true
-        if telegram_service_running; then
-            log_success "Background service updated"
-        else
-            log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
+    if cmp -s "$_tmp" "${INSTALL_DIR}/mtproxymax"; then
+        rm -f "$_tmp" "$_UPDATE_BADGE"
+        _NEW_SCRIPT_VERSION=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "${INSTALL_DIR}/mtproxymax" | head -n 1)
+        log_success "Script is already up to date (v${_NEW_SCRIPT_VERSION:-${VERSION}})"
+        _store_update_sha
+        # Detect stale in-memory version (file on disk is newer than running process)
+        if [ -n "$_NEW_SCRIPT_VERSION" ] && [ "$_NEW_SCRIPT_VERSION" != "$VERSION" ]; then
+            log_warn "Running v${VERSION} in memory but disk has v${_NEW_SCRIPT_VERSION} — restart required"
+            _SCRIPT_NEEDS_REEXEC=true
         fi
-    elif ensure_background_service; then
-        log_success "Background service restarted"
+        "${INSTALL_DIR}/mtproxymax" post-update --engine </dev/null
+        return
     fi
 
-    # Always regenerate and restart Replication sync service if active
-    if [ "$_script_updated" != true ] && [ "${REPLICATION_ENABLED:-}" = "true" ]; then
-        replication_generate_sync_script
-        if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/mtproxymax-sync.service ]; then
-            log_info "Restarting replication sync service..."
-            systemctl restart mtproxymax-sync.service 2>/dev/null || true
-        elif command -v rc-service &>/dev/null && [ -f /etc/init.d/mtproxymax-sync ]; then
-            log_info "Restarting replication sync service (OpenRC)..."
-            rc-service mtproxymax-sync restart 2>/dev/null || true
+    _check_new_script "$_tmp" || { rm -f "$_tmp"; return 1; }
+    log_info "Update found: v${_NEW_SCRIPT_VERSION} (installed: v${VERSION})"
+    _version_gte "$_NEW_SCRIPT_VERSION" "$VERSION" ||
+        log_warn "The published version is older than the installed one"
+    if [ "${1:-}" != --yes ]; then
+        echo -en "  ${BOLD}Update now? [y/N]:${NC} "
+        read -r _confirm || true
+        if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
+            log_info "Skipped"
+            rm -f "$_tmp"
+            return 0
         fi
     fi
 
-    # Telemt engine update — pull image matching the script's pinned version
-    echo ""
-    local _expected_ver="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
-    local _current_ver
-    _current_ver=$(get_telemt_version)
-    if [ "$_current_ver" = "$_expected_ver" ]; then
-        log_success "Telemt engine is up to date (v${_current_ver})"
-    elif _version_gte "$_current_ver" "$_expected_ver"; then
-        log_success "Telemt engine is up to date (v${_current_ver})"
+    _backup="${BACKUP_DIR}/mtproxymax.v${VERSION}.$(date +%s)"
+    if ! mkdir -p "$BACKUP_DIR" || ! cp "${INSTALL_DIR}/mtproxymax" "$_backup" ||
+       ! cmp -s "${INSTALL_DIR}/mtproxymax" "$_backup" ||
+       ! chmod 755 "$_tmp" || ! mv -f "$_tmp" "${INSTALL_DIR}/mtproxymax"; then
+        rm -f "$_tmp"
+        log_error "Could not replace the script (is the disk full?). The installed version was not changed."
+        return 1
+    fi
+    log_success "Script updated to v${_NEW_SCRIPT_VERSION}"
+    log_info "The previous version is in ${_backup}"
+    _SCRIPT_NEEDS_REEXEC=true
+    rm -f "$_UPDATE_BADGE"
+    _store_update_sha
+
+    # This process still runs the old code. The new script does the rest: bot and sync
+    # scripts, services and the engine version that it needs.
+    "${INSTALL_DIR}/mtproxymax" post-update --engine </dev/null
+}
+
+# Second half of an update, run by the script that is now installed
+_finish_update() {
+    if telegram_service_running || ensure_background_service; then
+        log_success "Background service is running"
     else
-        log_info "Engine update: v${_current_ver} -> v${_expected_ver}"
-        if ! build_telemt_image true; then
-            log_error "Failed to obtain telemt engine v${_expected_ver}; keeping existing proxy running"
+        log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
+    fi
+    _update_engine
+}
+
+# Is the engine another one than this script needs? A newer release than the pinned one
+# was chosen on purpose and stays. The commit counts: one release can be pinned again
+# with a later commit.
+_engine_update_due() {
+    local _now _want="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
+    _now=$(get_telemt_version)
+    [ "$_now" != "$_want" ] || return 1
+    [ "${_now%%-*}" = "$TELEMT_MIN_VERSION" ] || ! _version_gte "$_now" "$_want"
+}
+
+# Get the engine version this script needs and move the running proxy to it. When the
+# proxy does not work with the new engine, the old one comes back.
+_update_engine() {
+    local _old _new="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}" _rc=0 _img
+    _old=$(get_telemt_version)
+    echo ""
+    if ! _engine_update_due; then
+        log_success "Telemt engine is up to date (v${_old})"
+        return 0
+    fi
+    log_info "Engine update: v${_old} -> v${_new}"
+    if ! build_telemt_image true; then
+        log_error "Failed to obtain telemt engine v${_new}; keeping existing proxy running"
+        return 1
+    fi
+    if is_proxy_running; then
+        load_secrets
+        restart_proxy_container || _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            if [ "$_rc" -eq 2 ] || ! docker image inspect "${DOCKER_IMAGE_BASE}:${_old}" >/dev/null 2>&1; then
+                log_error "The proxy has a problem with engine v${_new}. Check: mtproxymax status"
+                return 1
+            fi
+            log_warn "The proxy does not work with engine v${_new}; going back to v${_old}"
+            echo "$_old" > "${INSTALL_DIR}/.telemt_version"
+            if [ "$_rc" -eq 3 ] || restart_proxy_container; then
+                log_error "The engine was not updated. The proxy runs with v${_old}."
+            else
+                log_error "The proxy does not start with v${_old} either. Check: docker logs ${CONTAINER_NAME}"
+            fi
             return 1
         fi
-        if is_proxy_running; then
-            load_secrets
-            restart_proxy_container
-        fi
-        # Clean up old engine images (keep only the current version + latest)
-        local _old_img
-        while IFS= read -r _old_img; do
-            [ -z "$_old_img" ] && continue
-            [[ "$_old_img" == *":${_expected_ver}" ]] && continue
-            [[ "$_old_img" == *":latest" ]] && continue
-            docker rmi "$_old_img" 2>/dev/null && log_info "Removed old image: ${_old_img}"
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" || true)"
-        # Also clean registry-prefixed copies
-        while IFS= read -r _old_img; do
-            [ -z "$_old_img" ] && continue
-            [[ "$_old_img" == *":${_expected_ver}" ]] && continue
-            docker rmi "$_old_img" 2>/dev/null || true
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${REGISTRY_IMAGE}:" || true)"
+        log_success "The proxy runs with engine v${_new}"
     fi
+    # Clean up old engine images (keep only the current version + latest)
+    while IFS= read -r _img; do
+        case "$_img" in "" | *":${_new}" | "${DOCKER_IMAGE_BASE}:latest") continue ;; esac
+        ! docker rmi "$_img" >/dev/null 2>&1 || log_info "Removed old image: ${_img}"
+    done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^(${DOCKER_IMAGE_BASE}|${REGISTRY_IMAGE}):" || true)"
+    return 0
 }
 
 # ── Section 13c: Commercial Voucher & Gift Code Engine ──────
@@ -20627,6 +20647,10 @@ uninstall() {
     rm -f "$_UPDATE_BADGE" /tmp/.mtproxymax_stopped /tmp/.mtproxymax_update.lock 2>/dev/null || true
 
     echo ""
+    if command -v docker >/dev/null 2>&1 && ! docker ps >/dev/null 2>&1; then
+        log_error "Docker does not answer, so the container '${CONTAINER_NAME}' and its image may still be there"
+        return 1
+    fi
     if [ -e "$INSTALL_DIR" ] || [ -n "$(_proxy_containers)" ]; then
         log_error "Not everything could be removed. Look at ${INSTALL_DIR} and 'docker ps -a'."
         return 1
@@ -21475,6 +21499,9 @@ show_status() {
     if [ "$state" != stopped ] && _engine_restart_pending; then
         echo -e "  ${YELLOW}Some engine settings wait for a restart:${NC} mtproxymax restart"
     fi
+    if _engine_update_due; then
+        echo -e "  ${YELLOW}Engine update to v${TELEMT_MIN_VERSION}-${TELEMT_COMMIT} is waiting:${NC} mtproxymax update"
+    fi
     echo ""
 }
 
@@ -22053,7 +22080,13 @@ cli_main() {
             show_changelog
             ;;
 
-        post-update) ;; # main has run _post_update_migrate
+        post-update)
+            # Internal, called by self_update. main has run _post_update_migrate.
+            [ "${1:-}" = --engine ] || return 0
+            check_root
+            load_settings
+            _finish_update
+            ;;
 
         sweep)
             # Internal periodic maintenance tasks — called by bot loop and/or cron
@@ -23059,7 +23092,7 @@ cli_main() {
         update)
             check_root
             load_settings
-            self_update
+            self_update "$@"
             ;;
 
         rebuild)
@@ -25650,7 +25683,7 @@ show_settings_menu() {
         echo -e "  ${BOLD}Memory:${NC}      ${PROXY_MEMORY:-unlimited}"
         echo -e "  ${BOLD}Masking:${NC}     ${MASKING_ENABLED}$([ "$MASKING_ENABLED" = "true" ] && echo " → ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}")"
         echo -e "  ${BOLD}Ad-tag:${NC}      ${AD_TAG:-${DIM}not set${NC}}"
-        echo -e "  ${BOLD}Auto-update:${NC} ${AUTO_UPDATE_ENABLED}"
+        echo -e "  ${BOLD}Update notice:${NC} $([ "$AUTO_UPDATE_ENABLED" = "true" ] && echo "on" || echo "off") ${DIM}(updates are installed only by 'mtproxymax update')${NC}"
         echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})")"
         echo -e "  ${BOLD}Engine:${NC}      telemt v$(get_telemt_version)"
         echo ""
@@ -25662,7 +25695,7 @@ show_settings_menu() {
         echo -e "  ${DIM}[m]${NC} Set mask backend (host:port for non-proxy traffic)"
         echo -e "  ${DIM}[b]${NC} Set mask relay byte cap"
         echo -e "  ${DIM}[6]${NC} Set ad-tag"
-        echo -e "  ${DIM}[7]${NC} Toggle auto-update"
+        echo -e "  ${DIM}[7]${NC} Toggle update notice in the menu"
         echo -e "  ${DIM}[8]${NC} Toggle PROXY protocol"
         echo -e "  ${DIM}[9]${NC} Engine Management"
         echo -e "  ${DIM}[v]${NC} View engine config"
@@ -25835,13 +25868,12 @@ show_settings_menu() {
             7)
                 local _new_auto_update
                 [ "$AUTO_UPDATE_ENABLED" = "true" ] && _new_auto_update="false" || _new_auto_update="true"
-                if ! confirm_settings_change "auto-update=${_new_auto_update}"; then
+                if ! confirm_settings_change "update notice=${_new_auto_update}"; then
                     press_any_key
                     continue
                 fi
                 AUTO_UPDATE_ENABLED="$_new_auto_update"
-                save_settings
-                log_success "Auto-update: ${AUTO_UPDATE_ENABLED}"
+                save_settings && log_success "Update notice: ${AUTO_UPDATE_ENABLED}"
                 press_any_key
                 ;;
             8)
@@ -26087,7 +26119,7 @@ show_engine_menu() {
         local _current; _current=$(get_telemt_version)
         if [ "$_current" = "$_expected" ]; then
             echo -e "  ${GREEN}${SYM_OK} Engine is up to date${NC}"
-        elif _version_gte "$_current" "$_expected"; then
+        elif ! _engine_update_due; then
             echo -e "  ${GREEN}${SYM_OK} Engine is up to date (ahead of pinned)${NC}"
         else
             echo -e "  ${YELLOW}Update available: v${_current} -> v${_expected}${NC}"
@@ -26430,29 +26462,28 @@ show_info_geoblock() {
 
 show_info_autoupdate() {
     clear_screen
-    draw_header "AUTO-UPDATE"
+    draw_header "UPDATES"
     echo ""
-    echo -e "  ${BOLD}How Auto-Update works:${NC}"
-    echo -e "  MTProxyMax checks GitHub for new releases and can update"
-    echo -e "  itself with a single command."
+    echo -e "  ${BOLD}How updates work:${NC}"
+    echo -e "  The menu shows a notice when there is something new on GitHub."
+    echo -e "  Nothing is installed by itself: you start the update."
     echo ""
     echo -e "  ${BOLD}Update process:${NC}"
-    echo -e "  1. Query GitHub API for the latest release version"
-    echo -e "  2. Compare with your installed version"
-    echo -e "  3. If newer, prompt for confirmation"
+    echo -e "  1. Download the current version from GitHub"
+    echo -e "  2. Check that it is complete and runs on this server"
+    echo -e "  3. If it differs from the installed one, ask for confirmation"
     echo -e "  4. Backup current script to ${DIM}/opt/mtproxymax/backups/${NC}"
-    echo -e "  5. Download and validate new version"
-    echo -e "  6. Atomic replace (mv, not copy)"
-    echo -e "  7. Regenerate Telegram service if active"
+    echo -e "  5. Atomic replace (mv, not copy)"
+    echo -e "  6. Renew the background service and the Telegram bot"
+    echo -e "  7. Move the proxy to the engine version it needs, or back if that fails"
     echo ""
     echo -e "  ${BOLD}Commands:${NC}"
-    echo -e "  ${GREEN}mtproxymax update${NC}   Check and apply updates"
+    echo -e "  ${GREEN}mtproxymax update${NC}   Check and apply updates (--yes: without asking)"
     echo ""
     echo -e "  ${BOLD}Safety:${NC}"
     echo -e "  ${GREEN}${SYM_CHECK}${NC} Always backs up before updating"
-    echo -e "  ${GREEN}${SYM_CHECK}${NC} Validates downloaded script (checks #!/bin/bash header)"
+    echo -e "  ${GREEN}${SYM_CHECK}${NC} Refuses an incomplete or broken download"
     echo -e "  ${GREEN}${SYM_CHECK}${NC} Rollback possible from ${DIM}backups/${NC} directory"
-    echo -e "  ${GREEN}${SYM_CHECK}${NC} Telegram notification when update is available"
     echo ""
     press_any_key
 }
@@ -26697,7 +26728,7 @@ show_info_menu() {
         echo -e "  ${BRIGHT_CYAN}[5]${NC}  Telegram Bot Integration"
         echo -e "  ${BRIGHT_CYAN}[6]${NC}  QR Code Sharing"
         echo -e "  ${BRIGHT_CYAN}[7]${NC}  Geo-Blocking"
-        echo -e "  ${BRIGHT_CYAN}[8]${NC}  Auto-Update"
+        echo -e "  ${BRIGHT_CYAN}[8]${NC}  Updates"
         echo -e "  ${BRIGHT_CYAN}[9]${NC}  Health Monitoring"
         echo ""
         echo -e "  ${BRIGHT_CYAN}[a]${NC}  Per-User Limits"
@@ -26927,7 +26958,7 @@ show_about() {
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Proxy chaining (SOCKS5/SOCKS4 upstream routing)" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Per-user connection, IP, bandwidth & expiry limits" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Per-user traffic analytics (Prometheus)" "$w"
-        draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Auto-update with backup & rollback" "$w"
+        draw_box_line "  ${GREEN}${SYM_CHECK}${NC} One-command update with backup & rollback" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Health monitoring & auto-recovery" "$w"
         draw_box_empty "$w"
         draw_box_sep "$w"
@@ -27290,3 +27321,6 @@ main() {
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]] && [ "${MTPROXYMAX_SOURCE_ONLY:-false}" != "true" ]; then
     main "$@"
 fi
+
+# self_update accepts a file only with this last line. Nothing may follow it.
+# END OF MTPROXYMAX
