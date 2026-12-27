@@ -1347,7 +1347,7 @@ _normalise_settings() {
     [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
     [[ "$PROXY_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || PROXY_CONCURRENCY=8192
     [[ "$PROXY_PROTOCOL" == "true" ]] || PROXY_PROTOCOL="false"
-    case "${CLIENT_MSS:-}" in tspu) ;; *) CLIENT_MSS="" ;; esac
+    case "${CLIENT_MSS:-}" in tspu|tspu-fast) ;; *) CLIENT_MSS="" ;; esac
     [[ "$GEOBLOCK_MODE" == "whitelist" ]] || GEOBLOCK_MODE="blacklist"
     [[ "$UNKNOWN_SNI_ACTION" == "drop" ]] || UNKNOWN_SNI_ACTION="mask"
     _valid_uint_limit "$TELEGRAM_INTERVAL" 100000 && [ "$_VALID_VALUE" != 0 ] || _VALID_VALUE=6
@@ -2080,6 +2080,13 @@ generate_telemt_config() {
     )
 }
 
+# "tspu" keeps the small segments for the whole connection. With "tspu-fast" the engine uses
+# them only for its first answer, the ServerHello, and 1400 bytes for everything else.
+_client_mss_toml() {
+    echo "client_mss = \"${CLIENT_MSS%-fast}\""
+    [ "$CLIENT_MSS" != tspu-fast ] || echo 'client_mss_bulk = "1400"'
+}
+
 # Who may send a PROXY header, as TOML list items. "none" is an empty list: nobody. An
 # empty setting comes from versions that left the key out, and then the engine trusts
 # everybody. Such a server keeps working; doctor and the settings menu point it out.
@@ -2249,7 +2256,7 @@ proxy_protocol = ${PROXY_PROTOCOL:-false}
 $([ "$PROXY_PROTOCOL" = "true" ] && echo "proxy_protocol_trusted_cidrs = [$(_trusted_cidrs_toml)]")
 metrics_listen = "127.0.0.1:${metrics_port}"
 metrics_whitelist = ["127.0.0.1", "::1"]
-$([ -n "${CLIENT_MSS}" ] && echo "client_mss = \"${CLIENT_MSS}\"")
+$([ -n "${CLIENT_MSS}" ] && _client_mss_toml)
 
 # The manager does not use the engine API. Left out, the engine opens it on every
 # address, without a password, on a port that a second engine then cannot open.
@@ -5345,7 +5352,9 @@ run_doctor() {
     if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Cloud Backups enabled (${CLOUD_BACKUP_MODE:-telegram} -> ${CLOUD_BACKUP_TARGET:-admin})"
     fi
-    if [ -n "${CLIENT_MSS:-}" ]; then
+    if [ "${CLIENT_MSS:-}" = tspu-fast ]; then
+        echo -e "  ${YELLOW}!${NC}  Telemt Client MSS active (tspu-fast, experimental) — if users cannot connect with it, try: mtproxymax client-mss tspu"
+    elif [ -n "${CLIENT_MSS:-}" ]; then
         echo -e "  ${YELLOW}!${NC}  Telemt Client MSS active (${CLIENT_MSS}) — run 'mtproxymax upload-test' if upload stalls occur"
     fi
 
@@ -8047,7 +8056,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable update status" -- "${cur}") )
             ;;
         client-mss)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off tspu" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off tspu tspu-fast" -- "${cur}") )
             ;;
         sni-policy)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "mask drop" -- "${cur}") )
@@ -8250,10 +8259,12 @@ run_upload_test() {
     # 1. Telemt client_mss Audit
     load_settings 2>/dev/null || true
     printf "  %-35s" "Telemt Client MSS mode:"
-    if [ -n "${CLIENT_MSS:-}" ]; then
+    if [ "${CLIENT_MSS:-}" = tspu-fast ]; then
+        echo -e "${GREEN}tspu-fast${NC} (only the first answer is cut small; uploads and downloads use normal packets)"
+    elif [ -n "${CLIENT_MSS:-}" ]; then
         echo -e "${YELLOW}${CLIENT_MSS}${NC} (anti-censorship segment sizing)"
         echo -e "    ${YELLOW}! Note:${NC} 'tspu' mode can throttle or drop large upload chunks on tunneled/wireguard paths."
-        echo -e "      If users experience upload stalls, run: ${BOLD}mtproxymax client-mss off${NC}"
+        echo -e "      If users experience upload stalls, run: ${BOLD}mtproxymax client-mss off${NC} (or try ${BOLD}tspu-fast${NC})"
         warnings=$((warnings + 1))
     else
         echo -e "${GREEN}off (disabled — max throughput default)${NC}"
@@ -8668,7 +8679,13 @@ run_client_mss() {
             echo -e "  ── ${BOLD}Telemt Client MSS Settings${NC} ──"
             if [ -n "${CLIENT_MSS:-}" ]; then
                 echo -e "  Mode:               ${GREEN}${CLIENT_MSS}${NC} (anti-censorship segment sizing)"
-                echo -e "  Generated TOML:     ${GREEN}client_mss = \"${CLIENT_MSS}\"${NC}"
+                echo -e "  Generated TOML:     ${GREEN}$(_client_mss_toml | tr '\n' ' ')${NC}"
+                case "$CLIENT_MSS" in
+                    tspu) echo -e "  Effect:             the whole connection uses tiny packets (92 bytes): slow uploads and downloads" ;;
+                    tspu-fast)
+                        echo -e "  Effect:             only the first answer of the server is cut into 92 bytes, then up to 1400"
+                        echo -e "                      ${YELLOW}Experimental.${NC} The first packet of the client is not cut, so it can hide less than tspu" ;;
+                esac
             else
                 echo -e "  Mode:               ${DIM}off / disabled${NC} (normal TCP behavior, max throughput — default)"
                 echo -e "  Generated TOML:     ${DIM}<omitted>${NC}"
@@ -8682,7 +8699,7 @@ run_client_mss() {
                 echo -e "\n  ${YELLOW}! Warning:${NC} Both Telemt client_mss and kernel clamp-mss are active."
                 echo -e "    If media downloads are slow, try turning client-mss off: ${BOLD}mtproxymax client-mss off${NC}"
             fi
-            echo -e "\n  ${DIM}Usage: mtproxymax client-mss [status|off|tspu]${NC}"
+            echo -e "\n  ${DIM}Usage: mtproxymax client-mss [status|off|tspu|tspu-fast]${NC}"
             return 0
             ;;
         off|none|clear|disable)
@@ -8705,8 +8722,19 @@ run_client_mss() {
             CLIENT_MSS="tspu"
             apply_engine_settings "Telemt client_mss set to 'tspu' (DPI / censorship circumvention mode)" || return 1
             ;;
+        tspu-fast)
+            check_root
+            load_settings 2>/dev/null || true
+            if ! confirm_settings_restart "Telemt client_mss=tspu-fast (experimental)"; then
+                return 0
+            fi
+            engine_settings_begin
+            CLIENT_MSS="tspu-fast"
+            apply_engine_settings "Telemt client_mss set to 'tspu-fast' (experimental): small packets only for the first answer, full speed after it" || return 1
+            log_info "Test it with a user in the censored network. The packets of the client are not cut in this mode; if it does not connect, go back to 'tspu'."
+            ;;
         *)
-            log_error "Usage: mtproxymax client-mss [status|off|tspu]"
+            log_error "Usage: mtproxymax client-mss [status|off|tspu|tspu-fast]"
             return 1
             ;;
     esac
@@ -25921,7 +25949,8 @@ show_cli_help() {
     echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Drop new connections above 25 per second (burst 60) per IP"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status]  Switch stealth defense preset (anti-replay tuning)"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status] Toggle TCP MSS Clamping (--clamp-mss-to-pmtu)"
-    echo -e "    ${GREEN}client-mss${NC} [status|off|tspu]  Configure Telemt client-side MSS (off=normal TCP, tspu=DPI evasion)"
+    echo -e "    ${GREEN}client-mss${NC} [status|off|tspu|tspu-fast]  Packet size towards clients (off=normal TCP, tspu=tiny packets against DPI, slow)"
+    echo -e "                               tspu-fast (experimental)=tiny packets only for the first answer, then full speed"
     echo -e "    ${GREEN}resources${NC} [status|clear|set <cpus|none> <mem|none>] Container CPU/memory limits"
     echo -e "    ${GREEN}mask-backend${NC} [host:port]  Show or set mask backend for non-proxy traffic"
     echo -e "    ${GREEN}mask-relay-bytes${NC} [N|0|clear]  Max bytes per direction on mask relay (0=unlimited)"
@@ -28362,11 +28391,13 @@ show_stealth_menu() {
             9)
                 echo -e "\n  ── ${BOLD}Telemt Client MSS Mode${NC} ──"
                 echo -e "  ${DIM}[1] Off / Disabled (normal TCP behavior, max throughput — default)${NC}"
-                echo -e "  ${DIM}[2] TSPU (DPI / censorship circumvention mode)${NC}"
+                echo -e "  ${DIM}[2] TSPU (DPI / censorship circumvention mode; slows uploads and downloads)${NC}"
+                echo -e "  ${DIM}[3] TSPU fast (experimental: only the first answer in small packets, then full speed)${NC}"
                 local _mchoice; _mchoice=$(read_choice "Choice" "0")
                 case "$_mchoice" in
                     1) run_client_mss off ;;
                     2) run_client_mss tspu ;;
+                    3) run_client_mss tspu-fast ;;
                     *) log_warn "No changes made" ;;
                 esac
                 press_any_key

@@ -318,7 +318,9 @@ Your proxy traffic looks like normal HTTPS traffic. The **Fake TLS V2** engine i
 - **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards HTTP requests and TLS handshakes without a valid secret to a real website (e.g., `https://cloudflare.com`) instead of closing the connection. Set another site with `mtproxymax cover-shield target <url>`; `cover-shield off` brings back the site from before, and `mtproxymax mask-backend default` goes back to your cover domain.
 - **Stealth Presets (`normal` vs `ultra`):** Anti-replay hardening (`mtproxymax stealth ultra`, restarts the proxy). `ultra` tightens the replay window to 180 seconds, expands the nonce cache to 131,072 entries, and drops unknown SNI probes immediately.
 - **TCP MSS Clamping:** Prevents MTU black hole drops and packet fragmentation by aligning kernel TCP Maximum Segment Size `--clamp-mss-to-pmtu` (`mtproxymax clamp-mss on`).
-- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
+- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu|tspu-fast`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
+  - `tspu` cuts everything into 92-byte packets, in both directions. That hides the most and is slow: in our test about 18 times as many packets, and a third of the speed at 60 ms delay.
+  - `tspu-fast` **(experimental)** cuts only the first answer of the server and then uses packets of up to 1400 bytes, at about the speed of `off`. The first packet of the client, which contains the cover domain, is **not** cut. So it can fail where `tspu` works: if users cannot connect with it, go back to `client-mss tspu`.
 - **Multi-Port Listener Pool:** Listen on multiple fallback TCP ports simultaneously (e.g., 443, 8443, 2053) using automated kernel NAT redirection without spawning extra container instances (`mtproxymax port-pool add <port>`). SSH ports and ports that another program uses are refused, here and in `port-hop`. The other way round, the portal, a public Web UI and `instance add` refuse a port that leads to the proxy.
 
 ---
@@ -1709,7 +1711,7 @@ mtproxymax cover-shield [on|off|status|target <url>] # Forward probes to a real 
 mtproxymax bbr [on|off|status]          # Toggle TCP BBR Congestion Control & ECN tuning
 mtproxymax stealth [ultra|normal|status] # Engine replay window and cache size (restarts the proxy)
 mtproxymax clamp-mss [on|off|status]    # Align TCP MSS to PMTU preventing packet drops
-mtproxymax client-mss [status|off|tspu] # Telemt client-side MSS (off=max speed, tspu=DPI evasion)
+mtproxymax client-mss [status|off|tspu|tspu-fast] # Telemt client-side MSS (off=max speed, tspu=DPI evasion, tspu-fast=experimental)
 mtproxymax domain-pool [<d1,d2,...>]    # Show or set the list of accepted cover domains
 mtproxymax port-pool [add|remove|list]  # Listen on multi-port fallback pool via kernel NAT
 mtproxymax lockdown [on|off|status]     # Engage emergency panic defense posture
