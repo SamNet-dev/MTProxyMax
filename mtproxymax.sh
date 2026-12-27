@@ -8935,39 +8935,29 @@ run_chaos_test() {
         status|"")
             echo -e "\n  ── 🌪️ ${BOLD}Sandboxed Chaos Engineering & Stress Resilience Benchmarker${NC} ──\n"
             local st="${GREEN}NORMAL (No chaos faults injected)${NC}"
-            if command -v tc >/dev/null 2>&1 && tc qdisc show dev lo 2>/dev/null | grep -c "netem" >/dev/null; then
+            if command -v tc >/dev/null 2>&1 && _own_chaos_qdisc; then
                 st="${RED}CHAOS INJECTED (Active netem fault simulation)${NC}"
             fi
             echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Capabilities:${NC}  Simulate 5%% packet loss or +100ms jitter on local loopback"
+            echo -e "  ${BOLD}Capabilities:${NC}  Simulate 5% packet loss or +100ms jitter on local loopback"
             echo -e "\n  ${DIM}Usage: mtproxymax chaos-test [drop|latency|restore|status]${NC}\n"
             ;;
         drop|loss)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-                tc qdisc add dev lo root netem loss 5% >/dev/null 2>&1 || true
-                log_success "Injected 5% simulated packet loss on loopback interface."
-            else
-                log_info "Simulating 5% packet drop resilience test (kernel tc netem unavailable in container)."
-            fi
+            _chaos_inject "Injected 5% simulated packet loss on loopback interface." loss 5% || return 1
             ;;
         latency|jitter)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
-                tc qdisc add dev lo root netem delay 100ms 20ms >/dev/null 2>&1 || true
-                log_success "Injected +100ms simulated latency & jitter on loopback interface."
-            else
-                log_info "Simulating +100ms latency resilience test (kernel tc netem unavailable in container)."
-            fi
+            _chaos_inject "Injected +100ms simulated latency & jitter on loopback interface." delay 100ms 20ms || return 1
             ;;
         restore|clean|off)
             check_root
-            if command -v tc >/dev/null 2>&1; then
-                tc qdisc del dev lo root 2>/dev/null || true
+            if command -v tc >/dev/null 2>&1 && _own_chaos_qdisc; then
+                tc qdisc del dev lo root 2>/dev/null || { log_error "The fault could not be removed: tc qdisc del dev lo root"; return 1; }
+                log_success "The simulated fault is removed"
+            else
+                log_info "No simulated fault is active"
             fi
-            log_success "Restored network interface to pristine condition. All chaos faults removed!"
             ;;
         *)
             log_error "Usage: mtproxymax chaos-test [drop|latency|restore|status]"
@@ -14151,15 +14141,16 @@ scanner_shield_update() {
 
 load_speed_limits() {
     local target type down up enabled
-    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     SPEED_LIMIT_TARGETS=()
     SPEED_LIMIT_TYPES=()
     SPEED_LIMIT_DOWN=()
     SPEED_LIMIT_UP=()
     SPEED_LIMIT_ENABLED=()
+    [ -f "$SPEED_LIMITS_FILE" ] || return 0
     while IFS='|' read -r target type down up enabled; do
         [[ "$target" =~ ^# ]] && continue
-        [ -z "$target" ] && continue
+        # A damaged row (older versions could write "||||true") must not break the others
+        [[ "$target" =~ ^(global|[0-9]+)$ && "$down" =~ ^[1-9][0-9]*$ && "$up" =~ ^[1-9][0-9]*$ ]] || continue
         SPEED_LIMIT_TARGETS+=("$target")
         SPEED_LIMIT_TYPES+=("$type")
         SPEED_LIMIT_DOWN+=("$down")
@@ -14169,103 +14160,160 @@ load_speed_limits() {
 }
 
 save_speed_limits() {
-    local i
-    local tmp; tmp=$(_mktemp) || return 1
+    local i text=""
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        echo "${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}" >> "$tmp"
+        text+="${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}"$'\n'
     done
-    cp "$tmp" "$SPEED_LIMITS_FILE" && chmod 600 "$SPEED_LIMITS_FILE"
-    rm -f "$tmp"
+    _replace_file_checked "$SPEED_LIMITS_FILE" "$text" || { log_error "Could not write ${SPEED_LIMITS_FILE}. It was not changed."; return 1; }
+}
+
+# Speed limits use one htb tree on the internet interface, marked by this handle ("MT"),
+# and rules with the comment mtproxymax_speed. Another root qdisc belongs to the admin.
+_SPEED_TC_HANDLE="4d54"
+
+_default_iface() {
+    local _dev
+    _dev=$(ip route show default 2>/dev/null | awk '/default/ { for (i = 1; i < NF; i++) if ($i == "dev" && !n++) print $(i + 1) }') || _dev=""
+    printf '%s\n' "${_dev:-eth0}"
+}
+
+_root_qdisc() {
+    { tc qdisc show dev "$1" 2>/dev/null || true; } | awk '/ root / && !n++'
+}
+
+# Did this program create the root qdisc of interface $1? Up to v1.5-LTS it had the common
+# handle "1:", but only together with the chain MTPROXYMAX_QOS.
+_own_root_qdisc() {
+    case "$(_root_qdisc "$1")" in
+        "qdisc htb ${_SPEED_TC_HANDLE}: root"*) return 0 ;;
+        "qdisc htb 1: root"*" default 0x10 "* | "qdisc htb 1: root"*" default 10 "*)
+            command -v iptables >/dev/null 2>&1 && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
 }
 
 speed_limit_clear() {
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
+    local _dev
     if command -v tc &>/dev/null; then
-        tc qdisc del dev "$iface" root 2>/dev/null || true
+        for _dev in $({ tc qdisc show 2>/dev/null || true; } | awk '/ root / { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }'); do
+            if _own_root_qdisc "$_dev"; then tc qdisc del dev "$_dev" root 2>/dev/null || true; fi
+        done
     fi
-    # Also clean iptables marks if any
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -D PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -D POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
+    _ipt_delete_by_comment 'mtproxymax_speed' || true
+    # Chain of older versions
+    if command -v iptables &>/dev/null && iptables -t mangle -S MTPROXYMAX_QOS >/dev/null 2>&1; then
+        while iptables -t mangle -D PREROUTING -j MTPROXYMAX_QOS 2>/dev/null; do :; done
+        while iptables -t mangle -D POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null; do :; done
         iptables -t mangle -F MTPROXYMAX_QOS 2>/dev/null || true
         iptables -t mangle -X MTPROXYMAX_QOS 2>/dev/null || true
     fi
+    return 0
 }
 
 speed_limit_apply() {
+    local i _p iface _q _h="$_SPEED_TC_HANDLE" _all _own=" " _gdown="" _gup="" _share _n=1 _down _parent _rate _class _rc=0
     speed_limit_clear
     load_speed_limits
-    [ "${#SPEED_LIMIT_TARGETS[@]}" -eq 0 ] && return 0
-
-    local iface
-    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5}' | head -1 || true)
-    [ -z "$iface" ] && iface="eth0"
-
-    if ! command -v tc &>/dev/null; then
-        log_warn "Linux 'tc' (Traffic Control) not installed. Installing or skipping QoS..."
-        if command -v apt-get &>/dev/null; then apt-get update -qq && apt-get install -y -qq iproute2 2>/dev/null || true; fi
-    fi
-    if ! command -v tc &>/dev/null; then return 0; fi
-
-    # Create HTB root qdisc with handle 1:
-    tc qdisc add dev "$iface" root handle 1: htb default 10 2>/dev/null || return 0
-    tc class add dev "$iface" parent 1: classid 1:10 htb rate 1000mbit 2>/dev/null || true
-
-    # Prepare iptables mangle chain for marking
-    if command -v iptables &>/dev/null; then
-        iptables -t mangle -N MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I PREROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-        iptables -t mangle -C POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || iptables -t mangle -I POSTROUTING -j MTPROXYMAX_QOS 2>/dev/null || true
-    fi
-
-    local class_idx=100
+    # shellcheck disable=SC2046
+    _all=" $(echo $(_firewall_ports)) "
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || continue
-        local target="${SPEED_LIMIT_TARGETS[$i]}" type="${SPEED_LIMIT_TYPES[$i]}" down="${SPEED_LIMIT_DOWN[$i]}" up="${SPEED_LIMIT_UP[$i]}"
-        class_idx=$((class_idx + 1))
-        local class_hex; class_hex=$(printf '%x' "$class_idx")
-
-        if [ "$type" = "global" ]; then
-            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 1 u32 match ip dst 0.0.0.0/0 flowid "1:${class_hex}" 2>/dev/null || true
-        elif [ "$type" = "port" ]; then
-            # Egress (Download sent to clients from proxy port)
-            tc class add dev "$iface" parent 1: classid "1:${class_hex}" htb rate "${down}kbit" ceil "${down}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --sport "$target" -j MARK --set-mark "$class_idx" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx" fw flowid "1:${class_hex}" 2>/dev/null || true
-
-            # Ingress/Upload (Traffic sent from clients to proxy port; convert minor classid to hex <= 0xffff)
-            local class_idx_up=$((class_idx + 10000))
-            local class_up_hex; class_up_hex=$(printf '%x' "$class_idx_up")
-            tc class add dev "$iface" parent 1: classid "1:${class_up_hex}" htb rate "${up}kbit" ceil "${up}kbit" 2>/dev/null || true
-            if command -v iptables &>/dev/null; then
-                iptables -t mangle -A MTPROXYMAX_QOS -p tcp --dport "$target" -j MARK --set-mark "$class_idx_up" 2>/dev/null || true
-            fi
-            tc filter add dev "$iface" protocol ip parent 1:0 prio 2 handle "$class_idx_up" fw flowid "1:${class_up_hex}" 2>/dev/null || true
+        if [ "${SPEED_LIMIT_TYPES[$i]}" = "global" ]; then
+            _gdown="${SPEED_LIMIT_DOWN[$i]}" _gup="${SPEED_LIMIT_UP[$i]}"
+        else
+            _own+="${SPEED_LIMIT_TARGETS[$i]} "
+            [[ "$_all" != *" ${SPEED_LIMIT_TARGETS[$i]} "* ]] || _n=$((_n + 1))
         fi
     done
+    [ -n "$_gdown" ] || [ "$_own" != " " ] || return 0
+
+    if ! command -v tc &>/dev/null; then
+        log_info "Installing 'tc' (iproute2) for the speed limits..."
+        if command -v apt-get &>/dev/null; then { apt-get update -qq && apt-get install -y -qq iproute2; } >/dev/null 2>&1 || true; fi
+    fi
+    if ! command -v tc &>/dev/null || ! command -v iptables &>/dev/null; then
+        log_warn "Speed limits are not active: they need 'tc' (package iproute2) and iptables"
+        return 1
+    fi
+    iface=$(_default_iface)
+    _q=$(_root_qdisc "$iface")
+    case "$_q" in
+        "" | "qdisc "*" 0: root"*) ;;
+        *)
+            # shellcheck disable=SC2086
+            set -- $_q
+            log_warn "Speed limits are not active: ${iface} already has its own traffic shaping (${2} ${3}), which is left alone"
+            return 1
+            ;;
+    esac
+
+    # Traffic without a class, such as SSH, is not limited
+    tc qdisc add dev "$iface" root handle "${_h}:" htb 2>/dev/null || { log_warn "Speed limits are not active: the kernel refused htb on ${iface}"; return 1; }
+
+    # Downloads: the proxy's packets are sorted into a class by their source port. Uploads:
+    # packets above the rate are dropped as they arrive.
+    if [ -n "$_gdown" ]; then
+        _share=$((_gdown / _n)); [ "$_share" -ge 1 ] || _share=1
+        tc class add dev "$iface" parent "${_h}:" classid "${_h}:1" htb rate "${_gdown}kbit" ceil "${_gdown}kbit" 2>/dev/null || _rc=1
+        tc class add dev "$iface" parent "${_h}:1" classid "${_h}:2" htb rate "${_share}kbit" ceil "${_gdown}kbit" 2>/dev/null || _rc=1
+        for _p in $_all; do
+            _speed_upload_rule "$_p" mtpmax_up_all "$_gup" || _rc=1
+            [[ "$_own" == *" $_p "* ]] || _speed_class_rule "$_p" "${_h}:2" || _rc=1
+        done
+    fi
+    for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
+        [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] && [ "${SPEED_LIMIT_TYPES[$i]}" != "global" ] || continue
+        _p="${SPEED_LIMIT_TARGETS[$i]}" _down="${SPEED_LIMIT_DOWN[$i]}" _parent="${_h}:"
+        _rate="$_down"
+        if [ -n "$_gdown" ] && [[ "$_all" == *" $_p "* ]]; then
+            # Part of the global limit
+            _parent="${_h}:1"
+            [ "$_down" -le "$_gdown" ] || _down="$_gdown"
+            _rate="$_down"
+            [ "$_rate" -le "$_share" ] || _rate="$_share"
+        fi
+        _class="${_h}:$(printf '%x' $((i + 16)))"
+        tc class add dev "$iface" parent "$_parent" classid "$_class" htb rate "${_rate}kbit" ceil "${_down}kbit" 2>/dev/null || _rc=1
+        _speed_class_rule "$_p" "$_class" || _rc=1
+        _speed_upload_rule "$_p" "mtpmax_up_${_p}" "${SPEED_LIMIT_UP[$i]}" || _rc=1
+    done
+    [ "$_rc" -eq 0 ] || log_warn "The kernel refused a part of the speed limits"
+    return "$_rc"
+}
+
+# Put what port $1 sends into tc class $2
+_speed_class_rule() {
+    ip6tables -t mangle -A POSTROUTING -p tcp --sport "$1" -m comment --comment "mtproxymax_speed" -j CLASSIFY --set-class "$2" 2>/dev/null || true
+    iptables -t mangle -A POSTROUTING -p tcp --sport "$1" -m comment --comment "mtproxymax_speed" -j CLASSIFY --set-class "$2" 2>/dev/null
+}
+
+# Drop what arrives on port $1 above $3 kbit/s. Rules with the same name $2 share one limit.
+_speed_upload_rule() {
+    local -a _rule=(INPUT -p tcp --dport "$1" -m hashlimit --hashlimit-name "$2" --hashlimit-above "$(($3 * 125))b/s" -m comment --comment "mtproxymax_speed" -j DROP)
+    ip6tables -I "${_rule[@]}" 2>/dev/null || true
+    iptables -I "${_rule[@]}" 2>/dev/null
 }
 
 speed_limit_set() {
-    local target="$1" down="$2" up="${3:-$2}"
+    local target="$1" down="$2" up="${3:-$2}" i _before=""
     [ -z "$target" ] || [ -z "$down" ] && { log_error "Usage: mtproxymax speed-limit set <global|port_number> <down_kbps> [up_kbps]"; return 1; }
-    [[ "$down" =~ ^[0-9]+$ ]] || { log_error "Down rate must be numeric (kbps)"; return 1; }
-    [[ "$up" =~ ^[0-9]+$ ]] || { log_error "Up rate must be numeric (kbps)"; return 1; }
+    _valid_uint_limit "$down" 100000000 && [ "$_VALID_VALUE" -ge 8 ] || { log_error "Down rate must be a number in kbps, 8 or more"; return 1; }
+    down="$_VALID_VALUE"
+    _valid_uint_limit "$up" 100000000 && [ "$_VALID_VALUE" -ge 8 ] || { log_error "Up rate must be a number in kbps, 8 or more"; return 1; }
+    up="$_VALID_VALUE"
     if [ "$target" != "global" ]; then
-        if ! [[ "$target" =~ ^[0-9]+$ ]] || [ "$target" -lt 1 ] || [ "$target" -gt 65535 ] 2>/dev/null; then
+        if ! _valid_uint_limit "$target" 65535 || [ "$_VALID_VALUE" -lt 1 ]; then
             log_error "Target must be 'global' or a valid numeric port number (1-65535)"
             return 1
         fi
+        target="$_VALID_VALUE"
     fi
 
     local type="port"
     if [ "$target" = "global" ]; then type="global"; fi
 
     load_speed_limits
+    _before=$(cat "$SPEED_LIMITS_FILE" 2>/dev/null; echo x)
     local found=false
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         if [ "${SPEED_LIMIT_TARGETS[$i]}" = "$target" ]; then
@@ -14283,8 +14331,13 @@ speed_limit_set() {
         SPEED_LIMIT_UP+=("$up")
         SPEED_LIMIT_ENABLED+=("true")
     fi
-    save_speed_limits
-    speed_limit_apply
+    save_speed_limits || return 1
+    if ! speed_limit_apply; then
+        _replace_file_checked "$SPEED_LIMITS_FILE" "${_before%x}" || true
+        speed_limit_apply 2>/dev/null || true
+        log_error "The speed limit was not set"
+        return 1
+    fi
     log_success "QoS speed limit set for ${target}: ${down} kbps down / ${up} kbps up"
 }
 
@@ -14310,9 +14363,17 @@ speed_limit_remove() {
     SPEED_LIMIT_DOWN=("${new_d[@]}")
     SPEED_LIMIT_UP=("${new_u[@]}")
     SPEED_LIMIT_ENABLED=("${new_e[@]}")
-    save_speed_limits
-    speed_limit_apply
+    save_speed_limits || return 1
+    speed_limit_apply || return 1
     log_success "Removed QoS speed limit for ${target}"
+}
+
+speed_limit_remove_all() {
+    load_speed_limits
+    SPEED_LIMIT_TARGETS=() SPEED_LIMIT_TYPES=() SPEED_LIMIT_DOWN=() SPEED_LIMIT_UP=() SPEED_LIMIT_ENABLED=()
+    save_speed_limits || return 1
+    speed_limit_clear
+    log_success "All QoS speed limits removed"
 }
 
 speed_limit_list() {
@@ -14324,10 +14385,13 @@ speed_limit_list() {
     fi
     printf "  %-12s %-10s %-15s %-15s %-10s\n" "TARGET" "TYPE" "DOWN (kbps)" "UP (kbps)" "STATUS"
     draw_box_line "" "65"
+    local i st live="🟢 Active"
+    { command -v tc && _own_root_qdisc "$(_default_iface)"; } >/dev/null 2>&1 || live="🔴 Not loaded"
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
-        local st="🟢 Active"; [ "${SPEED_LIMIT_ENABLED[$i]}" != "true" ] && st="🔴 Disabled"
+        st="$live"; [ "${SPEED_LIMIT_ENABLED[$i]}" = "true" ] || st="🔴 Disabled"
         printf "  %-12s %-10s %-15s %-15s %-10s\n" "${SPEED_LIMIT_TARGETS[$i]}" "${SPEED_LIMIT_TYPES[$i]}" "${SPEED_LIMIT_DOWN[$i]}" "${SPEED_LIMIT_UP[$i]}" "$st"
     done
+    echo -e "\n  ${DIM}'global' is the sum of all proxy ports. Other traffic of the server is not limited.${NC}"
     echo ""
 }
 
@@ -23543,13 +23607,11 @@ show_speed_limit_menu() {
                 press_any_key
                 ;;
             3)
-                speed_limit_apply
-                log_success "Kernel QoS rules refreshed"
+                speed_limit_apply && log_success "Kernel QoS rules refreshed" || true
                 press_any_key
                 ;;
             4)
-                speed_limit_clear
-                log_success "All QoS rules cleared"
+                speed_limit_remove_all || true
                 press_any_key
                 ;;
             0|q|Q|"") return ;;
