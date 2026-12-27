@@ -1906,6 +1906,9 @@ generate_telemt_config() {
             # Warnings about users were shown for the primary config already
             log_warn() { :; }
             PROXY_PORT="$port" PROXY_METRICS_PORT="$mport"
+            # The engine of an extra instance counts only its own traffic, so it cannot know
+            # what is left of a quota. The regular check of all ports does that.
+            QUOTA_ENFORCEMENT_MODE=manager
         fi
         if [ -f "$SECRETS_FILE" ]; then load_secrets; fi
 
@@ -2375,6 +2378,121 @@ _fetch_metrics() {
     return 1
 }
 
+# The same, followed by the metrics of the extra instances. Only for sums of what is live;
+# for the traffic totals see _read_instance_traffic.
+_fetch_all_metrics() {
+    _fetch_metrics || return 1
+    _instance_metrics | grep -vF "$_PLACEHOLDER_USER" || true
+}
+
+# ── Traffic of the extra instances ──
+# Every extra port has an engine of its own, which counts from 0 when its container starts.
+# instance_traffic_snapshot says how much of that is in the totals already:
+#   port|@|start time of the container      port|label|in|out
+# The first time (after an update from a version without this file) an instance that runs
+# already is only noted: its earlier traffic was never counted and is not billed now.
+# The background service gets copies of the next three functions (declare -f).
+declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
+_XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
+
+# Print the metrics of all extra instances that answer
+_instance_metrics() {
+    local _p _m _conf="${INSTANCES_FILE:-${INSTALL_DIR}/instances.conf}"
+    [ -s "$_conf" ] || return 0
+    while IFS='|' read -r _p _m _ || [ -n "$_p" ]; do
+        [[ "$_p" =~ ^[0-9]+$ ]] || continue
+        curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${_m:-9091}/metrics" 2>/dev/null </dev/null || true
+        echo
+    done < "$_conf"
+}
+
+# Read the counters of the extra instances. Sets, per user, the traffic since the snapshot
+# (_XD_IN, _XD_OUT) and the connections (_XC), the sums _XD_TOTAL_IN and _XD_TOTAL_OUT, and
+# the new snapshot in memory; _XS_CHANGED=true means there is one. Writes nothing: whoever
+# adds the numbers to the totals writes both under .traffic.lock (_instance_snapshot_text).
+_read_instance_traffic() {
+    local _file="${INSTALL_DIR}/relay_stats/instance_traffic_snapshot"
+    local _conf="${INSTANCES_FILE:-${INSTALL_DIR}/instances.conf}"
+    local _fmt='{{.Name}}|{{.State.Running}}|{{.State.StartedAt}}'
+    local _p _l _i _o _c _k _r _s _pi _po _after _first=false _same
+    local -a _names=()
+    local -A _ports=() _start=() _text=() _ni=() _no=()
+    _XD_IN=() _XD_OUT=() _XC=() _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0 _XS_CHANGED=false
+    [ -s "$_conf" ] || return 0
+    while IFS='|' read -r _p _i _ || [ -n "$_p" ]; do
+        [[ "$_p" =~ ^[0-9]+$ ]] || continue
+        _ports["$_p"]="${_i:-9091}"
+        _names+=("mtproxymax-${_p}")
+    done < "$_conf"
+    [ ${#_names[@]} -gt 0 ] || return 0
+
+    # The service keeps its own copy as long as it could not write it
+    if [ "$_XS_UNSAVED" != true ]; then
+        _XS_START=() _XS_IN=() _XS_OUT=()
+        if [ -f "$_file" ]; then
+            while IFS='|' read -r _p _l _i _o; do
+                [[ "$_p" =~ ^[0-9]+$ ]] || continue
+                if [ "$_l" = "@" ]; then _XS_START["$_p"]="$_i"; continue; fi
+                [[ "$_i" =~ ^[0-9]+$ ]] && [[ "$_o" =~ ^[0-9]+$ ]] || continue
+                _XS_IN["${_p}|${_l}"]="$_i" _XS_OUT["${_p}|${_l}"]="$_o"
+            done < "$_file"
+        else
+            _first=true
+        fi
+    fi
+
+    # Only counters that surely belong to the container that ran before and after
+    while IFS='|' read -r _p _r _s; do
+        _p="${_p#/mtproxymax-}"
+        [ "$_r" = true ] && [ -n "$_s" ] && [ -n "${_ports[$_p]:-}" ] || continue
+        _k=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${_ports[$_p]}/metrics" 2>/dev/null) || continue
+        [[ "$_k" == *telemt_uptime_seconds* ]] || continue
+        _start["$_p"]="$_s" _text["$_p"]="$_k"
+    done < <(docker inspect -f "$_fmt" "${_names[@]}" 2>/dev/null)
+    [ ${#_start[@]} -gt 0 ] || return 0
+    _after=$'\n'$(docker inspect -f "$_fmt" "${_names[@]}" 2>/dev/null)$'\n' || true
+
+    for _p in "${!_start[@]}"; do
+        [[ "$_after" == *$'\n'"/mtproxymax-${_p}|true|${_start[$_p]}"$'\n'* ]] || continue
+        _same=false
+        [ "${_XS_START[$_p]:-}" != "${_start[$_p]}" ] || _same=true
+        _ni=() _no=()
+        while IFS='|' read -r _l _i _o _c; do
+            [[ "$_l" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+            _k="${_p}|${_l}" _pi=0 _po=0
+            _ni["$_k"]="$_i" _no["$_k"]="$_o"
+            _XC["$_l"]=$((${_XC["$_l"]:-0} + _c))
+            [ "$_first" = false ] || continue
+            # A new container starts at 0; so does a user whom the engine had forgotten
+            if [ "$_same" = true ]; then _pi="${_XS_IN["$_k"]:-0}" _po="${_XS_OUT["$_k"]:-0}"; fi
+            [ "$_i" -lt "$_pi" ] || _i=$((_i - _pi))
+            [ "$_o" -lt "$_po" ] || _o=$((_o - _po))
+            _XD_IN["$_l"]=$((${_XD_IN["$_l"]:-0} + _i))
+            _XD_OUT["$_l"]=$((${_XD_OUT["$_l"]:-0} + _o))
+            _XD_TOTAL_IN=$((_XD_TOTAL_IN + _i)) _XD_TOTAL_OUT=$((_XD_TOTAL_OUT + _o))
+        done < <(printf '%s\n' "${_text[$_p]}" | awk '
+            function user(s,  p, q) { p = index(s, "user=\""); if (!p) return ""; s = substr(s, p + 6); q = index(s, "\""); return q ? substr(s, 1, q - 1) : "" }
+            /^telemt_user_octets_from_client_total\{/ { u = user($0); a[u] = 1; i[u] += $NF }
+            /^telemt_user_octets_to_client_total\{/ { u = user($0); a[u] = 1; o[u] += $NF }
+            /^telemt_user_connections_current\{/ { u = user($0); a[u] = 1; c[u] += $NF }
+            END { for (u in a) printf "%s|%.0f|%.0f|%.0f\n", u, i[u], o[u], c[u] }')
+        for _k in "${!_XS_IN[@]}"; do
+            [ "${_k%%|*}" != "$_p" ] || unset "_XS_IN[$_k]" "_XS_OUT[$_k]"
+        done
+        for _k in "${!_ni[@]}"; do _XS_IN["$_k"]="${_ni[$_k]}" _XS_OUT["$_k"]="${_no[$_k]}"; done
+        _XS_START["$_p"]="${_start[$_p]}"
+        _XS_CHANGED=true
+    done
+}
+
+# Put the snapshot in memory into _XS_TEXT, as text for its file
+_instance_snapshot_text() {
+    local _k
+    _XS_TEXT=""
+    for _k in "${!_XS_START[@]}"; do _XS_TEXT+="${_k}|@|${_XS_START[$_k]}"$'\n'; done
+    for _k in "${!_XS_IN[@]}"; do _XS_TEXT+="${_k}|${_XS_IN[$_k]}|${_XS_OUT[$_k]}"$'\n'; done
+}
+
 # Set up iptables tracking rules (fallback when Prometheus unavailable)
 # Idempotent — safe to call repeatedly, auto-handles port changes
 traffic_tracking_setup() {
@@ -2416,7 +2534,8 @@ traffic_tracking_teardown() {
 }
 
 # Read current traffic counters
-# Returns: bytes_in bytes_out connections
+# Returns: bytes_in bytes_out connections (bytes of the primary engine since its start,
+# connections of all ports)
 get_proxy_stats() {
     if ! is_proxy_running; then
         echo "0 0 0"
@@ -2429,7 +2548,7 @@ get_proxy_stats() {
         local bi bo conns
         bi=$(echo "$m" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         bo=$(echo "$m" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        conns=$(echo "$m" | awk '/^telemt_user_connections_current\{/{s+=$NF}END{printf "%.0f",s}')
+        conns=$({ echo "$m"; _instance_metrics; } | awk '/^telemt_user_connections_current\{/{s+=$NF}END{printf "%.0f",s}')
         echo "${bi:-0} ${bo:-0} ${conns:-0}"
         return
     fi
@@ -2493,7 +2612,8 @@ get_cumulative_proxy_stats() {
     [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$live_in
     [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$live_out
 
-    echo "$(( saved_in + delta_in )) $(( saved_out + delta_out )) ${conns}"
+    _read_instance_traffic || true
+    echo "$(( saved_in + delta_in + _XD_TOTAL_IN )) $(( saved_out + delta_out + _XD_TOTAL_OUT )) ${conns}"
 }
 
 # Get per-user stats from Prometheus
@@ -2552,11 +2672,12 @@ _load_all_cumulative_user_stats() {
     _m=$(_fetch_metrics 2>/dev/null) || true
 
     # Extract all per-user stats in a single awk pass
+    # Traffic of free hours that is not on the disk yet does not count either
+    local _free=false
+    ! _in_free_window || _free=true
     if [ -n "$_m" ]; then
-        local _li _lo _free=false
+        local _li _lo
         _batch_live_ok=true
-        # Traffic of free hours that is not on the disk yet does not count either
-        ! _in_free_window || _free=true
         while IFS='|' read -r _l _li _lo _lc; do
             _batch_live["$_l"]=$((_li + _lo))
             local si=${_snap_in["$_l"]:-0} so=${_snap_out["$_l"]:-0}
@@ -2602,6 +2723,17 @@ _load_all_cumulative_user_stats() {
             _batch_cum_out["$_l"]=${_saved_out["$_l"]:-0}
             _batch_cum_conns["$_l"]=0
         fi
+    done
+
+    # What the extra instances have counted and is not in the files yet
+    _read_instance_traffic || true
+    for _l in "${!_XC[@]}"; do
+        _batch_cum_conns["$_l"]=$(( ${_batch_cum_conns["$_l"]:-0} + ${_XC["$_l"]} ))
+    done
+    [ "$_free" = false ] || return 0
+    for _l in "${!_XD_IN[@]}"; do
+        _batch_cum_in["$_l"]=$(( ${_batch_cum_in["$_l"]:-0} + ${_XD_IN["$_l"]} ))
+        _batch_cum_out["$_l"]=$(( ${_batch_cum_out["$_l"]:-0} + ${_XD_OUT["$_l"]} ))
     done
 }
 
@@ -2705,16 +2837,19 @@ flush_traffic_to_disk() {
     local _metrics _have_metrics=false
     _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
     [ -n "$_metrics" ] && _have_metrics=true
+    _read_instance_traffic || true
     # Nothing new to add. The snapshots must stay as they are: with zeros in them, an
     # engine that only did not answer for a moment would have all its traffic added again.
-    if ! $_have_metrics; then
+    if ! $_have_metrics && [ "$_XS_CHANGED" != true ]; then
         exec 9>&-
         return 0
     fi
 
+    local cur_gin="$snap_gin" cur_gout="$snap_gout" in_happy="false" transport _i _o
+    local -A _live_in=() _live_out=() _known=()
+    ! _in_free_window || in_happy="true"
     if $_have_metrics; then
         # Global traffic delta
-        local cur_gin cur_gout
         cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         cur_gout=$(echo "$_metrics" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         cur_gin=${cur_gin:-0}; cur_gout=${cur_gout:-0}
@@ -2724,12 +2859,7 @@ flush_traffic_to_disk() {
         cum_in=$((cum_in + gd_in))
         cum_out=$((cum_out + gd_out))
 
-        # Per-user traffic delta
-        local in_happy="false"
-        ! _in_free_window || in_happy="true"
         # One pass over the metrics: an awk per user took seconds with 300 users
-        local transport _i _o
-        local -A _live_in=() _live_out=()
         while IFS='|' read -r label _i _o; do
             _live_in["$label"]="$_i"; _live_out["$label"]="$_o"
         done < <(printf '%s\n' "$_metrics" | awk '
@@ -2737,61 +2867,71 @@ flush_traffic_to_disk() {
             /^telemt_user_octets_from_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; i[u]+=$NF}}
             /^telemt_user_octets_to_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; o[u]+=$NF}}
             END {for(u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u]}')
-        while IFS='|' read -r label transport; do
-            [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
-            # Somebody who is off counts as long as the engine still knows the traffic
-            [ "$transport" != off ] || [ -n "${_live_in[$label]:-}" ] || continue
-            local ui uo
-            ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
-            [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
-            [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
-            local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
-            local di=$((ui - si)) doo=$((uo - so))
-            [ "$di" -lt 0 ] 2>/dev/null && di=$ui
-            [ "$doo" -lt 0 ] 2>/dev/null && doo=$uo
-            if [ "$in_happy" != "true" ]; then
-                _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
-                _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
-            fi
-            _fu_snap_in["$label"]=$ui
-            _fu_snap_out["$label"]=$uo
-        done < <(
-            if [ -f "$SECRETS_FILE" ]; then
-                awk -F'|' '$2 != "" {print $1 "|" ($4 == "true" ? "native" : "off")}' "$SECRETS_FILE"
-            fi
-            if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
-                list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
-            fi
-        )
     fi
 
-    # Write cumulative traffic
-    local _tmp
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    echo "${cum_in}|${cum_out}" > "$_tmp"
-    mv "$_tmp" "$_tf" 2>/dev/null || { rm -f "$_tmp"; exec 9>&-; return; }
+    # Per-user traffic delta
+    while IFS='|' read -r label transport; do
+        [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        _known["$label"]=1
+        $_have_metrics || continue
+        # Somebody who is off counts as long as the engine still knows the traffic
+        [ "$transport" != off ] || [ -n "${_live_in[$label]:-}" ] || continue
+        local ui uo
+        ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
+        [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
+        [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
+        local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
+        local di=$((ui - si)) doo=$((uo - so))
+        [ "$di" -lt 0 ] 2>/dev/null && di=$ui
+        [ "$doo" -lt 0 ] 2>/dev/null && doo=$uo
+        if [ "$in_happy" != "true" ]; then
+            _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
+            _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
+        fi
+        _fu_snap_in["$label"]=$ui
+        _fu_snap_out["$label"]=$uo
+    done < <(
+        if [ -f "$SECRETS_FILE" ]; then
+            awk -F'|' '$2 != "" {print $1 "|" ($4 == "true" ? "native" : "off")}' "$SECRETS_FILE"
+        fi
+        if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+            list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
+        fi
+    )
 
-    # Write per-user cumulative
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    for _l in "${!_fu_cum_in[@]}"; do
-        echo "${_l}|${_fu_cum_in[$_l]}|${_fu_cum_out[$_l]}" >> "$_tmp"
+    # The extra instances
+    cum_in=$((cum_in + _XD_TOTAL_IN)) cum_out=$((cum_out + _XD_TOTAL_OUT))
+    for label in "${!_XD_IN[@]}"; do
+        [ -n "${_known[$label]:-}" ] && [ "$in_happy" != true ] || continue
+        _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + ${_XD_IN["$label"]} ))
+        _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + ${_XD_OUT["$label"]} ))
     done
-    mv "$_tmp" "$_utf" 2>/dev/null || rm -f "$_tmp"
 
-    # Write per-user snapshot
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    for _l in "${!_fu_snap_in[@]}"; do
-        echo "${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}" >> "$_tmp"
-    done
-    mv "$_tmp" "$_snap" 2>/dev/null || rm -f "$_tmp"
-
-    # Write global snapshot
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    echo "${cur_gin}|${cur_gout}" > "$_tmp"
-    mv "$_tmp" "${_stats_dir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    # Totals and snapshots change together or not at all: one without the other would lose
+    # traffic or count it twice.
+    local _users="" _snaps=""
+    for _l in "${!_fu_cum_in[@]}"; do _users+="${_l}|${_fu_cum_in[$_l]}|${_fu_cum_out[$_l]}"$'\n'; done
+    for _l in "${!_fu_snap_in[@]}"; do _snaps+="${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}"$'\n'; done
     # The files now include every reset before this flush, so one entry is enough
-    echo "flush" > "${_stats_dir}/.traffic_reset_pending"
+    local -a _files=("${_stats_dir}/.traffic_reset_pending" $'flush\n'
+        "$_tf" "${cum_in}|${cum_out}"$'\n' "$_utf" "$_users" "$_snap" "$_snaps"
+        "${_stats_dir}/global_traffic_snapshot" "${cur_gin}|${cur_gout}"$'\n')
+    if [ "$_XS_CHANGED" = true ]; then
+        _instance_snapshot_text
+        _files+=("${_stats_dir}/instance_traffic_snapshot" "$_XS_TEXT")
+    fi
+    if ! _replace_files_checked "${_files[@]}"; then
+        echo "mtproxymax: could not write the traffic counters (is the disk full?), kept the old ones" >&2
+        exec 9>&-
+        return 1
+    fi
     exec 9>&-  # Release lock
+}
+
+# Before something that needs all counters on the disk. Without extra instances the
+# callers handle the primary engine themselves.
+_flush_instance_traffic() {
+    [ ! -s "$INSTANCES_FILE" ] || flush_traffic_to_disk 2>/dev/null || true
 }
 
 # ── Who is turned off, and why ──
@@ -3139,6 +3279,8 @@ _move_user_data() {
     local -a _files=()
     [ -n "$_map" ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null || true
+    # Later the traffic of an extra port could count for another user of the same name
+    _flush_instance_traffic
     _metrics=$(_fetch_metrics 2>/dev/null) || _metrics=""
     # The engine keeps counting under a name it has seen; what it counted so far is not
     # traffic of the user that has this name now.
@@ -3968,9 +4110,12 @@ secret_reenable() {
 _reset_users_traffic() {
     local _ut="${STATS_DIR}/user_traffic" _snap="${STATS_DIR}/user_traffic_snapshot"
     local _qa="${STATS_DIR}/.quota_alerts_sent" _pending="${STATS_DIR}/.traffic_reset_pending"
-    local _metrics _base _f _tmp _names
+    local _metrics _base _f _text _names
+    local -a _files=()
     [ "$#" -gt 0 ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null
+    # What the extra instances counted so far belongs to the time before the reset
+    _flush_instance_traffic
     if ! _metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_metrics" ]; then
         log_error "Cannot reset traffic: live metrics are unavailable."
         return 1
@@ -3993,15 +4138,20 @@ _reset_users_traffic() {
         /^telemt_user_octets_from_client_total\{/ { i[user($0)] += $NF }
         /^telemt_user_octets_to_client_total\{/ { o[user($0)] += $NF }
         END { for (k = 1; k <= n; k++) printf "%s|%.0f|%.0f\n", order[k], i[order[k]], o[order[k]] }')
-    for _f in "$_ut" "$_qa" "$_snap"; do
-        [ -f "$_f" ] || continue
-        _tmp=$(_mktemp "$STATS_DIR") || continue
-        awk -F'|' 'NR == FNR { mine[$1] = 1; next } !($1 in mine)' - "$_f" > "$_tmp" <<< "$_names" &&
-            mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+    _names=$(printf '%s|\n' "$@")
+    _text=$(cat "$_pending" 2>/dev/null || true)
+    _files=("$_pending" "${_text}${_text:+$'\n'}$(printf '%s\n' "$_base" | sed 's/^/user|/')"$'\n')
+    for _f in "$_ut" "$_qa"; do
+        [ -f "$_f" ] && _text=$(_rename_rows "$_names" < "$_f") || continue
+        _files+=("$_f" "${_text}${_text:+$'\n'}")
     done
-    printf '%s\n' "$_base" >> "$_snap"
-    printf '%s\n' "$_base" | sed 's/^/user|/' >> "$_pending"
-    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    _text=$(_rename_rows "$_names" 2>/dev/null < "$_snap" || true)
+    _files+=("$_snap" "${_text}${_text:+$'\n'}${_base}"$'\n')
+    if ! _replace_files_checked "${_files[@]}"; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     exec 9>&-
 }
 
@@ -4036,6 +4186,7 @@ secret_reset_traffic() {
     local _pending="${STATS_DIR}/.traffic_reset_pending"
     mkdir -p "${STATS_DIR}" 2>/dev/null
 
+    _flush_instance_traffic
     # A reset needs a live baseline. Without it the engine's lifetime
     # Prometheus counters would appear as newly consumed traffic immediately.
     local _reset_metrics
@@ -4054,10 +4205,9 @@ secret_reset_traffic() {
         return 1
     fi
 
-    : > "$_ut" 2>/dev/null || true
-    : > "$_qa" 2>/dev/null || true
-    # Update snapshot with current live Prometheus values so delta becomes 0 right now
-    echo "$_reset_metrics" | awk '
+    # The snapshot gets the live values, so what the engine counted so far is over
+    local _live _marks
+    _live=$(echo "$_reset_metrics" | awk '
         function get_user(s,   p,q) {
             p = index(s, "user=\"")
             if (!p) return ""
@@ -4072,9 +4222,14 @@ secret_reset_traffic() {
                 printf "%s|%.0f|%.0f\n", u, in_oct[u], out_oct[u]
             }
         }
-    ' > "$_snap" 2>/dev/null || : > "$_snap"
-    printf 'users-all\n' >> "$_pending"
-    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    ')
+    _marks=$(cat "$_pending" 2>/dev/null || true)
+    if ! _replace_files_checked "$_pending" "${_marks}${_marks:+$'\n'}users-all"$'\n' \
+        "$_ut" "" "$_qa" "" "$_snap" "${_live}${_live:+$'\n'}"; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     log_success "Traffic counters reset for all users"
     audit_log "secret reset-traffic all"
 
@@ -4391,7 +4546,7 @@ secret_import() {
 # Show live active connections per user
 show_connections() {
     local m
-    if ! m=$(_fetch_metrics 2>/dev/null); then
+    if ! m=$(_fetch_all_metrics 2>/dev/null); then
         log_error "Metrics endpoint unavailable — is the proxy running?"
         return 1
     fi
@@ -4531,7 +4686,7 @@ secret_extend() {
 # Compact per-user stats
 secret_stats() {
     local m
-    m=$(_fetch_metrics 2>/dev/null) || true
+    m=$(_fetch_all_metrics 2>/dev/null) || true
 
     # Parse live metrics in one awk pass
     local parsed=""
@@ -5148,7 +5303,7 @@ secret_archive_list() {
 secret_top() {
     local field="${1:-traffic}" count="${2:-5}"
     [[ "$count" =~ ^[1-9][0-9]*$ ]] || count=5
-    local m; m=$(_fetch_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
+    local m; m=$(_fetch_all_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
 
     local parsed
     parsed=$(echo "$m" | awk '
@@ -9372,6 +9527,7 @@ run_traffic_reset_global() {
     cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
     
     log_info "Resetting cumulative counters..."
+    _flush_instance_traffic
     exec 9>"${_stats_dir}/.traffic.lock"
     if ! _lock_fd 9; then
         log_error "Could not acquire traffic lock. Daemon may be busy."
@@ -9379,20 +9535,16 @@ run_traffic_reset_global() {
         return 1
     fi
     
-    local _tmp
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
-    echo "0|0" > "$_tmp"
-    chmod 600 "$_tmp"
-    mv "$_tmp" "${_stats_dir}/cumulative_traffic"
-
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
-    echo "${cur_in}|${cur_out}" > "$_tmp"
-    chmod 600 "$_tmp"
-    mv "$_tmp" "${_stats_dir}/global_traffic_snapshot"
-
-    printf 'global|%s|%s\n' "$cur_in" "$cur_out" >> "${_stats_dir}/.traffic_reset_pending"
-    chmod 600 "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true
-    
+    local _marks
+    _marks=$(cat "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true)
+    if ! _replace_files_checked \
+        "${_stats_dir}/.traffic_reset_pending" "${_marks}${_marks:+$'\n'}global|${cur_in}|${cur_out}"$'\n' \
+        "${_stats_dir}/cumulative_traffic" $'0|0\n' \
+        "${_stats_dir}/global_traffic_snapshot" "${cur_in}|${cur_out}"$'\n'; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     exec 9>&-
     
     audit_log "Global traffic reset to 0 (baseline: ${cur_in}|${cur_out})"
@@ -12922,6 +13074,7 @@ _stop_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
     load_instances 2>/dev/null
     local i
+    _flush_instance_traffic
     for i in "${!INSTANCE_PORTS[@]}"; do
         docker update --restart=no "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
         docker stop --timeout 10 "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
@@ -12993,6 +13146,10 @@ _launch_instance_container() {
         --log-opt max-file=3
         -v "${CONFIG_DIR}:/etc/telemt:ro"
     )
+    if _instance_container_running "$_cname"; then _flush_instance_traffic; fi
+    # With this file, everything that a new container counts is new traffic
+    [ -e "${STATS_DIR}/instance_traffic_snapshot" ] ||
+        { mkdir -p "$STATS_DIR" && : > "${STATS_DIR}/instance_traffic_snapshot"; } 2>/dev/null || true
     docker rm -f "$_cname" &>/dev/null || true
     _out=$(docker run -d "${_args[@]}" "$(get_docker_image)" "/etc/telemt/config-${_port}.toml" 2>&1) && return 0
     docker rm -f "$_cname" &>/dev/null || true
@@ -17210,6 +17367,9 @@ VERSION="${VERSION}"
 TELEGRAM_HDR
     # Free traffic hours must mean the same here and in the manager
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
+    # So must the traffic of the extra instances, and a write must work completely or not at all
+    declare -f _write_file_checked _replace_files_checked _instance_metrics \
+        _read_instance_traffic _instance_snapshot_text >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -17746,7 +17906,7 @@ is_running() {
 get_stats() {
     local m=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null)
     [ -z "$m" ] && echo "0 0 0" && return
-    echo "$m" | awk '
+    { echo "$m"; _instance_metrics; } | awk '
         /^telemt_user_octets_from_client_total\{/ {i+=$NF}
         /^telemt_user_octets_to_client_total\{/   {o+=$NF}
         /^telemt_user_connections_current\{/ {c+=$NF}
@@ -17795,6 +17955,9 @@ _cum_out=0
 declare -A _prev_user_in _prev_user_out _cum_user_in _cum_user_out
 # Everything seen since this service started, free hours included (for connection.log)
 declare -A _seen_user_in _seen_user_out
+# See _read_instance_traffic. _XS_UNSAVED: the copy in memory is newer than the file.
+declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
+_XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
 
 apply_pending_traffic_resets() {
     local _pending="${INSTALL_DIR}/relay_stats/.traffic_reset_pending"
@@ -17846,6 +18009,7 @@ apply_pending_traffic_resets() {
 load_traffic() {
     # A user that was renamed or removed must not come back from memory
     _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
+    _XS_UNSAVED=false
     if [ -f "$TRAFFIC_FILE" ]; then
         IFS='|' read -r _cum_in _cum_out < "$TRAFFIC_FILE"
     fi
@@ -17923,31 +18087,29 @@ _lock_fd() {
     done
 }
 
+# Returns 1, with the old files and the counters in memory untouched, when the disk is full
 _save_traffic_locked() {
-    local _tdir="${INSTALL_DIR}/relay_stats"
-    local _tmp
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
-    echo "${_cum_in}|${_cum_out}" > "$_tmp"
-    mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; return 1; }
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
+    local _tdir="${INSTALL_DIR}/relay_stats" _ul _users="" _snaps=""
+    local -a _files=()
     for _ul in "${!_cum_user_in[@]}"; do
-        echo "${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}" >> "$_tmp"
+        _users+="${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}"$'\n'
     done
-    mv "$_tmp" "$USER_TRAFFIC_FILE" 2>/dev/null || rm -f "$_tmp"
     # Save raw Prometheus snapshot so secret list can compute deltas
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
     for _ul in "${!_prev_user_in[@]}"; do
-        echo "${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}" >> "$_tmp"
+        _snaps+="${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}"$'\n'
     done
-    mv "$_tmp" "${_tdir}/user_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    # Save global Prometheus snapshot
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
-    echo "${_prev_total_in}|${_prev_total_out}" > "$_tmp"
-    mv "$_tmp" "${_tdir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    _files=("$TRAFFIC_FILE" "${_cum_in}|${_cum_out}"$'\n' "$USER_TRAFFIC_FILE" "$_users"
+        "${_tdir}/user_traffic_snapshot" "$_snaps"
+        "${_tdir}/global_traffic_snapshot" "${_prev_total_in}|${_prev_total_out}"$'\n')
+    if [ "$_XS_UNSAVED" = true ]; then
+        _instance_snapshot_text
+        _files+=("${_tdir}/instance_traffic_snapshot" "$_XS_TEXT")
+    fi
+    if ! _replace_files_checked "${_files[@]}"; then
+        echo "mtproxymax: could not write the traffic counters (is the disk full?), trying again later" >&2
+        return 1
+    fi
+    _XS_UNSAVED=false
 }
 
 save_traffic() {
@@ -17964,7 +18126,7 @@ save_traffic() {
         return 1
     fi
     apply_pending_traffic_resets
-    _save_traffic_locked || { exec 9>&-; return; }
+    _save_traffic_locked || { exec 9>&-; return 1; }
     exec 9>&-  # Release lock
 }
 
@@ -18034,7 +18196,12 @@ update_traffic() {
         /^telemt_uptime_seconds /             { u=$NF }
         END { printf "%.0f %.0f", c+0, u+0 }')
     read -r _conns _up <<< "$_extra"
+    _read_instance_traffic || true
+    [ "$_XS_CHANGED" = false ] || _XS_UNSAVED=true
+    _cum_in=$((_cum_in + _XD_TOTAL_IN)) _cum_out=$((_cum_out + _XD_TOTAL_OUT))
+    _bucket_in=$((_bucket_in + _XD_TOTAL_IN)) _bucket_out=$((_bucket_out + _XD_TOTAL_OUT))
     _bucket_conns="${_conns:-0}"
+    for _pu in "${!_XC[@]}"; do _bucket_conns=$((_bucket_conns + ${_XC["$_pu"]})); done
     if [ "${_prev_uptime:-0}" -gt 0 ] 2>/dev/null && [ "${_up:-0}" -gt 0 ] 2>/dev/null && \
        [ "${_up:-0}" -lt "${_prev_uptime:-0}" ] 2>/dev/null; then
         _bucket_marker="R"
@@ -18055,9 +18222,11 @@ update_traffic() {
     fi
     _tg_refresh_web_users
     local transport first_web_sample free=false
+    local -A _known=()
     ! _in_free_window || free=true
     while IFS='|' read -r label transport; do
         [ -n "$label" ] || continue
+        _known["$label"]=1
         first_web_sample=false
         # Somebody who is off counts as long as the engine still knows the traffic
         [ "$transport" != off ] || [ -n "${_parsed_ui[$label]+present}" ] || continue
@@ -18097,6 +18266,19 @@ update_traffic() {
             [ -z "$label" ] || printf '%s|web\n' "$label"
         done <<< "$_web_users_cache"
     )
+    # The extra instances
+    for label in "${!_XD_IN[@]}"; do
+        [ -n "${_known[$label]:-}" ] || continue
+        du="${_XD_IN["$label"]}" dou="${_XD_OUT["$label"]}"
+        if [ "$free" = false ]; then
+            _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
+            _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
+        fi
+        _seen_user_in["$label"]=$(( ${_seen_user_in["$label"]:-0} + du ))
+        _seen_user_out["$label"]=$(( ${_seen_user_out["$label"]:-0} + dou ))
+        _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
+        _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
+    done
 
     _save_traffic_locked || true
     exec 9>&-
@@ -18666,7 +18848,7 @@ _process_cmd() {
             if [ -n "$_sec_metrics" ]; then
                 while IFS='|' read -r _pu _pc; do
                     [ -n "$_pu" ] && _parsed_uc["$_pu"]=${_pc:-0}
-                done < <(echo "$_sec_metrics" | awk '
+                done < <({ echo "$_sec_metrics"; _instance_metrics; } | awk '
                     function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
                     /^telemt_user_connections_current\{/ { u=lbl($0,"user"); if(u) uc[u]+=$NF }
                     END { for(u in uc) printf "%s|%d\n",u,uc[u]+0 }
@@ -21296,8 +21478,11 @@ history_prune() {
         tmp=$(mktemp "$HISTORY_DIR/.prune.XXXXXX" 2>/dev/null)
         if [ -n "$tmp" ]; then
             chmod 600 "$tmp" 2>/dev/null
-            awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp" 2>/dev/null
-            mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+            # awk counts what it wrote: with a full disk the file is shorter than that
+            [ "$(LC_ALL=C awk -F'|' -v c="$cutoff" -v out="$tmp" '
+                    $1 + 0 >= c { print > out; n += length($0) + 1 } END { printf "%d", n }' "$f" 2>/dev/null)" = \
+                "$(($(wc -c < "$tmp")))" ] &&
+                mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
         fi
         exec 8>&-
     done
@@ -23590,6 +23775,7 @@ instance_add() {
     apply_firewall_rules geoblock_reapply_all || true
     apply_firewall_rules maintenance_reapply || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
+    log_info "Traffic on this port counts towards quotas and pools. Connection and IP limits apply to each port separately."
 }
 
 instance_remove() {
@@ -23603,6 +23789,7 @@ instance_remove() {
 
     # Stop and remove container
     local cname="mtproxymax-${port}"
+    _flush_instance_traffic
     docker stop "$cname" &>/dev/null || true
     docker rm -f "$cname" &>/dev/null || true
 
@@ -23886,7 +24073,7 @@ show_cli_help() {
     echo -e "    ${GREEN}migrate export${NC} [file]   Export all state to a tarball"
     echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball (backs up first)"
     echo -e "    ${GREEN}changelog${NC}               Show release notes since installed version"
-    echo -e "    ${GREEN}instance${NC} [list|add <port> [label]|remove <port>]  Extra ports with the same users"
+    echo -e "    ${GREEN}instance${NC} [list|add <port> [label]|remove <port>]  Extra ports with the same users; their traffic counts towards quotas"
     echo -e "    ${GREEN}backup${NC}                  Create a backup"
     echo -e "    ${GREEN}backup restore-encrypted${NC} <file>  Restore an encrypted backup"
     echo -e "    ${GREEN}backups${NC}                 List backups"

@@ -124,6 +124,9 @@ assert_eq "generated daemon captured" "yes" \
 DAEMON_PRELUDE="$TEST_TMPDIR/daemon_prelude.sh"
 awk '/^# Main loop/ || /^trap /{exit} {print}' "$DAEMON_FULL" >"$DAEMON_PRELUDE"
 
+# The service gets these two from the manager through declare -f, outside the heredoc
+declare -f _write_file_checked _replace_files_checked >>"$DAEMON_PRELUDE"
+
 assert_eq "daemon defines _lock_fd" "yes" \
     "$(grep -qE '^_lock_fd\(\)' "$DAEMON_FULL" && echo yes || echo no)"
 assert_eq "daemon defines _flock_supports_wait" "yes" \

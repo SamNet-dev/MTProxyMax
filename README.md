@@ -439,7 +439,9 @@ Each user gets their own **secret key** with a human-readable label:
 
 ### 🔒 Per-User Access Control
 
-Connections, IPs and expiry dates are enforced by the engine. In the default `manager` mode, data quotas are checked by the MTProxyMax background service about every 5 minutes, so a fast user can pass the quota by what fits into that time. `mtproxymax quota-mode engine` lets the engine itself stop the user.
+Connections, IPs and expiry dates are enforced by the engine. In the default `manager` mode, data quotas are checked by the MTProxyMax background service about every 5 minutes, so a fast user can pass the quota by what fits into that time. `mtproxymax quota-mode engine` lets the engine itself stop the user on the main port.
+
+Traffic on extra ports (`mtproxymax instance add <port>`) counts towards the same quotas and pools. In both quota modes the 5-minute check stops users there. Connection and IP limits apply to each port separately.
 
 A user who was stopped by a quota, a shared pool or the expiry date comes back by itself when that is over: monthly reset, higher quota, extension or voucher. A user that you turn off yourself stays off until you enable them. `mtproxymax secret info <label>` shows the reason.
 
@@ -1875,7 +1877,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - **Scripts:** `--help` never runs a command, and many commands that returned 0 after a failure now return 1. Download and upload were swapped in most views and are correct now; JSON fields are unchanged.
 - **Security hardening:** Access to the engine's internal interface, bot roles and bot setup, webhook content, portal, encrypted `evacuate` archives, and `clone-link` (leaves passwords out unless you add `--with-passwords`). If the PROXY protocol is on, open the Settings menu and set the addresses of your load balancer as trusted.
 - **Users, quotas & vouchers:**
-  - Commands that run at the same time, a full disk or an invalid limit no longer lose users or settings.
+  - Commands that run at the same time, a full disk or an invalid limit no longer lose users, settings, tags, pools, vouchers or traffic counters.
   - A voucher renewal adds the days to the days left and keeps unused quota and the larger device limits, as long as the account has not expired. `voucher revoke` works only on unused codes.
   - Happy hours, weekend pass and holidays now really do not count. The holiday bonus is free traffic on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec, not extra gigabytes.
   - Engine quota mode remembers usage after a restart. `pool remove <pool> <user>` removes one member. Templates take an expiry in days, and `import` reports invalid rows.
@@ -1885,7 +1887,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server.
   - Uninstall also removes its firewall rules and kernel settings. The installer accepts AlmaLinux, Oracle Linux and Raspbian.
 - **Firewall, network & tuning:**
-  - Extra port instances start again. Bans, geo-blocking, shields and speed limits come back after a reboot, follow port changes and cover all proxy ports.
+  - Extra port instances start again, and their traffic now counts towards quotas, pools and reports. Bans, geo-blocking, shields and speed limits come back after a reboot, follow port changes and cover all proxy ports.
   - `port-pool` and `port-hop` refuse SSH ports and ports in use. `speed-limit` works per port or for all proxy ports together, and leaves foreign traffic shaping alone.
   - `failover` switches to another upstream after 3 failed checks (about 10 to 15 minutes). `auto-sni apply` keeps your old domains valid. `lockdown off` and `cover-shield off` bring back the earlier settings.
   - Boosters survive a reboot, and `off` restores the previous kernel values. `tune` checks values against the engine's ranges; parameters that the engine never knew are gone.
