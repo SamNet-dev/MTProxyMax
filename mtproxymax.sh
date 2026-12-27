@@ -631,13 +631,17 @@ check_root() {
 # Detect OS
 detect_os() {
     if [ -f /etc/os-release ]; then
+        local ID="" ID_LIKE="" VERSION _like
         . /etc/os-release
-        case "$ID" in
-            ubuntu|debian|pop|linuxmint|kali) echo "debian" ;;
-            centos|rhel|fedora|rocky|alma|oracle) echo "rhel" ;;
-            alpine) echo "alpine" ;;
-            *) echo "unknown" ;;
-        esac
+        # The distribution itself first, then the ones it says it is derived from
+        for _like in $ID $ID_LIKE; do
+            case "$_like" in
+                ubuntu|debian|raspbian|pop|linuxmint|kali) echo "debian"; return 0 ;;
+                centos|rhel|fedora|rocky|almalinux|alma|ol|oracle) echo "rhel"; return 0 ;;
+                alpine) echo "alpine"; return 0 ;;
+            esac
+        done
+        echo "unknown"
     elif [ -f /etc/debian_version ]; then
         echo "debian"
     elif [ -f /etc/redhat-release ]; then
@@ -788,13 +792,14 @@ declare -A _VALID_EXPIRIES=()
 validate_domain() {
     local d="$1"
     [ -z "$d" ] && return 1
-    local part
+    local part parts label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
     IFS=',' read -ra parts <<< "$d"
+    [ "${#parts[@]}" -gt 0 ] || return 1
     for part in "${parts[@]}"; do
-        part="${part// /}"
-        if ! [[ "$part" =~ ^[a-zA-Z0-9.-]+$ ]] || ! [[ "$part" =~ \. ]]; then
-            return 1
-        fi
+        # Spaces are fine around a comma, not inside a name
+        part="${part#"${part%%[! ]*}"}"
+        part="${part%"${part##*[! ]}"}"
+        [ "${#part}" -le 253 ] && [[ "$part" =~ ^${label}(\.${label})+$ ]] || return 1
     done
     return 0
 }
@@ -1571,7 +1576,8 @@ install_docker() {
         rhel)
             # Determine Docker repo URL: Fedora has its own repo, others use CentOS
             local _distro_id _repo_url="https://download.docker.com/linux/centos/docker-ce.repo"
-            [ -f /etc/os-release ] && . /etc/os-release && _distro_id="$ID"
+            # In a subshell: the file also sets VERSION, which is this script's own version
+            [ -f /etc/os-release ] && _distro_id=$(. /etc/os-release && echo "$ID")
             [ "$_distro_id" = "fedora" ] && _repo_url="https://download.docker.com/linux/fedora/docker-ce.repo"
 
             if command -v dnf &>/dev/null; then
@@ -9246,7 +9252,10 @@ run_heal() {
     sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
 
     log_info "Expanding Netfilter conntrack table headroom..."
-    if [ -f /proc/sys/net/netfilter/nf_conntrack_max ]; then
+    local ct_max
+    ct_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null) || ct_max=""
+    # Only ever raise it: a busy server can have a higher limit already
+    if [[ "$ct_max" =~ ^[0-9]+$ ]] && [ "$ct_max" -lt 262144 ]; then
         sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
     fi
 
@@ -9275,7 +9284,9 @@ run_heal() {
         # Transient Docker daemon hiccups (e.g. right after drop_caches) can cause a probe
         # to miss. Verify with a second probe after a brief pause before declaring it down.
         sleep 1
-        if ! is_proxy_running; then
+        if [ -f /tmp/.mtproxymax_stopped ]; then
+            log_info "The proxy was stopped on purpose and stays off. To start it: mtproxymax start"
+        elif ! is_proxy_running; then
             log_warn "Proxy container is not running — attempting recovery start..."
             start_proxy_container 2>/dev/null || true
         fi
@@ -9289,8 +9300,14 @@ run_auto_heal() {
         on|enable)
             check_root
             AUTO_HEAL_ENABLED="true"
-            save_settings
-            log_success "Background RAM & Socket Auto-Healer enabled (runs via periodic maintenance sweep)."
+            save_settings || return 1
+            # The background service runs the sweep; without it nothing would ever heal
+            if telegram_service_running || ensure_background_service; then
+                log_success "Background RAM & Socket Auto-Healer enabled (runs every 5 minutes)."
+            else
+                log_warn "Auto-heal is switched on, but the background service that runs it is not running."
+                log_info "Run 'mtproxymax sweep' from cron every 5 minutes, or 'mtproxymax heal' by hand."
+            fi
             ;;
         off|disable)
             check_root
@@ -9301,7 +9318,11 @@ run_auto_heal() {
         status|"")
             echo -e "\n  🏥 ${BOLD}Emergency RAM & Socket Auto-Healer:${NC}"
             if [ "${AUTO_HEAL_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:    ${GREEN}ENABLED${NC}"
+                if telegram_service_running; then
+                    echo -e "     Status:    ${GREEN}ENABLED${NC} (every 5 minutes)"
+                else
+                    echo -e "     Status:    ${YELLOW}ENABLED, but the background service is not running${NC}"
+                fi
             else
                 echo -e "     Status:    ${YELLOW}DISABLED${NC}"
             fi
@@ -11779,7 +11800,8 @@ geoblock_remove_all() {
 
     # Destroy all mtpmax_ ipsets
     if command -v ipset &>/dev/null; then
-        ipset list -n 2>/dev/null | grep "^${GEOBLOCK_IPSET_PREFIX}" | \
+        # No match is the normal case and must not end the caller (errexit, pipefail)
+        { ipset list -n 2>/dev/null | grep "^${GEOBLOCK_IPSET_PREFIX}" || true; } | \
             while IFS= read -r setname; do
                 ipset destroy "$setname" 2>/dev/null || true
             done
