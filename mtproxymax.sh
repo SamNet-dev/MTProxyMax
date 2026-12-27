@@ -11676,15 +11676,41 @@ geoblock_reapply_all() {
     fi
 }
 
+# Delete every iptables and ip6tables rule, in every table and for any port, whose whole
+# comment matches the extended regex $1, e.g. 'mtproxymax_(shield|mss)'. The rules go back
+# to iptables-restore as iptables-save printed them, so nothing is quoted or evaluated
+# here. Returns 0 also when nothing matches, 1 when a matching rule is still there.
+_ipt_delete_by_comment() {
+    local _tool _try _rules _rc=0
+    for _tool in iptables ip6tables; do
+        command -v "${_tool}-save" >/dev/null 2>&1 && command -v "${_tool}-restore" >/dev/null 2>&1 || continue
+        # Another program can change a table between the two commands, so read it again
+        for _try in 1 2 3 4; do
+            _rules=$("${_tool}-save" 2>/dev/null | _IPT_COMMENT="^(${1})\$" awk '
+                /^\*/ { table = $0; open = 0; next }
+                /^-A / {
+                    at = index($0, " --comment ")
+                    if (!at) next
+                    text = substr($0, at + 11)
+                    if (substr(text, 1, 1) == "\"") { text = substr(text, 2); sub(/".*/, "", text) }
+                    else sub(/ .*/, "", text)
+                    if (text !~ ENVIRON["_IPT_COMMENT"]) next
+                    if (!open) { print table; open = 1 }
+                    print "-D " substr($0, 4)
+                }
+                /^COMMIT/ && open { print; open = 0 }') || _rules=""
+            [ -n "$_rules" ] || break
+            [ "$_try" -lt 4 ] || { _rc=1; break; }
+            printf '%s\n' "$_rules" | "${_tool}-restore" --noflush 2>/dev/null || sleep 1
+        done
+    done
+    return "$_rc"
+}
+
 # Remove ALL mtproxymax geoblock rules (called on uninstall)
 geoblock_remove_all() {
     # Remove all tagged iptables rules (both geoblock and geoblock-default)
-    if command -v iptables &>/dev/null; then
-        iptables-save 2>/dev/null | grep -E -- "--comment ${GEOBLOCK_COMMENT}(-default)?" | \
-            sed 's/^-A/-D/' | while IFS= read -r rule; do
-                eval "iptables $rule 2>/dev/null" || true
-            done
-    fi
+    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}(-default)?" || log_warn "Some geo-blocking rules could not be removed"
 
     # Destroy all mtpmax_ ipsets
     if command -v ipset &>/dev/null; then
@@ -11832,6 +11858,13 @@ health_check() {
         echo -e "  Metrics:     $(draw_status running 'Responding')"
     else
         echo -e "  Metrics:     $(draw_status stopped 'Not available')"
+    fi
+
+    # Quotas, expiry dates, traffic counting and periodic tasks
+    if telegram_service_running; then
+        echo -e "  Background:  $(draw_status running 'Running')"
+    else
+        echo -e "  Background:  $(draw_status stopped 'Stopped (quotas and expiry are not enforced)')"
     fi
 
     # Telegram bot
@@ -11989,18 +12022,20 @@ self_update() {
         return 1
     fi
 
-    # Always regenerate and restart Telegram bot service to apply latest daemon code
-    if [ "${TELEGRAM_ENABLED:-}" = "true" ]; then
-        telegram_generate_service_script
-        if telegram_restart_service; then
-            log_success "Telegram bot service restarted"
+    # This process still runs the old code, so the new script finishes the update
+    if [ "$_script_updated" = true ]; then
+        "${INSTALL_DIR}/mtproxymax" post-update </dev/null >/dev/null 2>&1 || true
+        if telegram_service_running; then
+            log_success "Background service updated"
         else
-            log_warn "Telegram bot service is not installed — run: mtproxymax telegram setup"
+            log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
         fi
+    elif ensure_background_service; then
+        log_success "Background service restarted"
     fi
 
     # Always regenerate and restart Replication sync service if active
-    if [ "${REPLICATION_ENABLED:-}" = "true" ]; then
+    if [ "$_script_updated" != true ] && [ "${REPLICATION_ENABLED:-}" = "true" ]; then
         replication_generate_sync_script
         if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/mtproxymax-sync.service ]; then
             log_info "Restarting replication sync service..."
@@ -14460,7 +14495,8 @@ telegram_setup_wizard() {
 }
 
 telegram_generate_service_script() {
-    local script_path="${INSTALL_DIR}/mtproxymax-telegram.sh"
+    # Written next to it and moved: a running daemon may still read the old file
+    local script_path="${INSTALL_DIR}/mtproxymax-telegram.sh.new"
 
     cat > "$script_path" << TELEGRAM_HDR
 #!/bin/bash
@@ -14518,16 +14554,14 @@ format_duration() {
 }
 
 is_proxy_running() {
+    # Docker also calls a container that keeps crashing "running"
     local _state
-    _state=$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)
-    if [ "$_state" = "true" ]; then
-        return 0
-    elif [ "$_state" = "false" ]; then
-        return 1
+    _state=$(docker inspect -f '{{.State.Status}}' mtproxymax 2>/dev/null)
+    if [ -z "$_state" ]; then
+        sleep 0.5 2>/dev/null || sleep 1
+        _state=$(docker inspect -f '{{.State.Status}}' mtproxymax 2>/dev/null)
     fi
-    sleep 0.5 2>/dev/null || sleep 1
-    _state=$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)
-    [ "$_state" = "true" ]
+    [ "$_state" = "running" ]
 }
 
 get_container_uptime() {
@@ -15819,9 +15853,7 @@ _process_cmd() {
         /mp_restart|/mp_restart@*)
             [ "$role" != "superadmin" ] && { tg_send "⛔ Permission denied: superadmin required."; return; }
             tg_send "🔄 Restarting proxy..."
-            "${INSTALL_DIR}/mtproxymax" restart &>/dev/null
-            sleep 3
-            if is_running; then
+            if "${INSTALL_DIR}/mtproxymax" restart &>/dev/null; then
                 tg_send "✅ Proxy restarted successfully"
             else
                 tg_send "❌ Proxy failed to restart"
@@ -18409,7 +18441,7 @@ load_traffic
 # Register the client-side "/" command menu via the manager, which owns the
 # command tables. Best-effort and backgrounded so a Telegram outage can never
 # delay or break the poll loop.
-"${INSTALL_DIR}/mtproxymax" telegram sync-commands &>/dev/null &
+[ "${TELEGRAM_ENABLED:-false}" = "true" ] && "${INSTALL_DIR}/mtproxymax" telegram sync-commands &>/dev/null &
 
 _last_report=0
 _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
@@ -18545,9 +18577,8 @@ while true; do
         _last_health=$_now
         if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] && ! is_running && [ ! -f /tmp/.mtproxymax_stopped ]; then
             tg_send "🔴 *Alert*: Proxy is down! Attempting auto-restart..."
-            "${INSTALL_DIR}/mtproxymax" start &>/dev/null
-            sleep 5
-            if is_running; then
+            # start returns only when the port is open, or with an error
+            if "${INSTALL_DIR}/mtproxymax" start &>/dev/null; then
                 tg_send "✅ Proxy auto-recovered"
             else
                 tg_send "❌ Auto-recovery failed — manual intervention needed"
@@ -18567,7 +18598,12 @@ while true; do
 done
 TELEGRAM_SCRIPT
 
-    chmod +x "$script_path"
+    if [ "$(tail -n 1 "$script_path" 2>/dev/null)" != done ] || ! chmod +x "$script_path" ||
+       ! mv "$script_path" "${script_path%.new}"; then
+        rm -f "$script_path"
+        log_error "Could not write ${script_path%.new} (is the disk full?)"
+        return 1
+    fi
 }
 
 # Stop the Telegram bot service on whichever init system is present
@@ -18621,8 +18657,20 @@ telegram_service_running() {
     esac
 }
 
+# Quotas, expiry dates, traffic counting and the periodic tasks run in the same service as
+# the bot, so every install needs it, with Telegram off too (the service then never
+# contacts Telegram). Installs, enables and (re)starts it without output. Returns 1 when
+# it is not running, e.g. without systemd and OpenRC. --detached: see setup_telegram_service
+ensure_background_service() {
+    setup_telegram_service "$@" >/dev/null 2>&1
+}
+
+# --detached: ask the init system for the restart and do not wait, for callers that the
+# restart may stop because the service itself started them
 setup_telegram_service() {
-    telegram_generate_service_script
+    local _detached=false
+    [ "${1:-}" != "--detached" ] || _detached=true
+    telegram_generate_service_script || return 1
 
     local init_system
     init_system=$(detect_init_system)
@@ -18649,7 +18697,9 @@ SERVICE_EOF
 
         systemctl daemon-reload
         systemctl enable mtproxymax-telegram.service 2>/dev/null
-        if systemctl restart mtproxymax-telegram.service 2>/dev/null; then
+        if [ "$_detached" = true ]; then
+            systemctl restart --no-block mtproxymax-telegram.service 2>/dev/null || return 1
+        elif systemctl restart mtproxymax-telegram.service 2>/dev/null; then
             log_success "Telegram bot service started (systemd)"
         else
             log_warn "Telegram bot service failed to start — check: journalctl -u mtproxymax-telegram.service"
@@ -18712,7 +18762,9 @@ OPENRC_EOF
         if ! openrc_enable_service mtproxymax-telegram default; then
             log_warn "Could not enable the bot service for boot — run: rc-update add mtproxymax-telegram default"
         fi
-        if rc-service mtproxymax-telegram restart 2>/dev/null; then
+        if [ "$_detached" = true ]; then
+            setsid rc-service mtproxymax-telegram restart </dev/null >/dev/null 2>&1 &
+        elif rc-service mtproxymax-telegram restart 2>/dev/null; then
             log_success "Telegram bot service started (OpenRC)"
         else
             log_warn "Telegram bot service failed to start — check: rc-service mtproxymax-telegram status"
@@ -19847,6 +19899,8 @@ run_installer() {
 
     # Setup autostart
     setup_autostart || true
+    ensure_background_service ||
+        log_warn "The background service is not running: quotas, expiry dates and traffic counting do not work"
 
     # Telegram setup offer
     echo ""
@@ -21533,6 +21587,8 @@ cli_main() {
             show_changelog
             ;;
 
+        post-update) ;; # main has run _post_update_migrate
+
         sweep)
             # Internal periodic maintenance tasks — called by bot loop and/or cron
             load_settings
@@ -22445,8 +22501,8 @@ cli_main() {
                 disable)
                     check_root
                     TELEGRAM_ENABLED="false"
-                    save_settings
-                    telegram_stop_service
+                    save_settings || return 1
+                    ensure_background_service || true
                     log_success "Telegram disabled"
                     ;;
                 remove)
@@ -22454,8 +22510,8 @@ cli_main() {
                     TELEGRAM_ENABLED="false"
                     TELEGRAM_BOT_TOKEN=""
                     TELEGRAM_CHAT_ID=""
-                    save_settings
-                    telegram_remove_service
+                    save_settings || return 1
+                    ensure_background_service || true
                     log_success "Telegram bot removed"
                     ;;
                 *) log_error "Usage: mtproxymax telegram [setup|test|status|interval|label|alerts|disable|remove]"; return 1 ;;
@@ -22863,6 +22919,8 @@ cli_main() {
 
 show_stealth_menu() {
     while true; do
+        # Another command may have changed it while this menu was open
+        load_settings
         clear_screen
         draw_header "ANTI-DPI & STEALTH DEFENSES"
         echo ""
@@ -23075,6 +23133,8 @@ show_qos_menu() {
 
 show_security_menu() {
     while true; do
+        # Another command may have changed it while this menu was open
+        load_settings
         clear_screen
         draw_header "SECURITY & ROUTING"
         echo ""
@@ -23574,6 +23634,8 @@ show_main_menu() {
     _cached_telemt_ver=$(get_telemt_version)
 
     while true; do
+        # Another command may have changed it while this menu was open
+        load_settings; load_secrets
         clear 2>/dev/null || printf '\033[2J\033[H'
 
         local w=$TERM_WIDTH
@@ -23583,14 +23645,13 @@ show_main_menu() {
         # Status dashboard — single Docker check
         draw_box_top "$w"
 
-        local _running=false
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${CONTAINER_NAME}$" >/dev/null; then
-            _running=true
-        fi
+        local _running=false _state
+        _state=$(proxy_state)
+        [ "$_state" = stopped ] || _running=true
 
         local status_str uptime_str traffic_in traffic_out connections
         if [ "$_running" = "true" ]; then
-            status_str=$(draw_status running)
+            status_str=$(draw_status "$_state")
             # Cache docker inspect — skip on subsequent renders unless container restarted
             if [ -z "$_cached_start_epoch" ]; then
                 local started_at
@@ -24504,6 +24565,8 @@ show_proxy_menu() {
 
 show_secrets_menu() {
     while true; do
+        # Another command may have changed it while this menu was open
+        load_secrets
         clear_screen
         draw_header "SECRET MANAGEMENT"
 
@@ -24925,6 +24988,8 @@ show_secrets_menu() {
 }
 
 show_links_menu() {
+    # Another command may have changed it while this menu was open
+    load_secrets
     clear_screen
     draw_header "SHARE LINKS & QR"
 
@@ -24976,6 +25041,8 @@ show_links_menu() {
 
 show_telegram_menu() {
     while true; do
+        # Another command may have changed it while this menu was open
+        load_settings
         clear_screen
         draw_header "TELEGRAM BOT"
         echo ""
@@ -25005,12 +25072,14 @@ show_telegram_menu() {
             4)
                 if [ "$TELEGRAM_ENABLED" = "true" ]; then
                     TELEGRAM_ENABLED="false"
-                    telegram_stop_service
-                    log_success "Telegram disabled"
+                    if save_settings; then
+                        ensure_background_service || true
+                        log_success "Telegram disabled"
+                    fi
                 else
                     if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
                         TELEGRAM_ENABLED="true"
-                        if setup_telegram_service; then
+                        if save_settings && setup_telegram_service; then
                             log_success "Telegram enabled"
                         else
                             log_warn "Telegram bot service could not be started"
@@ -25019,7 +25088,6 @@ show_telegram_menu() {
                         log_warn "Run setup wizard first"
                     fi
                 fi
-                save_settings
                 press_any_key
                 ;;
             5)
@@ -25104,6 +25172,8 @@ confirm_settings_restart() {
 
 show_settings_menu() {
     while true; do
+        # Another command may have changed it while this menu was open
+        load_settings
         clear_screen
         draw_header "SETTINGS"
         echo ""
@@ -26688,7 +26758,62 @@ show_replication_menu() {
 
 # ── Section 19: Main Entry Point ─────────────────────────────
 
+# Was this process started by the background service (bot)?
+_started_by_background_service() {
+    local _daemon _pid=$$ _stat
+    _daemon=$(cat "${INSTALL_DIR}/mtproxymax-telegram.pid" 2>/dev/null) || return 1
+    [ -n "$_daemon" ] || return 1
+    while [ "${_pid:-0}" -gt 1 ] 2>/dev/null; do
+        [ "$_pid" != "$_daemon" ] || return 0
+        _stat=$(cat "/proc/${_pid}/stat" 2>/dev/null) || return 1
+        # pid (name) state ppid; the name can contain spaces
+        read -r _ _pid _ <<< "${_stat##*) }"
+    done
+    return 1
+}
+
+# The script file was replaced (self-update, replication, by hand): bring the generated
+# bot and sync scripts and the background service up to date with it. The old version
+# cannot do this, because its update step still runs the old code. Runs once per script
+# file, for the first root command of the installed script; without output; never touches
+# the proxy. The lock file also holds the checksum of the script that was handled, because
+# replication never copies *.lock files.
+_post_update_migrate() {
+    [ -f "$SETTINGS_FILE" ] && [ "${BASH_SOURCE[0]}" -ef "${INSTALL_DIR}/mtproxymax" ] || return 0
+    [ "$(id -u)" -eq 0 ] || return 0
+    case "${1:-}" in install|uninstall|stop) return 0 ;; esac
+    local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false
+    _new="${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" || return 0
+    [ "$(cat "$_lock" 2>/dev/null)" != "$_new" ] || return 0
+    if _started_by_background_service; then
+        # Restarting the service would stop this command half way. The next sweep does it.
+        [ "${1:-}" = sweep ] || return 0
+        _from_service=true
+    fi
+    { exec {_fd}>>"$_lock"; } 2>/dev/null || return 0
+    chmod 600 "$_lock" 2>/dev/null || true
+    if { command -v flock >/dev/null 2>&1 && ! flock -n "$_fd"; } || [ "$(cat "$_lock" 2>/dev/null)" = "$_new" ]; then
+        exec {_fd}>&-
+        return 0
+    fi
+    (
+        load_settings || exit 1
+        [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
+        # Full disk: try again at the next command
+        telegram_generate_service_script || exit 1
+        # First, so that a restart which stops this process cannot repeat itself
+        printf '%s\n' "$_new" > "$_lock" || exit 1
+        # The lock must not be inherited by the service
+        exec {_fd}>&-
+        ensure_background_service --detached
+    ) </dev/null >/dev/null 2>&1 || true
+    exec {_fd}>&-
+    # The restarted service sweeps again in a moment
+    [ "$_from_service" = false ] || exit 0
+}
+
 main() {
+    _post_update_migrate "$@"
     cli_main "$@"
 }
 
