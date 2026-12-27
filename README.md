@@ -949,7 +949,7 @@ Loading a profile, restoring a snapshot or a backup, and importing a migration w
 
 ### 🚨 Maintenance Mode & IP Banlist
 
-**Maintenance mode** rejects new connections with TCP RST while keeping existing sessions alive. Perfect for graceful pre-restart announcements:
+**Maintenance mode** rejects new connections with TCP RST while keeping existing sessions alive. Perfect for graceful pre-restart announcements. It stays on, also after a restart, until you turn it off; `status`, `health`, `doctor`, `digest` and the menu show it:
 
 ```bash
 mtproxymax maintenance on          # Reject new clients
@@ -1456,7 +1456,7 @@ mtproxymax secret sub                   # Base64 subscription link feed
 mtproxymax secret export-json           # Export users as clean JSON
 mtproxymax secret purge-disabled        # Permanently purge disabled/expired (--force: without asking)
 mtproxymax secret rename-prefix <o> <n> # Bulk rename matching prefix
-mtproxymax secret note <label> [text]   # Attach notes/description
+mtproxymax secret note <label> [text]   # Attach notes/description (- deletes it)
 mtproxymax secret logs <label> [lines]  # Per-user activity log
 mtproxymax secret adtag <label> <tag|clear> # Per-secret Telegram ad-tag
 ```
