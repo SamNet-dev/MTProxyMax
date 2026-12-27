@@ -262,6 +262,7 @@ If your `config.toml` already defines `[web]` or `[[web.vhosts]]`:
 ```bash
 mtproxymax web status               # Inspect detected WEB endpoints, listeners, and users
 sudo mtproxymax web import          # Adopt safely via 3-way TOML merge (.web-import.json)
+sudo mtproxymax web open-port       # Only if status says "closed, WEB only": open the port for normal links
 ```
 Once imported, MTProxyMax preserves your WEB listeners, routes, credentials, and permissions automatically across every future `config.toml` regeneration, backup, and server migration.
 
@@ -665,7 +666,9 @@ mtproxymax replication setup
 - A systemd timer fires every N seconds (default: 60) and runs the sync
 - On change — the slave applies the new users without a restart where the engine allows it
 - `settings.conf` and `replication.conf` are never copied, and a server with the master role is never overwritten
-- A slave refuses changes to users, upstreams and extra ports, because the next sync would undo them
+- A slave refuses changes to users, upstreams, extra ports and every other file that came from the master (vouchers, bans, pools, tags, templates, tuning, webhooks, ...), because the next sync would undo them
+- Update the master, not the slaves: the next sync copies its version to them
+- When you stop the proxy on a slave, it stays stopped and `replication list` on the master shows `stopped`
 - `replication promote` makes a slave the master and removes the SSH key of the old master, so the old one cannot overwrite it when it comes back
 
 ```bash
@@ -1390,7 +1393,7 @@ From an installed MTProxyMax instance, use **[w] WEB Proxy → Prepare a new WEB
 sudo mtproxymax web prepare proxy.example.com PUBLIC_IP 127.0.0.1 127.0.0.1 http://127.0.0.1:18081 web-user --base-path /telegram/web
 ~~~
 
-The default carrier is HTTPS and the default path is the domain root. Use `--carrier websocket` to request WebSocket explicitly, and `--port` to change the private Telemt listener port. The command writes a private candidate `config.toml`, `link.txt`, and reverse-proxy fragments. Applying the candidate requires an HTTPS frontend with a certificate for the public domain. Then run `sudo mtproxymax web apply <folder>`: it imports the endpoint and restarts the proxy once.
+The default carrier is HTTPS and the default path is the domain root. Use `--carrier websocket` to request WebSocket explicitly, and `--port` to change the private Telemt listener port. The command writes a private candidate `config.toml`, `link.txt`, and reverse-proxy fragments. Applying the candidate requires an HTTPS frontend with a certificate for the public domain. Then run `sudo mtproxymax web apply <folder>`: it imports the endpoint and restarts the proxy once. If `mtproxymax status` says that the port for normal links is closed (an endpoint imported with v1.5), run `sudo mtproxymax web open-port`.
 
 - **NGINX** — include `nginx-http.conf` once inside `http` and `nginx-server.conf` in the matching HTTPS `server`. Place the path location before broader regex locations and check for conflicting `^~` prefixes. Validate with `nginx -t`.
 - **Caddy 2.8+** — import `caddy-site.conf` inside the HTTPS site for the public domain. Preserve the path if the site already has routing or rewrite rules. Validate with `caddy validate --config /path/to/Caddyfile --adapter caddyfile`.
@@ -1871,7 +1874,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - **`qos` means real Mbit/s per IP and direction.** Older versions let 8 times the number through. The update keeps the speed and corrects the number; run `qos set <n>` for the real lower limit.
   - **In an admin group, only group administrators and people in `admins.conf` control the bot.** Add others with `mtproxymax admin add <id> superadmin`.
   - **Webhooks get alerts only**, no bot replies or reports.
-  - **Replication slaves refuse changes** to users, upstreams and extra ports. Make them on the master.
+  - **Replication slaves refuse changes** to users, upstreams, extra ports, and to vouchers, bans, tags and other lists that came from the master. Make them on the master. Update the master first; it brings its version to the slaves.
   - **Scripts:** `--help` never runs a command, and many commands that returned 0 after a failure now return 1. Download and upload were swapped in most views and are correct now; JSON fields are unchanged.
 - **Security hardening:** Access to the engine's internal interface, bot roles and bot setup, webhook content, portal, encrypted `evacuate` archives, and `clone-link` (leaves passwords out unless you add `--with-passwords`). If the PROXY protocol is on, open the Settings menu and set the addresses of your load balancer as trusted.
 - **Users, quotas & vouchers:**
@@ -1891,7 +1894,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - Boosters survive a reboot, and `off` restores the previous kernel values. `tune` checks values against the engine's ranges; parameters that the engine never knew are gone.
 - **Telegram bot:** Setup with a one-time code. Expiry alerts once each at 7 days, 3 days, 24 hours and after the end. The daily report is really sent. `/mp_update` can install updates. Long replies arrive complete, and broadcasts report how many were delivered. `/redeem` takes only the code.
 - **WEB, portal, replication & backups:**
-  - New `web apply <folder>` puts a prepared WEB endpoint into service and keeps the normal proxy port open.
+  - New `web apply <folder>` puts a prepared WEB endpoint into service and keeps the normal proxy port open. Importing an endpoint with v1.5 closed that port: `status` and links now say so, and `web open-port` opens it again.
   - Portal and Web UI are services that survive a reboot. `portal disable` deletes all user pages; `portal serve --bind <ip>` (setting `PORTAL_BIND`) chooses the address.
   - Slaves apply user changes without a restart and keep their own settings, WEB endpoints, admins and logs. `replication promote` locks out the old master.
   - DDNS (every 5 minutes) and cloud backups (once a day) now run by themselves and show the last result in `status`.

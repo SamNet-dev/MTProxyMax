@@ -578,6 +578,13 @@ get_public_ip() {
     return 1
 }
 
+# The IP address of this server. 'mtproxymax ip' can also hold the domain for the links,
+# which is no address, so then it is looked up.
+_server_ip() {
+    if [[ "${CUSTOM_IP:-}" != */* ]] && _valid_ip_or_cidr "${CUSTOM_IP:-}"; then printf '%s\n' "$CUSTOM_IP"; return 0; fi
+    CUSTOM_IP="" get_public_ip
+}
+
 get_cached_ip() {
     get_public_ip 2>/dev/null || true
 }
@@ -1511,8 +1518,14 @@ save_upstreams() {
 
 # Users, upstreams and instances of a slave come from its master, so a change made here
 # would be undone by the next sync. Returns 0, after an explanation, when this is a slave.
+# $1: a file that the master may not have (bans, vouchers, ...). Until it sends one, the
+# slave can use its own.
 _refuse_on_slave() {
     grep -c "^REPLICATION_ROLE='slave'" "$SETTINGS_FILE" >/dev/null 2>&1 || return 1
+    if [ -n "${1:-}" ] && ! grep -cxF -- "$1" "${INSTALL_DIR}/.replicated_files" >/dev/null 2>&1; then
+        log_warn "This server is a replication slave. When its master gets a ${1} too, that file replaces the one here."
+        return 1
+    fi
     log_error "Nothing was changed: this server is a replication slave, and the next sync would undo it. Make the change on the master."
     log_info "Is the master gone for good? Take over with: mtproxymax replication promote" >&2
     return 0
@@ -2202,18 +2215,22 @@ _config_cold_signature() {
 # Remember when the part that needs a restart last changed. $1/$2: was there a config
 # before this one, and its text (ending in x).
 _note_engine_config() {
-    local state="${STATS_DIR}/.engine_config_state" sum size now old_sum="" old_size="" changed=0
+    local state="${STATS_DIR}/.engine_config_state" sum size now old saved changed=0 _s _n
     read -r sum size <<< "$(_config_cold_signature < "${CONFIG_DIR}/config.toml")"
     [ -n "$size" ] || return 0
+    old="$sum $size" saved="$sum $size"
     if [ -f "$state" ]; then
-        read -r old_sum old_size changed < "$state" || true
-    elif [ "$1" = true ]; then
-        read -r old_sum old_size <<< "$(printf '%s' "${2%x}" | _config_cold_signature)"
-    else
-        old_sum="$sum" old_size="$size"
+        read -r _s _n changed < "$state" || true
+        saved="$_s $_n"
+    fi
+    # The config that was replaced counts too: an older script does not keep the note, and
+    # the engine may have started with what that one wrote
+    if [ "$1" = true ]; then
+        read -r _s _n <<< "$(printf '%s' "${2%x}" | _config_cold_signature)"
+        old="$_s $_n"
     fi
     [[ "$changed" =~ ^[0-9]+$ ]] || changed=0
-    if [ "$sum $size" != "$old_sum $old_size" ]; then
+    if [ "$sum $size" != "$old" ] || [ "$sum $size" != "$saved" ]; then
         now=$(date +%s)
         changed="$now"
     elif [ -f "$state" ]; then
@@ -3271,6 +3288,7 @@ secret_add() {
         echo ""
         qrencode -t ANSIUTF8 "tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}" 2>/dev/null | sed 's/^/  /'
     fi
+    _warn_normal_port_closed
     echo ""
 }
 
@@ -3564,6 +3582,7 @@ secret_rotate() {
     echo ""
     echo -e "  ${BOLD}New Proxy Link:${NC}"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
+    _warn_normal_port_closed
     echo ""
 
     # Notify via Telegram if enabled
@@ -3682,6 +3701,7 @@ get_proxy_link() {
     full_secret=$(build_faketls_secret "${SECRETS_KEYS[$idx]}")
 
     echo "tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}"
+    _warn_normal_port_closed
 }
 
 # Get HTTPS proxy link
@@ -4122,6 +4142,7 @@ secret_clone() {
     server_ip=$(get_public_ip)
     log_success "Secret '${new_label}' cloned from '${src_label}'"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
+    _warn_normal_port_closed
     echo ""
 }
 
@@ -4833,6 +4854,7 @@ secret_info() {
     echo ""
     echo -e "  ${BOLD}Link:${NC}"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
+    _warn_normal_port_closed
     if command -v qrencode &>/dev/null; then
         echo ""
         qrencode -t ANSIUTF8 "tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}" 2>/dev/null | sed 's/^/  /'
@@ -4899,6 +4921,7 @@ secret_generate_links() {
     fi
     chmod 600 "$outfile" 2>/dev/null || true
     log_success "Links exported to ${outfile}"
+    _warn_normal_port_closed
 }
 
 # Search secrets by partial label or note content
@@ -5109,6 +5132,8 @@ secret_purge_disabled() {
                 _names+="${l}|"$'\n'
             fi
         done
+        # Refused, on a replication slave for example. The reason is on the screen.
+        [ "$count" -gt 0 ] || { log_error "No user was removed"; return 1; }
         [ -z "$_names" ] || _move_user_data "$_names" || true
         # The users removed here are not in the running config: nobody is disconnected
         reload_proxy_config || return 1
@@ -5138,6 +5163,7 @@ secret_sub() {
     fi
     printf "%b" "$sub_feed" | base64 | tr -d '\n'
     echo ""
+    _warn_normal_port_closed
 }
 
 # Export users as JSON
@@ -5369,6 +5395,7 @@ secret_set_tags() {
     local label="$1" tags="$2"
     [ -z "$label" ] && { log_error "Usage: secret_set_tags <label> <tags>"; return 1; }
     [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Invalid secret label"; return 1; }
+    ! _refuse_on_slave secrets_tags.conf || return 1
     tags="${tags//$'\r'/}"; tags="${tags//$'\n'/}"; tags="${tags//|/}"
     mkdir -p "$INSTALL_DIR"
     touch "$_TAGS_FILE"; chmod 600 "$_TAGS_FILE"
@@ -5395,7 +5422,7 @@ secret_tag() {
     local _clean; _clean=$(echo "$new_tags" | tr '[:upper:]' '[:lower:]' | tr -s ' ' ',' | sed 's/[^a-z0-9_,-]//g;s/,,*/,/g;s/^,//;s/,$//')
     [ -z "$_clean" ] && { log_error "No valid tags after sanitization"; return 1; }
 
-    secret_set_tags "$label" "$_clean"
+    secret_set_tags "$label" "$_clean" || return 1
     log_success "Tags for '${label}': ${_clean}"
 }
 
@@ -5404,7 +5431,7 @@ secret_untag() {
     [ -z "$label" ] && { log_error "Usage: mtproxymax secret untag <label>"; return 1; }
     [ "$(_get_secret_idx "$label")" != "-1" ] || [ -n "$(secret_get_tags "$label")" ] ||
         { log_error "Secret '${label}' not found"; return 1; }
-    secret_set_tags "$label" ""
+    secret_set_tags "$label" "" || return 1
     log_success "Tags cleared for '${label}'"
 }
 
@@ -5612,6 +5639,7 @@ ban_ip() {
         log_warn "'${ip}' is already banned"
         return 0
     fi
+    ! _refuse_on_slave banlist.conf || return 1
 
     local cmd=iptables
     [[ "$ip" =~ : ]] && cmd=ip6tables
@@ -5629,6 +5657,7 @@ unban_ip() {
     local ip="$1" _found=false _saved _line _text=""
     [ -z "$ip" ] && { log_error "Usage: mtproxymax unban <ip|cidr>"; return 1; }
     _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
+    ! _refuse_on_slave banlist.conf || return 1
 
     _saved=$(_banlist_matches "$ip")
     if [ -n "$_saved" ]; then
@@ -6314,7 +6343,7 @@ show_server_info() {
 
     # Network
     local ip4 ip6
-    ip4=$(get_public_ip)
+    ip4=$(_server_ip)
     ip6=$(curl -s --max-time 3 -6 https://api6.ipify.org 2>/dev/null || echo "")
     echo -e "  ${BOLD}Network${NC}"
     echo -e "    Public IPv4:  ${ip4:-—}"
@@ -6418,6 +6447,7 @@ secret_set_quota_reset_day() {
         [ "${SECRETS_LABELS[$i]}" = "$label" ] && { exists=true; break; }
     done
     $exists || { log_error "Secret '${label}' not found"; return 1; }
+    ! _refuse_on_slave secrets_quota_reset.conf || return 1
 
     mkdir -p "$INSTALL_DIR"
     touch "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
@@ -6597,6 +6627,7 @@ template_save() {
     fi
     notes="${notes//|/}"; notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"
 
+    ! _refuse_on_slave templates.conf || return 1
     mkdir -p "$INSTALL_DIR"
     touch "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
     local text; text=$(awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" 2>/dev/null || true)
@@ -6634,6 +6665,7 @@ template_delete() {
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid template name"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
     awk -F'|' -v n="$name" '$1 == n {found = 1} END {exit !found}' "$_TEMPLATES_FILE" || { log_error "Template '${name}' not found"; return 1; }
+    ! _refuse_on_slave templates.conf || return 1
 
     local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
     awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
@@ -6860,6 +6892,7 @@ tune_set() {
     [[ "$value" =~ $regex ]] || { log_error "Invalid value for '${param}' (expected pattern: ${regex})"; return 1; }
     _tune_value_ok "$param" "$value" || { log_error "Invalid value for '${param}': ${_TUNE_HINT}"; return 1; }
 
+    ! _refuse_on_slave tunings.conf || return 1
     if ! confirm_settings_restart "engine tune '${param}=${value}'"; then
         return 0
     fi
@@ -6887,6 +6920,7 @@ tune_clear() {
     [ -z "$param" ] && { log_error "Usage: mtproxymax tune clear <param|all>"; return 1; }
     [ ! -f "$_TUNE_FILE" ] && { log_info "No tunings set"; return 0; }
 
+    ! _refuse_on_slave tunings.conf || return 1
     if ! confirm_settings_restart "clearing engine tune '${param}'"; then
         return 0
     fi
@@ -7253,7 +7287,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "get" -- "${cur}") )
             ;;
         web)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare apply users add link info setlimit enable disable rotate remove" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare apply open-port users add link info setlimit enable disable rotate remove" -- "${cur}") )
             ;;
     esac
     return 0
@@ -8627,7 +8661,7 @@ run_ddns() {
             [[ "${DDNS_CF_ZONE_ID:-}" =~ ^[A-Za-z0-9_-]+$ ]] || { _ddns_failed "Invalid Cloudflare Zone ID"; return 1; }
             [[ "${DDNS_RECORD_NAME:-}" =~ ^[A-Za-z0-9._-]+$ ]] || { _ddns_failed "Invalid Cloudflare DNS record name"; return 1; }
             local cur_ip rec_type="A"
-            cur_ip=$(get_public_ip) || { _ddns_failed "Failed to detect public IP"; return 1; }
+            cur_ip=$(_server_ip) || { _ddns_failed "Failed to detect public IP"; return 1; }
             [ -z "$cur_ip" ] && { _ddns_failed "Failed to detect public IP"; return 1; }
             [[ "$cur_ip" =~ : ]] && rec_type="AAAA"
             log_info "Checking Cloudflare DNS record '${DDNS_RECORD_NAME}' against IP ${cur_ip}..."
@@ -8975,6 +9009,7 @@ run_export_client() {
         esac
         echo ""
     done
+    _warn_normal_port_closed
     echo -e "  ${DIM}Usage: mtproxymax export-client [label|all] [clash|singbox|tg]${NC}\n"
 }
 
@@ -9372,6 +9407,7 @@ run_guest() {
 # Replace the row of pool $1 with $2 (empty: delete it)
 _pool_write() {
     local file="${INSTALL_DIR}/pools.conf" text
+    ! _refuse_on_slave pools.conf || return 1
     text=$(awk -v p="$1" -F'|' '$1 != p && $1 != ""' "$file" 2>/dev/null || true)
     [ -z "$2" ] || text+="${text:+$'\n'}${2}"
     _replace_file_checked "$file" "${text}${text:+$'\n'}" || { log_error "Could not write ${file}. Nothing was changed."; return 1; }
@@ -9521,6 +9557,7 @@ run_calendar() {
             ;;
         weekend-pass|wp)
             check_root
+            ! _refuse_on_slave calendar.conf || return 1
             local val="${2:-on}"
             case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
@@ -9531,6 +9568,7 @@ run_calendar() {
             ;;
         holiday-bonus|hb)
             check_root
+            ! _refuse_on_slave calendar.conf || return 1
             local val="${2:-on}"
             case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
@@ -9541,6 +9579,7 @@ run_calendar() {
             ;;
         off|disable)
             check_root
+            ! _refuse_on_slave calendar.conf || return 1
             echo "wp=\"false\"" > "$cal_file"
             echo "hb=\"false\"" >> "$cal_file"
             log_success "All calendar promotional rules disabled."
@@ -9803,7 +9842,7 @@ run_ip_score() {
         check|status|"")
             load_settings
             echo -e "\n  ── 🛡️ ${BOLD}IP Reputation Check${NC} ──\n"
-            local pub_ip; pub_ip=$(get_public_ip 2>/dev/null || echo "127.0.0.1")
+            local pub_ip; pub_ip=$(_server_ip 2>/dev/null || echo "127.0.0.1")
             log_info "Checking the IP reputation of: ${CYAN}${pub_ip}${NC}..."
             echo ""
 
@@ -9923,6 +9962,7 @@ run_webhooks() {
             ;;
         add)
             check_root
+            ! _refuse_on_slave webhooks.conf || return 1
             local url="${2:-}"
             [ -z "$url" ] && { log_error "Usage: mtproxymax webhook add <https://discord.com/api/webhooks/...>"; return 1; }
             [[ "$url" =~ ^https?://[^[:space:]]+$ ]] || { log_error "Webhook URL must start with http:// or https:// without spaces"; return 1; }
@@ -9936,6 +9976,7 @@ run_webhooks() {
             ;;
         remove|del)
             check_root
+            ! _refuse_on_slave webhooks.conf || return 1
             local url="${2:-}"
             [ -z "$url" ] && { log_error "Usage: mtproxymax webhook remove <url>"; return 1; }
             grep -v -Fx "$url" "$wh_file" > "${wh_file}.tmp" 2>/dev/null || true
@@ -10039,6 +10080,7 @@ run_auto_failover() {
             ;;
         on|enable)
             check_root
+            ! _refuse_on_slave failover.conf || return 1
             _replace_file_checked "$fo_file" $'fo_status="enabled"\nfo_mode="backend"\n' || { log_error "Could not write ${fo_file}"; return 1; }
             log_success "Upstream failover is on: checked every 5 minutes, switched after 3 failed checks in a row"
             load_upstreams
@@ -10046,6 +10088,7 @@ run_auto_failover() {
             ;;
         off|disable)
             check_root
+            ! _refuse_on_slave failover.conf || return 1
             _replace_file_checked "$fo_file" $'fo_status="disabled"\n' || { log_error "Could not write ${fo_file}"; return 1; }
             log_success "Upstream failover is off"
             ;;
@@ -10072,6 +10115,7 @@ run_eco_mode() {
             ;;
         on|enable)
             check_root
+            ! _refuse_on_slave eco_mode.conf || return 1
             _replace_file_checked "$eco_file" $'eco_status="enabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
             _tuning_sync || return 1
             if [[ "$_TUNING_REFUSED" == *mem_max* ]]; then
@@ -10084,6 +10128,7 @@ run_eco_mode() {
             ;;
         off|disable)
             check_root
+            ! _refuse_on_slave eco_mode.conf || return 1
             _replace_file_checked "$eco_file" $'eco_status="disabled"\n' || { log_error "Could not write ${eco_file}"; return 1; }
             _tuning_sync || return 1
             log_success "Eco-Mode disabled. The previous socket buffer limits are back."
@@ -12401,19 +12446,62 @@ is_proxy_running() {
 # only those, and a web server in front of it may own PROXY_PORT.
 _primary_ports() {
     local _found
-    _found=$(awk -v def="${PROXY_PORT:-443}" '
-        function flush() { if (open) print (port == "" ? def : port); open = 0; port = "" }
-        /^\[/ { flush(); list = 0 }
-        /^\[\[server\.listeners\]\]/ { open = 1; next }
-        open && /^port *=/ { port = $0; gsub(/[^0-9]/, "", port) }
-        /^listeners *= *\[/ { list = 1 }
-        list && /\{/ {
-            port = def
-            if (match($0, /[{ ,]port *= *[0-9]+/)) { port = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", port) }
-            print port; port = ""
-        }
-        END { flush() }' "${CONFIG_DIR}/config.toml" 2>/dev/null | sort -un) || _found=""
+    _found=$(_engine_listeners | awk '{ print $1 }' | sort -un) || _found=""
     printf '%s\n' "${_found:-${PROXY_PORT:-443}}"
+}
+
+# The [[server.listeners]] entries of config.toml, one per line: port, transport, address.
+# Prints nothing for a normal config, which has none.
+_engine_listeners() {
+    awk -v def="${PROXY_PORT:-443}" '
+        function value(entry, key, missing) {
+            if (!match(entry, "(^|[ ,{])" key " *= *(\"[^\"]*\"|[0-9]+)")) return missing
+            entry = substr(entry, RSTART, RLENGTH)
+            sub(/^[^=]*= */, "", entry)
+            gsub(/"/, "", entry)
+            return entry
+        }
+        function show(entry) { print value(entry, "port", def), value(entry, "transport", "mtproxy"), value(entry, "ip", "0.0.0.0") }
+        /^ *#/ { next }
+        /^\[/ { if (open) show(entry); open = 0; entry = ""; list = 0 }
+        /^\[\[server\.listeners\]\]/ { open = 1; next }
+        open { entry = entry "," $0 }
+        /^listeners *= *\[/ { list = 1 }
+        list {
+            rest = $0
+            while (match(rest, /\{[^}]*\}/)) {
+                entry = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                show(entry)
+            }
+        }
+        END { if (open) show(entry) }' "${CONFIG_DIR}/config.toml" 2>/dev/null || true
+}
+
+# Is PROXY_PORT, the port in all normal links, closed because config.toml has only WEB
+# listeners? Importing an endpoint with v1.5 left servers like that.
+_normal_port_closed() {
+    local _list _pid
+    _list=$(_engine_listeners)
+    [ -n "$_list" ] && ! printf '%s\n' "$_list" | grep -cv ' web ' >/dev/null || return 1
+    # A config that was only copied there counts from the next restart
+    if ! printf '%s\n' "$_list" | grep -c "^${PROXY_PORT:-443} " >/dev/null; then
+        _pid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || _pid=0
+        ! { [ "${_pid:-0}" -gt 0 ] 2>/dev/null && _pid_listens_on "$_pid" "${PROXY_PORT:-443}"; } || return 1
+    fi
+    return 0
+}
+
+# For everything that shows a normal link: tell when nobody can use it, and what helps
+_warn_normal_port_closed() {
+    _normal_port_closed || return 0
+    log_warn "Port ${PROXY_PORT:-443} is closed: the engine has only a WEB endpoint. Normal links do not work, WEB links do."
+    echo -e "  To open the port, run: ${GREEN}$(_open_port_command)${NC}" >&2
+}
+
+_open_port_command() {
+    [ -f "${CONFIG_DIR}/.web-import.json" ] || printf 'mtproxymax web import && '
+    echo "mtproxymax web open-port"
 }
 
 # Would another process keep the primary engine from opening port $1?
@@ -12555,6 +12643,12 @@ _check_proxy_port() {
             log_error "Port ${_p} is used by the extra instance on port ${INSTANCE_PORTS[$_i]}"; return 1
         fi
     done
+    # The engine itself holds this one, so it does not count as busy below
+    if [ "$_p" != "${PROXY_PORT:-443}" ] && _engine_listeners | awk -v p="$_p" -v b="${PROXY_BIND_IPV4:-0.0.0.0}" '
+        $1 == p && $2 == "web" && (b == "0.0.0.0" || $3 == b || $3 == "0.0.0.0" || $3 == "::") { f = 1 }
+        END { exit !f }'; then
+        log_error "Port ${_p} is used by the WEB endpoint of this proxy"; return 1
+    fi
     _port_blocked "$_p" || return 0
     log_error "Port ${_p} is already in use by another process"
     return 1
@@ -12709,7 +12803,11 @@ run_proxy_container() {
 
     # Show links for all enabled secrets
     local server_ip=""
-    server_ip=$(get_public_ip 2>/dev/null) || server_ip=""
+    if _normal_port_closed; then
+        _warn_normal_port_closed
+    else
+        server_ip=$(get_public_ip 2>/dev/null) || server_ip=""
+    fi
     if [ -n "$server_ip" ]; then
         echo ""
         local i
@@ -12784,18 +12882,34 @@ stop_proxy_container() {
         if docker stop --timeout 10 "$CONTAINER_NAME" 2>/dev/null; then
             traffic_tracking_teardown
             speed_limit_clear 2>/dev/null || true
-            # Signal intentional stop — prevents bot auto-recovery from restarting
-            echo "$(date +%s)" > /tmp/.mtproxymax_stopped 2>/dev/null || true
+            _note_stopped_on_purpose
             log_success "Proxy stopped"
         else
             log_error "Failed to stop proxy"
             return 1
         fi
     else
+        _note_stopped_on_purpose
         log_info "Proxy is not running"
     fi
     # Also stop secondary instances
     _stop_all_instances 2>/dev/null
+}
+
+# Keeps the bot, the healer and the master of a slave from starting the proxy again
+_note_stopped_on_purpose() {
+    echo "$(date +%s) admin" > /tmp/.mtproxymax_stopped 2>/dev/null || true
+}
+
+# Did an admin stop the proxy? Up to v1.5 a restart that failed left the same note, but
+# without a word after the time, and no container. A stop keeps the container, and changes
+# its restart policy, which also tells when the system has cleaned up /tmp.
+_stopped_on_purpose() {
+    local _note="" _info
+    [ ! -f /tmp/.mtproxymax_stopped ] || read -r _note < /tmp/.mtproxymax_stopped || true
+    [[ "$_note" != *" admin" ]] || return 0
+    _info=$(docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' "$CONTAINER_NAME" 2>/dev/null) || return 1
+    [ "$_info" = "exited no" ] || { [ -n "$_note" ] && [[ "$_info" == exited* ]]; }
 }
 
 _stop_all_instances() {
@@ -13753,6 +13867,8 @@ health_check() {
             echo -e "  Port ${_port}:     $(draw_status running 'Listening')"
         fi
     done
+    # Can be on purpose, so it does not make the check fail
+    _warn_normal_port_closed 2>&1
 
     # Metrics endpoint
     if curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT}/metrics" &>/dev/null; then
@@ -13911,6 +14027,8 @@ _self_update_locked() {
     log_info "Update found: v${_NEW_SCRIPT_VERSION} (installed: v${VERSION})"
     _version_gte "$_NEW_SCRIPT_VERSION" "$VERSION" ||
         log_warn "The published version is older than the installed one"
+    [ "${REPLICATION_ROLE:-}" != slave ] ||
+        log_warn "This is a replication slave. Update its master instead: the next sync brings its version here, also an older one."
     [ "${1:-}" != --check ] || { rm -f "$_tmp"; return 0; }
     if [ "${1:-}" != --yes ]; then
         echo -en "  ${BOLD}Update now? [y/N]:${NC} "
@@ -14028,6 +14146,7 @@ voucher_create() {
     _valid_uint_limit "$ips" || { log_error "IPs must be a number from 0 to 1000000"; return 1; }
     ips="$_VALID_VALUE"
     tier="${tier//[^A-Za-z0-9 ._-]/}"; tier="${tier:-standard}"
+    ! _refuse_on_slave vouchers.conf || return 1
 
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     load_vouchers
@@ -14085,6 +14204,7 @@ voucher_list() {
 voucher_revoke() {
     local target="$1"
     [ -z "$target" ] && { log_error "Usage: voucher revoke <code>"; return 1; }
+    ! _refuse_on_slave vouchers.conf || return 1
     load_vouchers
     exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
     if ! _lock_fd 8 60; then
@@ -14556,7 +14676,7 @@ portal_export_data() (
     # Disabled while this waited for the lock
     load_settings
     if [ "${1:-}" != "force" ] && [ "${PORTAL_ENABLED:-false}" != "true" ]; then return 0; fi
-    local stage qr_dir="${PORTAL_DIR}/.qr" n=0 can_qr=false ip updated_utc
+    local stage qr_dir="${PORTAL_DIR}/.qr" n=0 can_qr=false closed=false ip updated_utc
     stage=$(mktemp -d "${PORTAL_DIR}/.new.XXXXXX") || return 1
     trap 'rm -rf -- "${stage:?}"' EXIT
     mkdir "$stage/u" "$stage/t" && (umask 077; mkdir -p "$qr_dir") || return 1
@@ -14565,6 +14685,8 @@ portal_export_data() (
     _load_all_cumulative_user_stats 2>/dev/null || true
     ip=$(_server_address) || ip=""
     updated_utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+    # No links that nobody can use
+    ! _normal_port_closed || closed=true
     if command -v base64 >/dev/null 2>&1 && { command -v qrencode >/dev/null 2>&1 || python3 -c 'import qrcode' >/dev/null 2>&1; }; then
         can_qr=true
     fi
@@ -14614,7 +14736,7 @@ portal_export_data() (
             if [[ "${_mi:-0}" =~ ^[1-9][0-9]*$ ]]; then ips="${_mi} IPs"; fi
             case "${_ex:-}" in "" | 0) _ex=never ;; esac
             link="" link_url=""
-            if [ -n "$ip" ]; then
+            if [ -n "$ip" ] && [ "$closed" = false ]; then
                 link="tg://proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
                 link_url="https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs}"
             fi
@@ -15190,7 +15312,16 @@ def server_address(env, settings):
             address = (env["install_dir"] / ".public_ip").read_text(encoding="utf-8").strip()
         except OSError:
             pass
-    return address or os.environ.get("MTPROXYMAX_PUBLIC_IP", "127.0.0.1")
+    return address or "127.0.0.1"
+
+
+def normal_port_closed(env):
+    # The same question as _normal_port_closed in the manager
+    try:
+        listeners = tomllib.loads((env["config_dir"] / "config.toml").read_text(encoding="utf-8"))["server"]["listeners"]
+        return bool(listeners) and all(item.get("transport") == "web" for item in listeners)
+    except (AttributeError, KeyError, NameError, OSError, TypeError, ValueError):
+        return False
 
 
 def build_native_users(env, settings):
@@ -15199,6 +15330,7 @@ def build_native_users(env, settings):
     domain = settings.get("PROXY_DOMAIN", "cloudflare.com").split(",")[0].strip() or "cloudflare.com"
     port = settings.get("PROXY_PORT", "443")
     ip = server_address(env, settings)
+    closed = normal_port_closed(env)
     masking = settings.get("MASKING_ENABLED", "true") != "false"
     dh = domain.encode("utf-8").hex()
     users = []
@@ -15235,7 +15367,7 @@ def build_native_users(env, settings):
                 "used": rx + tx,
                 "expires": expires,
                 "notes": notes,
-                "link": f"tg://proxy?server={ip}&port={port}&secret={fs}",
+                "link": "" if closed else f"tg://proxy?server={ip}&port={port}&secret={fs}",
             })
     return users
 
@@ -15690,9 +15822,10 @@ webui_stop() {
 _webui_run() {
     webui_ensure_token >/dev/null || return 1
     _webui_write_server
-    local cli_bin="${INSTALL_DIR}/mtproxymax" pub_ip
+    local cli_bin="${INSTALL_DIR}/mtproxymax"
     [ -x "$cli_bin" ] || cli_bin="$0"
-    pub_ip=$(_server_address) || pub_ip=""
+    # The address for the links can take 9 seconds. The server reads it from its file.
+    ( _server_address >/dev/null 2>&1 & )
     printf '%s\n' "$BASHPID" > "$WEBUI_PID_FILE" || return 1
     chmod 600 "$WEBUI_PID_FILE" 2>/dev/null || true
     export MTPROXYMAX_CLI="$cli_bin" \
@@ -15704,7 +15837,6 @@ _webui_run() {
         MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
         MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
         MTPROXYMAX_VERSION="$VERSION" \
-        MTPROXYMAX_PUBLIC_IP="${pub_ip:-127.0.0.1}" \
         MTPROXYMAX_WEBUI_BIND="${WEBUI_BIND:-127.0.0.1}" \
         MTPROXYMAX_WEBUI_PORT="${WEBUI_PORT:-8440}"
     exec python3 -I "${INSTALL_DIR}/webui_server.py"
@@ -15748,7 +15880,8 @@ webui_start() {
         log_success "Admin Web UI running at http://${bind}:${port} (PID $(cat "$WEBUI_PID_FILE" 2>/dev/null))"
         log_info "Retrieve token: mtproxymax webui token"
         if [ "$bind" = "127.0.0.1" ]; then
-            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@$(_server_address || true)"
+            local _host; _host=$(_server_address) || _host=""
+            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@${_host:-<address of this server>}"
         fi
     else
         webui_stop >/dev/null 2>&1 || true
@@ -15909,6 +16042,7 @@ load_speed_limits() {
 
 save_speed_limits() {
     local i text=""
+    ! _refuse_on_slave speed_limits.conf || return 1
     for i in "${!SPEED_LIMIT_TARGETS[@]}"; do
         text+="${SPEED_LIMIT_TARGETS[$i]}|${SPEED_LIMIT_TYPES[$i]}|${SPEED_LIMIT_DOWN[$i]}|${SPEED_LIMIT_UP[$i]}|${SPEED_LIMIT_ENABLED[$i]}"$'\n'
     done
@@ -17339,6 +17473,12 @@ _send_qr() {
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
 }
 
+# For messages with a link: a warning when nobody can use normal links, or nothing
+_port_note() {
+    grep -cE 'transport *= *"web"' "${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}/config.toml" >/dev/null 2>&1 || return 0
+    "${INSTALL_DIR}/mtproxymax" _internal-port-note 2>/dev/null </dev/null || true
+}
+
 # Send QR code image for a proxy secret (no text URL — avoids Telegram bot bans)
 send_proxy_qr_to() {
     local target_cid="$1" ip="$2" port="$3" secret="$4" caption="${5:-Scan in Telegram to connect}"
@@ -18522,7 +18662,7 @@ _process_cmd() {
             fi
             local _si _so _sc; read -r _si _so _sc <<< "$(get_stats)"
             local up=$(get_uptime)
-            tg_send_to_kb "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🟢 Status: Running\n⏱ Uptime: $(format_duration $up)\n👥 Connections: ${_sc}\n📊 Traffic: ↓ $(format_bytes ${_cum_out:-0}) ↑ $(format_bytes ${_cum_in:-0})\n🔗 Port: ${PROXY_PORT} | Domain: ${PROXY_DOMAIN}" \
+            tg_send_to_kb "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🟢 Status: Running\n⏱ Uptime: $(format_duration $up)\n👥 Connections: ${_sc}\n📊 Traffic: ↓ $(format_bytes ${_cum_out:-0}) ↑ $(format_bytes ${_cum_in:-0})\n🔗 Port: ${PROXY_PORT} | Domain: ${PROXY_DOMAIN}$(_port_note)" \
                 "$(_tg_button_bar "$chat_id")"
             ;;
         /mp_secrets|/mp_secrets@*)
@@ -18568,7 +18708,7 @@ _process_cmd() {
                 [ -z "$_first_fs" ] && _first_fs="$fs"
                 msg+="🏷 *${label}*\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`\n\n"
             done < "$SECRETS_FILE"
-            tg_send_to "$chat_id" "${hdr}$msg"
+            tg_send_to "$chat_id" "${hdr}$msg$(_port_note)"
             # Send QR for first enabled secret
             [ -n "$_first_fs" ] && send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$_first_fs"
             ;;
@@ -18589,7 +18729,7 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
+                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`$(_port_note)"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
                 tg_send_to "$chat_id" "${hdr}❌ Failed to add secret '$(_esc "$label")' (may already exist)"
@@ -18636,7 +18776,7 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
+                tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`$(_port_note)"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
                 tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
@@ -19153,6 +19293,7 @@ _tg_new_secret_link() {
     fi
     printf '\n\n🔗 [Connect](https://t.me/proxy?server=%s&port=%s&secret=%s)\n📡 `%s:%s`' \
         "$ip" "${PROXY_PORT}" "$fs" "$ip" "${PROXY_PORT}"
+    _port_note
 }
 # <<< TG_PENDING_END
 # ── Interactive inline-keyboard menus ───────────────────────────────────────
@@ -20473,7 +20614,7 @@ _cb_send_link() {
         _fs="dd${_secret}"
     fi
     local _caption
-    _caption="🔗 [Connect]($(_proxy_link "$_ip" "${PROXY_PORT}" "$_fs"))"
+    _caption="🔗 [Connect]($(_proxy_link "$_ip" "${PROXY_PORT}" "$_fs"))$(_port_note)"
     if send_proxy_qr_to "$_CB_CHAT" "$_ip" "${PROXY_PORT}" "$_fs" "$_caption" Markdown; then
         _CB_TOAST="Link sent"
     else
@@ -21672,7 +21813,7 @@ load_replication() {
         [[ "$_rl_p" =~ ^[0-9]+$ ]] && [ "$_rl_p" -ge 1 ] && [ "$_rl_p" -le 65535 ] || _rl_p=22
         [ "$_rl_e" = "false" ] || _rl_e="true"
         [[ "$_rl_ls" =~ ^[0-9]+$ ]] || _rl_ls=0
-        [[ "$_rl_st" =~ ^(ok|error|unknown)$ ]] || _rl_st="unknown"
+        [[ "$_rl_st" =~ ^(ok|error|stopped|unknown)$ ]] || _rl_st="unknown"
 
         REPL_HOSTS+=("$_rl_h")
         REPL_PORTS+=("$_rl_p")
@@ -21873,11 +22014,13 @@ replication_apply() {
     [[ "$_changed" != *" banlist.conf "* ]] || _ipt_delete_by_comment 'mtproxymax-ban' || true
 
     if [ "$(proxy_state)" = stopped ]; then
-        if [ -e /tmp/.mtproxymax_stopped ]; then
+        if _stopped_on_purpose; then
             generate_telemt_config || return 1
+            # The sync script of the master looks for this text
             log_info "The proxy on this slave was stopped by hand and stays stopped"
             return 0
         fi
+        rm -f /tmp/.mtproxymax_stopped 2>/dev/null || true
         run_proxy_container
         return
     fi
@@ -22022,9 +22165,11 @@ first_error() {
         printf '%s\n' "$lines"; } | head -n 1
 }
 
-# $4 is the result of the last sync: after an error everything is applied again
+# $4 is the result of the last sync: after an error everything is applied again.
+# Sets SYNC_STATUS: ok, or stopped when an admin stopped the proxy on that server.
 do_sync() {
     local host="$1" port="$2" label="$3" last="${4:-ok}"
+    SYNC_STATUS=ok
     # Verify dependencies at runtime (may be absent on minimal images)
     if ! command -v rsync &>/dev/null; then
         log_sync "ERROR: rsync not found — install rsync on this host"
@@ -22062,7 +22207,8 @@ if [ \"\$role\" != master ] && [ ! -e .replicated_files ] && [ -e settings.conf 
     mkdir -p backups && tar -czf \"backups/mtproxymax-before-replication-\$(date +%Y%m%d-%H%M%S).tar.gz\" \$(ls -d settings.conf ${REPLICATED_FILES[*]} 2>/dev/null) &&
         : > .replicated_files || { echo mtproxymax-backup=failed; exit 0; }
 fi
-echo \"mtproxymax-had=\$(cat .replicated_files 2>/dev/null | tr '\n' ' ')\"" 2>&1)
+echo \"mtproxymax-had=\$(cat .replicated_files 2>/dev/null | tr '\n' ' ')\"
+echo \"mtproxymax-up=\$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)\"" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         log_sync "ERROR [${label}/${host}]: SSH login failed: $(first_error "$output")"
@@ -22070,6 +22216,7 @@ echo \"mtproxymax-had=\$(cat .replicated_files 2>/dev/null | tr '\n' ' ')\"" 2>&
     fi
     role=$(printf '%s\n' "$output" | sed -n 's/^mtproxymax-role=//p' | tail -n 1)
     had=" $(printf '%s\n' "$output" | sed -n 's/^mtproxymax-had=//p' | tail -n 1) "
+    if [ "$last" = stopped ] && ! printf '%s\n' "$output" | grep -c '^mtproxymax-up=true' >/dev/null; then SYNC_STATUS=stopped; fi
     if [ "$role" = master ]; then
         log_sync "ERROR [${label}/${host}]: this server is a master now. Nothing was copied, so that its users are kept. Remove it here (mtproxymax replication remove ${label}) or make it a slave again (there: mtproxymax replication setup)"
         return 1
@@ -22127,7 +22274,11 @@ elif [ \"\$(id -u)\" = 0 ]; then \"\$m\" replication apply '${changed_files}' '$
 else sudo -n \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'; fi"
             r_out=$("${ssh_cmd[@]}" "$remote_cmd" 2>&1)
             r_rc=$?
-            if [ "${r_rc:--1}" -eq 0 ]; then
+            if [ "${r_rc:--1}" -eq 0 ] && echo "$r_out" | grep -c 'was stopped by hand' >/dev/null; then
+                SYNC_STATUS=stopped
+                log_sync "APPLY [${label}/${host}]: The new files are there, but the proxy on that server was stopped by hand and stays stopped"
+            elif [ "${r_rc:--1}" -eq 0 ]; then
+                SYNC_STATUS=ok
                 log_sync "APPLY [${label}/${host}]: $(echo "$r_out" | grep -c 'Applied without a restart' >/dev/null && echo "Hot-reloaded" || echo "Container restarted")"
             else
                 log_sync "ERROR [${label}/${host}]: the files were copied, but the slave could not apply them: $(first_error "$(echo "$r_out" | sed "s/$(printf '\033')\[[0-9;]*m//g")")"
@@ -22166,7 +22317,7 @@ main() {
         [ "${REPL_ENABLED[$i]}" = "true" ] || continue
         if do_sync "${REPL_HOSTS[$i]}" "${REPL_PORTS[$i]}" "${REPL_LABELS[$i]}" "${REPL_STATUS[$i]}"; then
             REPL_LAST_SYNC[$i]=$(date +%s)
-            REPL_STATUS[$i]="ok"
+            REPL_STATUS[$i]="$SYNC_STATUS"
         else
             REPL_STATUS[$i]="error"
             overall=1
@@ -22590,6 +22741,8 @@ replication_sync_now() {
             log_info "${REPL_LABELS[$i]}: disabled, skipped"
         elif [ "${REPL_STATUS[$i]}" = "ok" ]; then
             log_success "${REPL_LABELS[$i]}: in sync"
+        elif [ "${REPL_STATUS[$i]}" = "stopped" ]; then
+            log_warn "${REPL_LABELS[$i]}: in sync, but its proxy was stopped by hand. To start it, run there: mtproxymax start"
         else
             rc=1
             log_error "${REPL_LABELS[$i]}: $(grep -F "[${REPL_LABELS[$i]}/${REPL_HOSTS[$i]}]" "$REPLICATION_LOG" 2>/dev/null | tail -n 1 | sed 's/^.*\]: //')"
@@ -23669,6 +23822,7 @@ show_cli_help() {
     echo -e "                           Options: --base-path <path>, --carrier <mode>, --port <port>"
     echo -e "    ${GREEN}web apply${NC} <folder>     Put a prepared endpoint into service (restarts the proxy)"
     echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
+    echo -e "    ${GREEN}web open-port${NC}      Open the port for normal links when the config has only WEB (restarts the proxy)"
     echo -e "    ${GREEN}web users${NC}          List imported WEB users and configured access"
     echo -e "    ${GREEN}web add${NC} <user> [domain]   Add a user to an existing WEB endpoint"
     echo -e "    ${GREEN}web link${NC} <user>     Print WEB connection links"
@@ -23970,6 +24124,7 @@ show_status_json() {
     printf '  "engine_version": "%s",\n' "$(_json_escape "$engine_ver")"
     printf '  "status": "%s",\n' "$(_json_escape "$status")"
     printf '  "port": %d,\n' "$_jport"
+    printf '  "web_only": %s,\n' "$(if _normal_port_closed; then echo true; else echo false; fi)"
     printf '  "domain": "%s",\n' "$(_json_escape "${PROXY_DOMAIN:-cloudflare.com}")"
     printf '  "uptime_seconds": %d,\n' "$uptime_secs"
     printf '  "connections": %d,\n' "$connections"
@@ -24156,7 +24311,8 @@ show_status() {
 
     # Status info
     local status_str uptime_str traffic_in traffic_out connections
-    local state; state=$(proxy_state)
+    local state port_note=""; state=$(proxy_state)
+    ! _normal_port_closed || port_note=" ${RED}(closed, WEB only)${NC}"
     if [ "$state" != stopped ]; then
         status_str=$(draw_status "$state")
         local up_secs
@@ -24173,7 +24329,7 @@ show_status() {
     fi
 
     draw_box_line "  ${BOLD}Engine:${NC} telemt v$(get_telemt_version)  ${BOLD}Status:${NC} ${status_str}" "$w"
-    draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
+    draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}${port_note}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
     draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
     draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")" "$w"
     draw_box_line "  ${BOLD}Connections:${NC} ${connections}" "$w"
@@ -24191,6 +24347,7 @@ show_status() {
         local _err; _err=$(_engine_last_error)
         echo -e "  ${RED}The engine keeps crashing; nobody can connect.${NC}${_err:+ ${DIM}${_err}${NC}}"
     fi
+    _warn_normal_port_closed 2>&1
     if [ "$state" != stopped ] && _engine_restart_pending; then
         echo -e "  ${YELLOW}Some engine settings wait for a restart:${NC} mtproxymax restart"
     fi
@@ -24307,6 +24464,7 @@ cli_main() {
                     apply_web_config "$2"
                     ;;
                 'import --dry-run') import_web_config preview ;;
+                open-port) check_root; open_normal_port ;;
                 users) list_web_users ;;
                 'add '*)
                     [ "$#" -ge 2 ] && [ "$#" -le 3 ] || { log_error "Usage: mtproxymax web add <user> [domain]"; return 1; }
@@ -24337,7 +24495,7 @@ cli_main() {
                     check_root
                     prepare_web_config "$@"
                     ;;
-                *) log_error "Usage: mtproxymax web status | import [--dry-run] | prepare | apply | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
+                *) log_error "Usage: mtproxymax web status | import [--dry-run] | prepare | apply | open-port | users | add | link | info | setlimit | enable | disable | rotate | remove"; return 1 ;;
             esac
             ;;
 
@@ -25881,6 +26039,11 @@ cli_main() {
         _internal-web-dump)
             _web_users_dump_json
             ;;
+        # For the bot
+        _internal-port-note)
+            load_settings
+            ! _normal_port_closed || printf '\n\n⚠️ Port %s is closed: the engine has only a WEB endpoint, so normal links do not work. Run on the server: `%s`' "$PROXY_PORT" "$(_open_port_command)"
+            ;;
 
         webui)
             load_settings
@@ -26745,8 +26908,9 @@ show_main_menu() {
         # Status dashboard — single Docker check
         draw_box_top "$w"
 
-        local _running=false _state
+        local _running=false _state port_note=""
         _state=$(proxy_state)
+        ! _normal_port_closed || port_note=" ${RED}(closed, WEB only: see [w])${NC}"
         [ "$_state" = stopped ] || _running=true
 
         local status_str uptime_str traffic_in traffic_out connections
@@ -26775,7 +26939,7 @@ show_main_menu() {
         done
 
         draw_box_line "  ${BOLD}Engine:${NC} telemt v${_cached_telemt_ver}  ${BOLD}Status:${NC} ${status_str}" "$w"
-        draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
+        draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}${port_note}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
         draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
         draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")  ${BOLD}Conns:${NC} ${connections}" "$w"
         draw_box_line "  ${BOLD}Secrets:${NC} ${active} active / ${disabled} disabled" "$w"
@@ -26946,6 +27110,8 @@ show_web_status() {
     elif _has_web_section "${CONFIG_DIR}/config.toml"; then
         printf '  Import snapshot: none. MTProxyMax cannot manage users or settings until you run: mtproxymax web import\n'
     fi
+    load_settings
+    _warn_normal_port_closed
 }
 
 list_web_users() {
@@ -27066,6 +27232,46 @@ apply_web_config() {
         # Keep it: temp files are deleted when this command ends
         cp -p "$original" "${CONFIG_DIR}/config.toml.before-web" 2>/dev/null && log_info "Copy: ${CONFIG_DIR}/config.toml.before-web"
     fi
+    return 1
+}
+
+# Open the port for normal links on a server whose imported config has only WEB listeners
+open_normal_port() {
+    local state="${CONFIG_DIR}/.web-import.json" original pid
+    load_settings
+    if ! _normal_port_closed; then
+        log_info "The config does not keep port ${PROXY_PORT} closed. Nothing was changed."
+        return 0
+    fi
+    [ -f "$state" ] || { log_error "Import the WEB configuration first: mtproxymax web import"; return 1; }
+    _check_proxy_port "$PROXY_PORT" || { log_info "Choose a free port for normal links first: mtproxymax port <port>"; return 1; }
+    load_secrets
+    load_upstreams
+    original=$(_mktemp "$CONFIG_DIR") && cat "$state" > "$original" || return 1
+    if ! ( umask 077; _lock_config_for_publish && _telemt_web_config open-port "${CONFIG_DIR}/config.toml" "$state" "$PROXY_PORT" ); then
+        rm -f "$original"
+        return 1
+    fi
+    if ! is_proxy_running; then
+        rm -f "$original"
+        generate_telemt_config || return 1
+        audit_log "web open-port"
+        log_success "Port ${PROXY_PORT} opens at the next start"
+        return 0
+    fi
+    if restart_proxy_container; then
+        pid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || pid=0
+        if _pid_listens_on "${pid:-0}" "$PROXY_PORT"; then
+            rm -f "$original"
+            audit_log "web open-port"
+            log_success "Port ${PROXY_PORT} is open: normal links and WEB links work"
+            return 0
+        fi
+    fi
+    log_error "The engine did not open port ${PROXY_PORT}. Putting the previous config back..."
+    ( _lock_config_for_publish && cat "$original" > "$state" ) || log_error "Could not write ${state}"
+    rm -f "$original"
+    restart_proxy_container || true
     return 1
 }
 
@@ -27485,6 +27691,26 @@ def follow_native_settings(config, baseline, generated):
         config["server"]["listeners"] = kept
 
 
+def open_normal_port(state, port, writer):
+    # Add the listeners for normal links to an import that has only WEB. Address and port
+    # are those of the baseline: follow_native_settings turns them into the current ones.
+    imported, baseline = read_snapshot(state)
+    server = imported.setdefault("server", {})
+    if has_native_listener(imported):
+        raise ConfigError("The imported config has a listener for normal links already. Run: mtproxymax restart")
+    if any(item.get("port", server.get("port")) == port for item in server["listeners"]):
+        raise ConfigError(f"The WEB endpoint itself uses port {port}. Give normal links another one first: mtproxymax port <port>")
+    old = baseline.get("server", {})
+    native = [{**item, "port": old.get("port", 443)} for item in native_listeners(old)]
+    server["listeners"] = [*server["listeners"], *native]
+    snapshot = json.loads(state.read_text(encoding="utf-8"))
+    snapshot["config"] = writer.dumps(imported)
+    new = state.with_name(".web-import.new")
+    new.unlink(missing_ok=True)
+    write_snapshot(new, snapshot)
+    os.replace(new, state)
+
+
 def apply_prepared(live, candidate, native_db, writer):
     # Take only the WEB parts of the candidate: users and settings can have changed since
     users = web_users(candidate)
@@ -27714,6 +27940,10 @@ def run(action, config_path, *args):
         return
 
     state = Path(args[0])
+    if action == "open-port":
+        open_normal_port(state, int(args[1]), tomli_w)
+        return
+
     if action == "merge":
         imported, baseline = read_snapshot(state)
         merged = apply_changes(imported, baseline, config)
@@ -27758,13 +27988,13 @@ def run(action, config_path, *args):
     load_config(tomli_w.dumps(config))
     if not has_native_listener(config):
         port = load_config(baseline).get("server", {}).get("port", 443)
-        problem = (f"This config has only a WEB listener, so the engine does not open port {port} for normal users.\n"
-                   "To keep that port open, add this to config.toml first:\n\n"
-                   '[[server.listeners]]\nip = "0.0.0.0"\n\n'
-                   "For an endpoint from 'web prepare', use 'mtproxymax web apply <folder>', which does that for you.")
+        problem = f"This config has only a WEB listener, so the engine does not open port {port} for normal users.\n"
         if action == "import" and "native-open" in args[2:]:
-            raise ConfigError(f"Not imported: port {port} is open now and would close at the next restart.\n{problem}")
-        print(f"WARNING: {problem}", file=sys.stderr)
+            raise ConfigError(f"Not imported: port {port} is open now and would close at the next restart.\n{problem}"
+                              "To keep that port open, add this to config.toml first:\n\n"
+                              '[[server.listeners]]\nip = "0.0.0.0"\n\n'
+                              "For an endpoint from 'web prepare', use 'mtproxymax web apply <folder>', which does that for you.")
+        print(f"WARNING: {problem}To open that port after the import: mtproxymax web open-port", file=sys.stderr)
     if action == "preview":
         print("\n".join(describe(config)))
         print("Import will preserve the existing WEB configuration and credentials.")
@@ -28250,6 +28480,7 @@ show_links_menu() {
     load_secrets
     clear_screen
     draw_header "SHARE LINKS & QR"
+    _warn_normal_port_closed
 
     local server_ip
     server_ip=$(get_public_ip)
@@ -30099,6 +30330,8 @@ _post_update_migrate() {
         # The lock must not be inherited by the service
         exec {_fd}>&-
         _web_services_migrate || true
+        # The note of a failed restart of v1.5 kept the bot from starting the proxy again
+        _stopped_on_purpose || rm -f /tmp/.mtproxymax_stopped
         ensure_background_service --detached
     ) </dev/null >/dev/null 2>&1 || true
     exec {_fd}>&-
