@@ -6287,17 +6287,19 @@ _ban_ip_locked() {
 
 unban_ip() { _with_firewall_lock _unban_ip_locked "$@"; }
 _unban_ip_locked() {
-    local ip="$1" _found=false _saved _line _text=""
+    local ip="$1" _found=false _saved _text
     [ -z "$ip" ] && { log_error "Usage: mtproxymax unban <ip|cidr>"; return 1; }
     _valid_ip_or_cidr "$ip" && ip=$(_canonical_cidr "$ip") || { log_error "Invalid IP or CIDR"; return 1; }
     ! _refuse_on_slave banlist.conf || return 1
 
     _saved=$(_banlist_matches "$ip")
     if [ -n "$_saved" ]; then
-        while IFS= read -r _line || [ -n "$_line" ]; do
-            printf '%s\n' "$_saved" | grep -cFx -- "$_line" >/dev/null || _text+="${_line}"$'\n'
-        done < "$BANLIST_FILE"
-        _replace_file_checked "$BANLIST_FILE" "$_text" || { log_error "Could not write ${BANLIST_FILE}. ${ip} stays banned."; return 1; }
+        # The whole list in one step: it can have thousands of lines
+        _text=$(tr -d '\000' < "$BANLIST_FILE" | GONE="$_saved" awk '
+            BEGIN { n = split(ENVIRON["GONE"], a, "\n"); for (i = 1; i <= n; i++) gone[a[i]] = 1 }
+            { l = $0; gsub(/^[ \t]+|[ \t]+$/, "", l); if (!(l in gone)) print }') || {
+            log_error "Could not read ${BANLIST_FILE}. ${ip} stays banned."; return 1; }
+        _replace_file_checked "$BANLIST_FILE" "${_text:+${_text}$'\n'}" || { log_error "Could not write ${BANLIST_FILE}. ${ip} stays banned."; return 1; }
         _found=true
     fi
 
@@ -6338,13 +6340,17 @@ bans_list() {
 # The rules are read once and changed in one step, because iptables needs longer for each
 # call the more rules there are.
 bans_reapply() {
-    local _line _cmd _rules _add _saved _batch
+    local _line _cmd _rules _add _saved _batch _all=""
     local -A _todo=() _have=()
     if [ -f "$BANLIST_FILE" ]; then
         while read -r _line || [ -n "$_line" ]; do
-            _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" && _todo["$_CIDR"]=1 || true
+            _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" || continue
+            # As in ban_ip: this would close the whole server. The list can come from an archive.
+            if [[ "$_CIDR" == */0 ]]; then _all+=" ${_line}"; else _todo["$_CIDR"]=1; fi
         done < "$BANLIST_FILE"
     fi
+    # Not on stderr, which most callers throw away
+    [ -z "$_all" ] || log_warn "Not banned, because it means every address and would close the whole server, SSH included:${_all}. To take one off the list: mtproxymax unban ${_all##* }" 2>&1
     for _cmd in iptables ip6tables; do
         command -v "$_cmd" >/dev/null 2>&1 || continue
         _rules="" _have=() _batch=false
@@ -6354,7 +6360,8 @@ bans_reapply() {
                 _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" || continue
                 if [ -n "${_todo["$_CIDR"]:-}" ]; then _have["$_CIDR"]=1
                 else _rules+="-D INPUT -s ${_line} -m comment --comment mtproxymax-ban -j DROP"$'\n'; fi
-            done < <(printf '%s\n' "$_saved" | awk '/^-A INPUT -s / && / --comment "?mtproxymax-ban"? / { print $4 }')
+            done < <(printf '%s\n' "$_saved" | awk -v all="$([ "$_cmd" = iptables ] && echo 0.0.0.0/0 || echo 0::/0)" '
+                /^-A INPUT / && / --comment "?mtproxymax-ban"? / { print ($3 == "-s" ? $4 : all) }')
         fi
         for _add in "${!_todo[@]}"; do
             if [ "$_cmd" = iptables ]; then [[ "$_add" != *:* ]] || continue; else [[ "$_add" == *:* ]] || continue; fi
