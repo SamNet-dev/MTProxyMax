@@ -5035,9 +5035,10 @@ _install_state_files() {
     return "$_rc"
 }
 
-# Save the current state before something replaces it. $1: a word for the file name, $2:
-# true when the user passed --force. Sets _SAFETY_BACKUP, empty when there was nothing to
-# save. Returns 1 when it did not work; the caller must stop then.
+# Save the current state before something replaces it. $1: a word for the file name. $2:
+# true or false for a command with --force, "keep" when nothing will be deleted. Sets
+# _SAFETY_BACKUP, empty when there was nothing to save. Returns 1 when it did not work;
+# the caller must stop then.
 _SAFETY_BACKUP=""
 _safety_backup() {
     local _file _base _n=0
@@ -5051,12 +5052,12 @@ _safety_backup() {
         log_info "Current state backed up to: ${_file}"
         return 0
     fi
-    if [ "${2:-false}" = true ]; then
-        log_warn "Could not back up the current state. Going on without a backup because of --force."
-        return 0
-    fi
+    case "${2:-}" in
+        true) log_warn "Could not back up the current state. Going on without a backup because of --force."; return 0 ;;
+        keep) log_warn "Could not back up the current state. Going on, because users and settings are not touched."; return 0 ;;
+    esac
     log_error "Could not back up the current state in ${BACKUP_DIR}, so nothing was changed"
-    log_info "Solve that and try again, or add --force to go on without a backup."
+    [ -z "${2:-}" ] || log_info "Solve that and try again, or add --force to go on without a backup."
     return 1
 }
 
@@ -7694,7 +7695,8 @@ run_snapshot() {
             _list=$(mktemp -d) || return 1
             _TEMP_FILES+=("$_list")
             _write_managed_list "$_list" "${_managed[@]}" &&
-                (umask 077 && tar -czf "${target}.new" -C "$INSTALL_DIR" "${_snap_files[@]}" -C "$_list" MANAGED_FILES 2>/dev/null) &&
+                (cd "$INSTALL_DIR" && cp -pR "${_snap_files[@]}" "$_list/") &&
+                (umask 077 && tar -czf "${target}.new" -C "$_list" . 2>/dev/null) &&
                 chmod 600 "${target}.new" && mv -f "${target}.new" "$target" || {
                     rm -rf "$_list" "${target}.new"; log_error "Failed to create snapshot"; return 1; }
             rm -rf "$_list"
@@ -20066,6 +20068,9 @@ _finish_install() {
     if [ "$_rc" -eq 2 ]; then
         log_warn "INSTALLED, but the proxy has not opened port ${PROXY_PORT} yet, so nobody can connect"
         echo -e "  ${DIM}Check again in a minute:      mtproxymax status${NC}"
+    elif [ "$_rc" -eq 3 ]; then
+        log_warn "INSTALLED, but the proxy was not restarted: it keeps running as before. The message above says why."
+        echo -e "  ${DIM}When that is solved:          mtproxymax restart${NC}"
     else
         log_error "INSTALLATION NOT COMPLETE: the proxy does not run, so there are no links yet"
         echo -e "  ${DIM}The message above says why. The program and your settings are in ${INSTALL_DIR}.${NC}"
@@ -20119,7 +20124,7 @@ run_installer() {
         echo -e "  ${DIM}[2]${NC} Delete everything and set up from scratch"
         echo -e "  ${DIM}[0]${NC} Exit"
         case "$(read_choice "Choice" "1")" in
-            1) _existing=keep ;;
+            1) _existing=keep; _safety_backup reinstall keep ;;
             2)
                 echo ""
                 echo -e "  ${RED}${BOLD}All ${_users} user(s), their keys and limits, and all settings will be deleted.${NC}"
@@ -20129,10 +20134,10 @@ run_installer() {
                 read -r _confirm
                 [ "$_confirm" = delete ] || { log_info "Cancelled. Nothing was changed."; return 0; }
                 _existing=wipe
+                _safety_backup reinstall || exit 1
                 ;;
             *) exit 0 ;;
         esac
-        _safety_backup reinstall || exit 1
     fi
 
     draw_header "INSTALLATION"
@@ -21073,7 +21078,7 @@ show_cli_help() {
     echo -e "    ${GREEN}unban${NC} <ip|cidr>         Remove ban"
     echo -e "    ${GREEN}bans${NC}                    List banned IPs"
     echo -e "    ${GREEN}migrate export${NC} [file]   Export all state to a tarball"
-    echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball"
+    echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball (backs up first)"
     echo -e "    ${GREEN}changelog${NC}               Show release notes since installed version"
     echo -e "    ${GREEN}backup --encrypt${NC}        Create AES-256 encrypted backup"
     echo -e "    ${GREEN}backup autoclean${NC} [days] Delete backups older than N days (default: BACKUP_RETENTION_DAYS)"
@@ -21235,7 +21240,7 @@ show_cli_help() {
     echo -e "  ${BOLD}System:${NC}"
     echo -e "    ${GREEN}install${NC}                 Run installation wizard"
     echo -e "    ${GREEN}menu${NC}                    Open interactive menu"
-    echo -e "    ${GREEN}update${NC}                  Check for updates"
+    echo -e "    ${GREEN}update${NC} [--yes]          Update script and engine (--yes: without asking)"
     echo -e "    ${GREEN}uninstall${NC}               Remove MTProxyMax"
     echo -e "    ${GREEN}version${NC}                 Show version"
     echo -e "    ${GREEN}help${NC}                    Show this help"
