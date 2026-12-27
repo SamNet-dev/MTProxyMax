@@ -60,6 +60,19 @@ save_settings
 secret_add alice "$(key 1)" true >/dev/null 2>&1
 secret_add bob "$(key 2)" true >/dev/null 2>&1
 
+# The first count after an update: weeks of traffic, and nobody knows the days
+ENGINE=$'alice 70 700\nbob 5 50'
+quiet flush_traffic_to_disk
+check "the first count goes to the total" "75|750" "$(cat "$RS/cumulative_traffic")"
+check "and to the quota" 770 "$(quota alice)"
+check "but to no day" "0 0|0 0" "$(sum '*')|$(sum alice)"
+check "which is known from now on" "*|$TODAY|0|0" "$(cat "$NOW")"
+ENGINE=$'alice 71 703\nbob 5 50'
+quiet flush_traffic_to_disk
+check "the next one does" "1 3|1 3" "$(sum '*')|$(sum alice)"
+rm -f "${RS:?}"/*traffic*
+: > "$RS/server_traffic_snapshot"
+
 ENGINE=$'alice 10 100\nbob 1 5'
 quiet flush_traffic_to_disk
 check "a flush counts for the user" "10 100" "$(sum alice)"
@@ -200,6 +213,14 @@ rm -f "${RS:?}"/*traffic*
     set +e
     _in_free_window() { return 1; }
     load_traffic
+    ENGINE=$'carol 70 700\ndave 5 50' STARTED=s0 _bucket_in=0 _bucket_out=0
+    update_traffic
+    check "the first count of the service goes to the total" "75 750" "$(total)"
+    check "and to no day or hour" "0 0 0 0 0" "$(sum '*') $(sum carol) $_bucket_in"
+    rm -f "${RS:?}"/*traffic*
+    : > "$RS/server_traffic_snapshot"
+    _cum_in=0 _cum_out=0 _prev_total_in=0 _prev_total_out=0
+    load_traffic
     ENGINE=$'carol 10 100\ndave 1 5' STARTED=s1
     update_traffic
     check "the service counts for the user" "10 100" "$(sum carol)"
@@ -233,7 +254,7 @@ rm -f "${RS:?}"/*traffic*
     check "the service knows it again after a restart" "36 308 36 308" "$(sum '*') $(total)"
     exit $((TESTS_FAILED > 0))
 ) || TESTS_FAILED=$((TESTS_FAILED + 1))
-TESTS_RUN=$((TESTS_RUN + 9))
+TESTS_RUN=$((TESTS_RUN + 11))
 
 echo
 echo "Ran ${TESTS_RUN} checks, ${TESTS_FAILED} failed"

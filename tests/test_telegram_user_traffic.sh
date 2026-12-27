@@ -183,6 +183,7 @@ save_traffic() { :; }
 sample=300
 update_traffic
 assert_eq 'WEB first observation seeds cumulative traffic' 300 "${_cum_user_in[web-test]:-0}"
+: > "$INSTALL_DIR/relay_stats/server_traffic_snapshot" # the real one is written with the counters
 assert_eq 'WEB first observation does not fabricate earlier history' 0 "${_bucket_user_in[web-test]:-0}"
 sample=''
 update_traffic

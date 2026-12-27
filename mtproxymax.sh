@@ -2821,11 +2821,19 @@ _daily_now_text() {
 
 # Called by the sweep: move the days that are over to daily_traffic. That keeps the last
 # _DAILY_KEEP days that have numbers. Not days of the calendar: a clock that is wrong for a
-# moment would delete everything.
+# moment would delete everything. On a replication slave the users disappear with a sync, so
+# this also removes the days of users who are gone.
 _daily_close() {
-    local _now="${STATS_DIR}/daily_traffic_now" _file="${STATS_DIR}/daily_traffic" _today _old=/dev/null _done _rest _rc=0
+    local _now="${STATS_DIR}/daily_traffic_now" _file="${STATS_DIR}/daily_traffic" _today _old=/dev/null _done _rest _rc=0 _users=""
     printf -v _today '%(%Y-%m-%d)T' -1
-    [ -s "$_now" ] && [ -n "$(awk -F'|' -v today="$_today" '$2 != today { print "x"; exit }' "$_now")" ] || return 0
+    [ -s "$_now" ] || return 0
+    if [ "${REPLICATION_ROLE:-standalone}" = slave ] && [ ${#SECRETS_LABELS[@]} -gt 0 ]; then
+        _users=" ${SECRETS_LABELS[*]} "
+        [ ! -f "${CONFIG_DIR}/.web-import.json" ] || _users+="$(list_web_users 2>/dev/null | cut -d'|' -f1 | tr '\n' ' ')"
+        [ ! -f "$_file" ] || _old="$_file"
+    fi
+    [ -n "$(awk -F'|' -v today="$_today" -v present="$_now" -v users="$_users" '
+        (FILENAME == present && $2 != today) || (users != "" && $1 != "*" && !index(users, " " $1 " ")) { print "x"; exit }' "$_old" "$_now")" ] || return 0
     exec 9>"${STATS_DIR}/.traffic.lock"
     if ! _lock_fd 9; then
         exec 9>&-
@@ -2833,7 +2841,8 @@ _daily_close() {
     fi
     _finish_replacing "$STATS_DIR"
     [ ! -f "$_file" ] || _old="$_file"
-    _done=$(awk -F'|' -v today="$_today" -v keep="$_DAILY_KEEP" -v present="$_now" '
+    _done=$(awk -F'|' -v today="$_today" -v keep="$_DAILY_KEEP" -v present="$_now" -v users="$_users" '
+        users != "" && $1 != "*" && !index(users, " " $1 " ") { next }
         NF != 4 || $2 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || $3 $4 !~ /^[0-9]+$/ { next }
         FILENAME == present && $2 == today { next }
         {
@@ -2850,7 +2859,8 @@ _daily_close() {
         END {
             oldest = (days > keep) ? d[keep] : ""
             for (r = 1; r <= n; r++) if (day[row[r]] >= oldest) printf "%s|%.0f|%.0f\n", row[r], i[row[r]], o[row[r]]
-        }' "$_old" "$_now") && _rest=$(awk -F'|' -v today="$_today" '$2 == today' "$_now") &&
+        }' "$_old" "$_now") && _rest=$(awk -F'|' -v today="$_today" -v users="$_users" '
+            $2 == today && (users == "" || $1 == "*" || index(users, " " $1 " "))' "$_now") &&
         _replace_files_checked "$_file" "${_done}${_done:+$'\n'}" "$_now" "${_rest}${_rest:+$'\n'}" || _rc=1
     exec 9>&-
     return "$_rc"
@@ -3254,6 +3264,10 @@ flush_traffic_to_disk() {
     local -A _live_in=() _live_out=() _known=()
     local all_in=0 all_out=0
     ! _in_free_window || in_happy="true"
+    # The first count after an update: the engine may have counted for weeks, so nobody knows
+    # which days this traffic belongs to. It goes to the totals only.
+    local count_day=true
+    [ -e "${_stats_dir}/server_traffic_snapshot" ] || [ -e "${_stats_dir}/daily_traffic_now" ] || count_day=false
     _DAY_IN=() _DAY_OUT=()
     printf -v _DAY '%(%Y-%m-%d)T' -1
     if $_have_metrics; then
@@ -3302,7 +3316,8 @@ flush_traffic_to_disk() {
             _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
         fi
         # Seen for the first time: older than today if it is more than everybody had since then
-        if [ -n "${_fu_snap_in["$label"]+present}" ] || [ $((di + doo)) -le $((all_in + all_out)) ]; then
+        if [ "$count_day" = true ] &&
+           { [ -n "${_fu_snap_in["$label"]+present}" ] || [ $((di + doo)) -le $((all_in + all_out)) ]; }; then
             _daily_add "$label" "$di" "$doo"
         fi
         _fu_snap_in["$label"]=$ui
@@ -3318,6 +3333,7 @@ flush_traffic_to_disk() {
 
     # The extra instances
     cum_in=$((cum_in + _XD_TOTAL_IN)) cum_out=$((cum_out + _XD_TOTAL_OUT))
+    [ "$count_day" = true ] || all_in=0 all_out=0
     _daily_add "*" "$((all_in + _XD_TOTAL_IN))" "$((all_out + _XD_TOTAL_OUT))"
     for label in "${!_XD_IN[@]}"; do
         [ -n "${_known[$label]:-}" ] || continue
@@ -6693,6 +6709,7 @@ _keep_archive_data() {
     # A save made while the counters were being replaced: finish that here
     _finish_replacing "${_dir}/${STATS_DIR##*/}"
     find "$_dir" -type f \( -name '.mtproxymax.*' -o -name '.replace_files*' \) -exec rm -f {} + || return 1
+    _merge_periodic_since "$_dir" || return 1
     [ -z "$_left" ] || log_warn "Not part of a save, so not taken over from the archive:${_left}"
 }
 
@@ -7575,6 +7592,107 @@ _mark_rows() {
 # State: .auto_rotate_log (last rotation per label as epoch)
 _AUTO_ROTATE_LOG="${INSTALL_DIR}/relay_stats/.auto_rotate_log"
 
+# ── The first time after an update ──
+# Up to v1.5-LTS only the bot did the regular work. On a server without it, auto-rotate and
+# the clean-up of old backups were set but never happened. So that they do not hit all old
+# keys and backups at once, ages count from the update at the earliest. The file holds that
+# moment (epoch). It is written once and never by a later update.
+_PERIODIC_SINCE_FILE="${INSTALL_DIR}/relay_stats/.periodic_since"
+_SINCE=0
+_PERIODIC_NEW=false
+
+# Call it before the background service of this version starts for the first time.
+# .migrate.lock is empty as long as no version with the service has finished a step here.
+_note_periodic_since() {
+    [ ! -s "${INSTALL_DIR}/.migrate.lock" ] && [ ! -e "$_PERIODIC_SINCE_FILE" ] && ! telegram_service_running || return 0
+    mkdir -p "$STATS_DIR" && _replace_file_checked "$_PERIODIC_SINCE_FILE" "$(date +%s)"$'\n'
+}
+
+# Also after a version whose bot ran: see _DDNS_HOLD_FILE
+_note_ddns_hold() {
+    [ ! -s "${INSTALL_DIR}/.migrate.lock" ] && [ "${DDNS_ENABLED:-false}" = true ] && [ ! -e "$_DDNS_RESULT_FILE" ] || return 0
+    : > "$_DDNS_HOLD_FILE"
+}
+
+# Set _SINCE to that moment, 0 when there is none. $1: another file than ours. One in the
+# future (the clock was ahead then) becomes now, or nothing would happen for a long time.
+_load_periodic_since() {
+    local _now
+    _SINCE=0
+    { read -r _SINCE < "${1:-$_PERIODIC_SINCE_FILE}"; } 2>/dev/null || true
+    [[ "$_SINCE" =~ ^[1-9][0-9]{0,11}$ ]] || { _SINCE=0; return 0; }
+    _now=$(date +%s)
+    [ "$_SINCE" -gt "$_now" ] || return 0
+    _SINCE="$_now"
+    [ -n "${1:-}" ] || [ ! -w "$_PERIODIC_SINCE_FILE" ] || _replace_file_checked "$_PERIODIC_SINCE_FILE" "${_now}"$'\n' || true
+}
+
+# An unpacked archive in folder $1 replaces the statistics, and this moment is among them.
+# The later one of the two servers counts. When auto-rotate is on in the archive but never
+# ran on its server (it would have made its log), the moment is now.
+_merge_periodic_since() {
+    local _stats="$1/${STATS_DIR##*/}" _theirs
+    [ -d "$_stats" ] || return 0
+    _load_periodic_since "${_stats}/${_PERIODIC_SINCE_FILE##*/}"
+    _theirs="$_SINCE"
+    _load_periodic_since
+    [ "$_theirs" -le "$_SINCE" ] || _SINCE="$_theirs"
+    if [ ! -e "${_stats}/${_AUTO_ROTATE_LOG##*/}" ] &&
+       grep -c "^SECRET_AUTO_ROTATE_DAYS='[1-9]" "$1/${SETTINGS_FILE##*/}" >/dev/null 2>&1; then
+        _SINCE=$(date +%s)
+    fi
+    [ "$_SINCE" -gt 0 ] || return 0
+    _replace_file_checked "${_stats}/${_PERIODIC_SINCE_FILE##*/}" "${_SINCE}"$'\n' ||
+        { log_error "Could not prepare the files (is the disk full?). Nothing was changed."; return 1; }
+}
+
+# What does not happen yet because of that. $1: rotate or backup, everything without it.
+# Prints nothing when it does not matter (any more).
+_periodic_hint() {
+    local _days _from _start
+    if [ -z "${1:-}" ] && [ -e "$_DDNS_HOLD_FILE" ] && [ "${DDNS_ENABLED:-false}" = true ]; then
+        log_info "DDNS checks ${DDNS_RECORD_NAME} every 5 minutes now. If the record points to another address, it stays so until you run: mtproxymax ddns run"
+    fi
+    _load_periodic_since
+    [ "$_SINCE" -gt 0 ] || return 0
+    _from=$(_local_from_epoch "$_SINCE" '+%Y-%m-%d')
+    _days="${SECRET_AUTO_ROTATE_DAYS:-0}"
+    if [ "${1:-rotate}" = rotate ] && [ "$_days" -gt 0 ] && [ "${REPLICATION_ROLE:-standalone}" != slave ] &&
+       _is_recent "$_SINCE" "$((_days * 86400))"; then
+        _start=$(_local_from_epoch "$((_SINCE + _days * 86400))" '+%Y-%m-%d')
+        log_info "Auto-rotate (${_days} days) starts to act on ${_start}: keys from before the update count from ${_from}. Turn it off: mtproxymax auto-rotate off"
+    fi
+    _days="${BACKUP_RETENTION_DAYS:-30}"
+    if [ "${1:-backup}" = backup ] && [ "$_days" -gt 0 ] && _is_recent "$_SINCE" "$((_days * 86400))"; then
+        _find_old_backups "$_days"
+        [ ${#_OLD_BACKUPS[@]} -gt 0 ] || return 0
+        _start=$(_local_from_epoch "$((_SINCE + _days * 86400))" '+%Y-%m-%d')
+        log_info "${#_OLD_BACKUPS[@]} old file(s) in ${BACKUP_DIR} will be deleted from ${_start} on (backups are kept ${_days} days, the 3 newest always). Copy what you need, or set BACKUP_RETENTION_DAYS='0' in settings.conf"
+    fi
+}
+
+# Shown once, by the first command after such an update
+_periodic_notice() {
+    local _n _on=""
+    echo ""
+    log_warn "New on this server: a background service now does the regular work, also without the Telegram bot."
+    [ "${REPLICATION_ROLE:-standalone}" = slave ] ||
+        log_info "Users over their quota, pool or expiry date are turned off within 5 minutes"
+    if [ -s "$_QUOTA_RESET_FILE" ]; then
+        _n=$(grep -c '|' "$_QUOTA_RESET_FILE" || true)
+        log_info "Monthly quota reset (${_n} user(s)): who was due this month starts at 0 again before that"
+    fi
+    _periodic_hint
+    load_cloud_backup_config 2>/dev/null || true
+    [ "${CLOUD_BACKUP_ENABLED:-false}" != true ] ||
+        log_info "Cloud backup: a new backup is sent every day (${CLOUD_BACKUP_MODE:-telegram}), the first one in a few minutes. Turn it off: mtproxymax backup-cloud off"
+    ! _failover_enabled || _on+=", upstream failover"
+    [ "${AUTO_HEAL_ENABLED:-false}" != true ] || _on+=", auto-heal"
+    [ "${PORTAL_ENABLED:-false}" != true ] || _on+=", portal pages"
+    [ -z "$_on" ] || log_info "It also runs what is switched on: ${_on#, }"
+    echo ""
+}
+
 secret_check_auto_rotate() {
     local days="${SECRET_AUTO_ROTATE_DAYS:-0}"
     [ "$days" = "0" ] || [ -z "$days" ] && return 0
@@ -7591,6 +7709,7 @@ secret_check_auto_rotate() {
     local -A _rotated=()
     local _rl _rt
     while IFS='|' read -r _rl _rt; do [ -z "$_rl" ] || _rotated["$_rl"]="$_rt"; done < "$_AUTO_ROTATE_LOG"
+    _load_periodic_since
 
     for label in "${labels[@]}"; do
         i=$(_get_secret_idx "$label")
@@ -7609,6 +7728,8 @@ secret_check_auto_rotate() {
                 continue
             }
         fi
+        # Older than the update: see _note_periodic_since
+        [ "$last" -ge "$_SINCE" ] || last="$_SINCE"
         local age=$((now - last))
         if [ "$age" -ge "$threshold" ]; then
             if secret_rotate "$label" &>/dev/null; then
@@ -7620,22 +7741,67 @@ secret_check_auto_rotate() {
 }
 
 # ── Backup autoclean ──
+# Put the files in BACKUP_DIR that are older than $1 days into _OLD_BACKUPS. Only names that
+# we give ourselves, and never the 3 newest backups of the data. Other files belong to the
+# admin. _BACKUPS_KEPT is the number of our files that are not in the list.
+_OLD_BACKUPS=() _BACKUPS_KEPT=0
+_find_old_backups() {
+    local _f _n=0
+    local -A _old=()
+    _OLD_BACKUPS=() _BACKUPS_KEPT=0
+    while IFS= read -r _f; do
+        [ -z "$_f" ] || _old["${_f##*/}"]=1
+    done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+$1" 2>/dev/null)
+    while IFS= read -r _f; do
+        if [[ "$_f" =~ ^mtproxymax-(before-[a-z]+-)?[0-9]{8}-[0-9]{6}(-[0-9]+)?\.tar\.gz(\.enc)?$ ]] ||
+           [[ "$_f" =~ ^pre-migrate-[0-9]+\.tar\.gz$ ]]; then
+            _n=$((_n + 1))
+            [ "$_n" -gt 3 ] || { _BACKUPS_KEPT=$((_BACKUPS_KEPT + 1)); continue; }
+        else
+            # The script from before an update
+            [[ "$_f" =~ ^mtproxymax\.v[A-Za-z0-9._-]+\.[0-9]+$ ]] || continue
+        fi
+        if [ -n "${_old["$_f"]:-}" ]; then _OLD_BACKUPS+=("${BACKUP_DIR}/${_f}"); else _BACKUPS_KEPT=$((_BACKUPS_KEPT + 1)); fi
+    done < <(ls -1t "$BACKUP_DIR" 2>/dev/null)
+}
+
 backup_autoclean() {
-    local days="${1:-${BACKUP_RETENTION_DAYS:-30}}"
-    [[ "$days" =~ ^[0-9]+$ ]] || { log_error "Days must be a positive integer"; return 1; }
+    local days="${1:-${BACKUP_RETENTION_DAYS:-30}}" _f removed=0
+    [[ "$days" =~ ^[0-9]{1,6}$ ]] || { log_error "Days must be a positive integer"; return 1; }
+    days=$((10#$days))
     [ "$days" -le 0 ] && { log_info "Autoclean disabled (0 = keep all)"; return 0; }
     [ -d "$BACKUP_DIR" ] || return 0
 
-    local before=0 after=0
-    before=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || true)
-    find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+${days}" -delete 2>/dev/null || \
-        find "$BACKUP_DIR" -maxdepth 1 -type f -mtime "+${days}" -exec rm -f {} + 2>/dev/null || true
-    after=$(find "$BACKUP_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || true)
-    [[ "${before:-0}" =~ ^[0-9]+$ ]] || before=0
-    [[ "${after:-0}" =~ ^[0-9]+$ ]] || after=0
+    _find_old_backups "$days"
+    for _f in "${_OLD_BACKUPS[@]}"; do
+        if rm -f -- "$_f"; then removed=$((removed + 1)); else _BACKUPS_KEPT=$((_BACKUPS_KEPT + 1)); fi
+    done
+    log_success "Removed ${removed} backup(s) older than ${days} day(s) (${_BACKUPS_KEPT} remaining; the 3 newest and files with other names are never removed)"
+}
 
-    local removed=$((before - after))
-    log_success "Removed ${removed} backup(s) older than ${days} day(s) (${after} remaining)"
+# The same from the sweep, by the setting. After an update see _note_periodic_since.
+_backup_autoclean_if_due() {
+    local _days="${BACKUP_RETENTION_DAYS:-30}"
+    [ "$_days" -gt 0 ] 2>/dev/null || return 0
+    _load_periodic_since
+    ! _is_recent "$_SINCE" "$((_days * 86400))" || return 0
+    backup_autoclean "$_days"
+}
+
+# Remove what a power cut or a killed command left in our folders: temporary files and
+# half-unpacked archives, with user keys in them. By the time of the last change of the inode:
+# tar gives an unpacked folder the date from the archive. .web-restore.* stays, it can be the
+# only copy after a failed rollback.
+_clean_leftovers() {
+    local _dir
+    for _dir in "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR" "$SSL_DIR" "$PROFILES_DIR" "$PORTAL_DIR" \
+        "${INSTALL_DIR}/evacuation" "${INSTALL_DIR}/exports" "$GEOBLOCK_CACHE_DIR"; do
+        # The list says that the files are still needed: see _finish_replacing
+        [ -d "$_dir" ] && [ ! -e "${_dir}/.replace_files" ] || continue
+        find "$_dir" -maxdepth 1 -ctime +0 \( \
+            -type f \( -name '.mtproxymax.??????' -o -name '.web-candidate.??????' -o -name '.web-original.??????' -o -name '.web-baseline.??????' \) -o \
+            -type d \( -name '.rst-stage.??????' -o -name '.new.??????' \) \) -exec rm -rf {} + 2>/dev/null || true
+    done
 }
 
 # ── Secret Templates ──
@@ -9798,6 +9964,10 @@ EOF
 
 # Result of the last DDNS check: "epoch|ok or failed|message"
 _DDNS_RESULT_FILE="${INSTALL_DIR}/.ddns_last"
+# Up to v1.5-LTS nothing ran DDNS regularly. A record that points to another address after the
+# update can be meant that way, so while this file exists the sweep does not change it. It
+# goes when the record is right, or with a "ddns run" or "ddns set" by the admin.
+_DDNS_HOLD_FILE="${INSTALL_DIR}/.ddns_hold"
 
 _ddns_failed() {
     log_error "$1"
@@ -9828,6 +9998,7 @@ run_ddns() {
         run|update)
             check_root
             load_settings
+            [ "${2:-}" = auto ] || rm -f "$_DDNS_HOLD_FILE"
             if [ "${DDNS_ENABLED:-false}" != "true" ] || [ -z "${DDNS_CF_TOKEN:-}" ]; then
                 log_error "DDNS is not enabled or configured. Run: mtproxymax ddns set <token> <zone_id> <record_name>"
                 return 1
@@ -9862,10 +10033,16 @@ run_ddns() {
                 return 1
             fi
             if [ "$old_ip" = "$cur_ip" ]; then
-                rm -f "$_cf_cfg"
+                rm -f "$_cf_cfg" "$_DDNS_HOLD_FILE"
                 log_success "DNS record '${DDNS_RECORD_NAME}' is already up to date (${cur_ip})."
                 _ddns_result ok "${cur_ip}"
                 return 0
+            fi
+
+            if [ "${2:-}" = auto ] && [ -e "$_DDNS_HOLD_FILE" ]; then
+                rm -f "$_cf_cfg"
+                _ddns_failed "The record points to ${old_ip:-another address}, this server has ${cur_ip}. Not changed since the update. To change it now and from then on by itself: mtproxymax ddns run"
+                return 1
             fi
 
             log_info "Updating DNS record from ${old_ip:-unknown} to ${cur_ip}..."
@@ -16684,7 +16861,8 @@ _finish_update() {
         # Its lock file names the script that the bot runs already.
         [ "$(cat "${INSTALL_DIR}/.migrate.lock" 2>/dev/null)" = "${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" ] ||
             log_info "The bot restarts with the new version in a moment"
-    elif { [ "$_ready" = true ] && _wait_background_service; } || { ensure_background_service && _wait_background_service; }; then
+    elif { [ "$_ready" = true ] && _wait_background_service; } ||
+         { _note_periodic_since && ensure_background_service && _wait_background_service; }; then
         log_success "Background service is running"
     else
         log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
@@ -16693,6 +16871,7 @@ _finish_update() {
     if is_proxy_running && _engine_restart_pending; then
         log_warn "The proxy still runs with its old configuration. Restart it when a short break is fine: mtproxymax restart"
     fi
+    [ "$_PERIODIC_NEW" = true ] || _periodic_hint
     return "$_rc"
 }
 
@@ -22583,9 +22762,13 @@ update_traffic() {
         exec 9>&-
         return 0
     fi
-    local delta_in="$_SRV_NEW_IN" delta_out="$_SRV_NEW_OUT"
+    local delta_in="$_SRV_NEW_IN" delta_out="$_SRV_NEW_OUT" count_day=true
     _cum_in=$((_cum_in + delta_in))
     _cum_out=$((_cum_out + delta_out))
+    # The first count after an update (see flush_traffic_to_disk): to the totals only
+    if [ ! -e "${_tdir}/server_traffic_snapshot" ] && [ ! -e "${_tdir}/daily_traffic_now" ]; then
+        count_day=false delta_in=0 delta_out=0
+    fi
     # Accumulate the same corrected delta into the history bucket. Doing it
     # here rather than re-deriving it later means the restart handling above is
     # inherited by construction instead of duplicated.
@@ -22657,12 +22840,13 @@ update_traffic() {
         fi
         _seen_user_in["$label"]=$(( ${_seen_user_in["$label"]:-0} + du ))
         _seen_user_out["$label"]=$(( ${_seen_user_out["$label"]:-0} + dou ))
-        if [ "$first_web_sample" = false ]; then
+        if [ "$first_web_sample" = false ] && [ "$count_day" = true ]; then
             _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
             _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
         fi
         # Seen for the first time: older than today if it is more than everybody had since then
-        if [ -n "${_prev_user_in[$label]+present}" ] || [ $((du + dou)) -le $((delta_in + delta_out)) ]; then
+        if [ "$count_day" = true ] &&
+           { [ -n "${_prev_user_in[$label]+present}" ] || [ $((du + dou)) -le $((delta_in + delta_out)) ]; }; then
             _daily_add "$label" "$du" "$dou"
         fi
         _prev_user_in["$label"]=$ui
@@ -26329,7 +26513,14 @@ while true; do
         if [ "${TELEGRAM_HISTORY_ENABLED:-true}" = "true" ] && \
            [ $(( _tick - _last_hist_prune )) -ge 86400 ]; then
             _last_hist_prune=$_tick
-            history_prune "${TELEGRAM_HISTORY_RETENTION_DAYS:-7}" "$_now" &
+            # Samples from before an update are kept as long as new ones. The file: see
+            # _note_periodic_since in the manager.
+            _since=""
+            { read -r _since < "${INSTALL_DIR}/relay_stats/.periodic_since"; } 2>/dev/null
+            [[ "$_since" =~ ^[1-9][0-9]{0,11}$ ]] || _since=0
+            if [ "$_since" -gt "$_now" ] || [ $((_now - _since)) -ge $((${TELEGRAM_HISTORY_RETENTION_DAYS:-7} * 86400)) ]; then
+                history_prune "${TELEGRAM_HISTORY_RETENTION_DAYS:-7}" "$_now" &
+            fi
         fi
         [ "${PORTAL_ENABLED:-false}" = "true" ] && "${INSTALL_DIR}/mtproxymax" portal generate &>/dev/null
 
@@ -27950,9 +28141,14 @@ run_installer() {
 
     if [ "$_existing" = keep ]; then
         load_settings && load_secrets || exit 1
+        # The same as an update when the old version had no background service
+        [ -e "$_PERIODIC_SINCE_FILE" ] || _PERIODIC_NEW=true
+        _note_ddns_hold && _note_periodic_since || { log_error "Installation stopped (is the disk full?). Nothing was changed."; exit 1; }
+        [ -e "$_PERIODIC_SINCE_FILE" ] || _PERIODIC_NEW=false
         _install_program_files || exit 1
         _finish_install || exit 1
         show_install_summary
+        [ "$_PERIODIC_NEW" = false ] || _periodic_notice
         _installer_open_menu
         return
     fi
@@ -28884,6 +29080,7 @@ list_backups() {
         local size; size=$(du -h "$f" 2>/dev/null | awk '{print $1}')
         echo -e "  ${BOLD}$(basename "$f")${NC}  ${DIM}(${size})${NC}"
     done
+    _periodic_hint backup
     echo ""
 }
 
@@ -29457,6 +29654,7 @@ show_status() {
     if _engine_update_due; then
         echo -e "  ${YELLOW}Engine update to v${TELEMT_MIN_VERSION}-${TELEMT_COMMIT} is waiting:${NC} mtproxymax update"
     fi
+    _periodic_hint
     echo ""
 }
 
@@ -30160,8 +30358,9 @@ cli_main() {
             [ "${TLS_PAD_ENABLED:-false}" = "true" ] || sync_domain_cert_len "false" "true" 2>/dev/null || true
             load_cloud_backup_config 2>/dev/null || true
             [ "${CLOUD_BACKUP_ENABLED:-false}" != "true" ] || _backup_cloud_daily >/dev/null 2>&1 || true
-            [ "${DDNS_ENABLED:-false}" != "true" ] || run_ddns run >/dev/null 2>&1 || true
-            [ "${BACKUP_RETENTION_DAYS:-30}" -gt 0 ] 2>/dev/null && backup_autoclean "${BACKUP_RETENTION_DAYS}" >/dev/null 2>&1 || true
+            [ "${DDNS_ENABLED:-false}" != "true" ] || run_ddns run auto >/dev/null 2>&1 || true
+            _backup_autoclean_if_due >/dev/null 2>&1 || true
+            _clean_leftovers || true
             if [ -f "$CONNECTION_LOG" ] && [ "$(wc -c < "$CONNECTION_LOG" 2>/dev/null || echo 0)" -gt 52428800 ]; then
                 tail -n 50000 "$CONNECTION_LOG" > "${CONNECTION_LOG}.tmp" 2>/dev/null && mv "${CONNECTION_LOG}.tmp" "$CONNECTION_LOG" 2>/dev/null || true
             fi
@@ -30177,6 +30376,7 @@ cli_main() {
             local _val="${1:-}"
             if [ -z "$_val" ]; then
                 echo -e "  Auto-rotate: ${SECRET_AUTO_ROTATE_DAYS:-0} days ${DIM}(0 = disabled)${NC}"
+                _periodic_hint rotate
                 return
             fi
             check_root
@@ -30190,6 +30390,7 @@ cli_main() {
             fi
             save_settings || return 1
             log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days"
+            _periodic_hint rotate
             ;;
 
         template)
@@ -32430,9 +32631,9 @@ apply_web_config() {
         rm -f "$original"
         restart_proxy_container || true
     else
+        # Another name keeps it: the background service removes old temp files
+        mv -f "$original" "${CONFIG_DIR}/config.toml.before-web" 2>/dev/null && original="${CONFIG_DIR}/config.toml.before-web"
         log_error "Could not put it back. The previous config is ${original}"
-        # Keep it: temp files are deleted when this command ends
-        cp -p "$original" "${CONFIG_DIR}/config.toml.before-web" 2>/dev/null && log_info "Copy: ${CONFIG_DIR}/config.toml.before-web"
     fi
     return 1
 }
@@ -34300,7 +34501,7 @@ show_settings_menu() {
                 echo ""
                 echo -e "  ${BOLD}Secret auto-rotate policy${NC}"
                 echo -e "  ${DIM}Automatically rotate all secrets older than N days.${NC}"
-                echo -e "  ${DIM}Set to 0 to disable. Bot daemon enforces every 5 min.${NC}"
+                echo -e "  ${DIM}Set to 0 to disable. The background service checks every 5 min.${NC}"
                 echo ""
                 echo -e "  Current: ${SECRET_AUTO_ROTATE_DAYS:-0} days"
                 echo -en "  ${BOLD}New value (days, 0=disabled):${NC} "
@@ -34320,7 +34521,7 @@ show_settings_menu() {
                         continue
                     fi
                     SECRET_AUTO_ROTATE_DAYS="$_new_auto_rotate"
-                    save_settings && log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days" || true
+                    save_settings && log_success "Auto-rotate policy: ${SECRET_AUTO_ROTATE_DAYS} days" && _periodic_hint rotate || true
                 fi
                 press_any_key
                 ;;
@@ -35579,7 +35780,7 @@ _post_update_migrate() {
     [ -f "$SETTINGS_FILE" ] && [ "${BASH_SOURCE[0]}" -ef "${INSTALL_DIR}/mtproxymax" ] || return 0
     [ "$(id -u)" -eq 0 ] || return 0
     case "${1:-}" in install|uninstall|stop|_run-*) return 0 ;; esac
-    local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false _restarted=false
+    local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false _restarted=false _noted=false
     _new="${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" || return 0
     [ "$(cat "$_lock" 2>/dev/null)" != "$_new" ] || return 0
     if _started_by_background_service; then
@@ -35593,6 +35794,7 @@ _post_update_migrate() {
         exec {_fd}>&-
         return 0
     fi
+    [ ! -e "$_PERIODIC_SINCE_FILE" ] || _noted=true
     # Success means: the service was told to restart
     if (
         # Nothing that keeps running may inherit the lock, hence the inner subshells
@@ -35602,6 +35804,8 @@ _post_update_migrate() {
         "restart "*" ${_new}") ;;
         *)
             load_settings || exit 1
+            # First of all, and before the service can start
+            _note_ddns_hold && _note_periodic_since || exit 1
             # Some old values are converted when they are loaded; the bot reads the file itself
             save_settings || exit 1
             [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
@@ -35647,12 +35851,19 @@ _post_update_migrate() {
         exit "$_rc"
     ) </dev/null >/dev/null 2>&1; then _restarted=true; fi
     exec {_fd}>&-
+    [ "$_noted" = true ] || [ ! -e "$_PERIODIC_SINCE_FILE" ] || _PERIODIC_NEW=true
     # The restarted service sweeps again in a moment
     [ "$_from_service" = false ] || [ "$_restarted" = false ] || exit 0
 }
 
 main() {
     _wants_help "$@" || _post_update_migrate "$@"
+    if [ "$_PERIODIC_NEW" = true ]; then
+        # Not to stdout: scripts read that
+        (load_settings; _periodic_notice) >&2 || true
+        # The menu clears the screen
+        case "${1:-menu}" in menu) [ ! -t 0 ] || press_any_key ;; esac
+    fi
     cli_main "$@"
 }
 

@@ -697,6 +697,8 @@ mtproxymax secret rotate --all                 # Do it
 
 TUI: **Secrets > [q] Monthly reset** and **[r] Rotate all**, **Settings > [a] Auto-rotate policy**.
 
+In v1.5 only the Telegram bot did this work. If `auto-rotate` was set on a server without the bot, no key is rotated right after the update: keys from before it count from the day of the update. `mtproxymax auto-rotate` and `status` name the date.
+
 </details>
 
 <details>
@@ -705,7 +707,7 @@ TUI: **Secrets > [q] Monthly reset** and **[r] Rotate all**, **Settings > [a] Au
 ### 🌐 DevOps Clustering & Load Balancing Export
 
 - **Layer-4 Load Balancer Exporter (`mtproxymax export-lb [haproxy|nginx]`):** Generates production-ready HAProxy (`haproxy.cfg`) and Nginx Stream (`nginx.conf`) configuration snippets with TCP pass-through, plus PROXY protocol headers if you switched them on. With the PROXY protocol on, set the addresses of your load balancer as trusted (Settings menu): an empty list there means that nobody can connect.
-- **Cloudflare Dynamic DNS (`mtproxymax ddns set <token> <zone_id> <record>`):** Automatically detects server public IP changes and updates Cloudflare DNS A records via API v4. The background service checks it about every 5 minutes; `ddns run` checks it now, `ddns status` shows the last result.
+- **Cloudflare Dynamic DNS (`mtproxymax ddns set <token> <zone_id> <record>`):** Automatically detects server public IP changes and updates Cloudflare DNS A records via API v4. The background service checks it about every 5 minutes; `ddns run` checks it now, `ddns status` shows the last result. v1.5 never checked by itself: if the record points to another address after the update, it stays so until you run `ddns run` once.
 - **Forensic Diagnostics Dump (`mtproxymax diag-dump`):** Bundles kernel networking state, routing tables, active iptables rules, container inspect logs, and a redacted settings archive into a clean `.tar.gz` diagnostic package.
 - **Configuration Snapshots (`mtproxymax snapshot create <name>`):** Creates self-contained point-in-time tarball snapshots of all proxy settings, secrets, upstreams, domain pools, and geoblocks with one-click restoration (`mtproxymax snapshot restore <name>`, see [Config Profiles](#-config-profiles) for what a restore does).
 
@@ -940,11 +942,11 @@ mtproxymax traffic daily --days 90 --json # For scripts
   <img src="assets/traffic-daily.png" alt="mtproxymax traffic daily: download and upload per day with a bar chart (example data)" width="720"/>
 </p>
 
-- Recording starts with the update to this version. Days before that are not known.
+- Recording starts with the update to this version. Days before that are not known, so traffic that was not counted yet at the update goes to the totals only.
 - The days get the same bytes as the totals, at the same moment. A quota or traffic reset, a restart and a rename do not change them. Traffic in free hours counts here, but not for the quota.
 - Days follow the clock and time zone of the server. The background service writes once a minute, so up to a minute around midnight can count for the next day, and a crash of the engine or a power cut can lose the last minute.
 - Days with `no data`: the background service or the server was off.
-- Removing a user deletes the days of that user. The server total keeps them.
+- Removing a user deletes the days of that user, on a replication slave within 5 minutes after the sync. The server total keeps them.
 - Backups and `migrate export` include the days. Replication does not: each server counts its own traffic.
 
 The Telegram bot has a history of its own, for hours instead of days: it
@@ -1075,7 +1077,7 @@ mtproxymax backup restore-encrypted file.tar.gz.enc
 mtproxymax backup autoclean 30             # Delete backups older than 30 days
 ```
 
-Set `BACKUP_RETENTION_DAYS` in settings.conf for automatic cleanup by the background service.
+The background service deletes backups after `BACKUP_RETENTION_DAYS` in settings.conf (30 by default, `0` keeps all). The 3 newest data backups always stay, whatever their age, and so do files that MTProxyMax did not name itself. On a server that ran v1.5 without the Telegram bot, ages count from the update: nothing is deleted in the first 30 days, and `mtproxymax backups` and `status` name the date.
 
 **Server migration** — pack everything into a tarball and transfer:
 
