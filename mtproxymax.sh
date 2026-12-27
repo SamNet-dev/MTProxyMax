@@ -10881,6 +10881,8 @@ run_leak_scan() {
     if [ "$leaks_found" -eq 0 ]; then
         echo -e "  ✅ ${GREEN}Clean Scan:${NC} No secret is connected from more than ${thresh} IP addresses right now."
     fi
+    load_instances 2>/dev/null || true
+    [ "${#INSTANCE_PORTS[@]}" -eq 0 ] || echo -e "  ${YELLOW}Only port ${PROXY_PORT:-443} was checked, not the extra port instances.${NC}"
     echo -e "  ${DIM}Only current connections count. One phone can have 2 addresses while it changes between Wi-Fi and mobile data.${NC}"
     echo -e "  Usage: mtproxymax leak-scan [number of IP addresses]\n"
 }
