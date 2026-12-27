@@ -167,9 +167,12 @@ sed '/^exec 7>/,$d' "$BOT" > "$T/functions.sh"
     check "bot: exactly one" 1 "$(grep -c . "$T/calls")"
     rm -f "$T/fail"
     say "/mp_rotate --all" >/dev/null
-    check "bot: /mp_rotate --all does not rotate every key" "" "$(cat "$T/calls")"
-    say "/mp_add --help" >/dev/null
-    check "bot: text from users is no request for help" "secret add --help true" "$(cat "$T/calls")"
+    # What the manager does with it is in test_v151_round2_merge.sh
+    check "bot: /mp_rotate --all goes to the manager as text, not as an option" "secret rotate --all true" "$(cat "$T/calls")"
+    has "bot: a new user cannot look like an option" "Invalid label" "$(say "/mp_add --help")"
+    check "bot: and the manager is not asked" "" "$(cat "$T/calls")"
+    say "/redeem --help" >/dev/null
+    check "bot: text from users is no request for help" "voucher redeem --help tg_111 true" "$(cat "$T/calls")"
 
     printf 'MTP-1|0|7|5|2|vip_gold|ACTIVE|x|-|-\n' > "$INSTALL_DIR/vouchers.conf"
     has "bot: a tier name is escaped" 'vip\_gold' "$(_tg_voucher_lines)"

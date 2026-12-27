@@ -2474,9 +2474,24 @@ _fetch_all_metrics() {
 #   port|@|start time of the container      port|label|in|out
 # The first time (after an update from a version without this file) an instance that runs
 # already is only noted: its earlier traffic was never counted and is not billed now.
-# The background service gets copies of the next three functions (declare -f).
+# The background service gets copies of the functions down to _instance_snapshot_text, as far
+# as it needs them (declare -f).
 declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
 _XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
+
+# engine_traffic_start does the same for the primary engine: the start time of the container
+# that user_traffic_snapshot and global_traffic_snapshot belong to.
+_engine_start_time() {
+    docker inspect -f '{{if .State.Running}}{{.State.StartedAt}}{{end}}' "${CONTAINER_NAME:-mtproxymax}" 2>/dev/null || true
+}
+
+# Did the primary engine, started at $1, start after these snapshots were made? Then it
+# counts from 0, even when its counters are higher than the snapshots by now.
+_engine_is_new() {
+    local _was=""
+    { read -r _was < "${INSTALL_DIR}/relay_stats/engine_traffic_start"; } 2>/dev/null || true
+    [ -n "$1" ] && [ -n "$_was" ] && [ "$1" != "$_was" ]
+}
 
 # Print the metrics of all extra instances that answer
 _instance_metrics() {
@@ -2682,6 +2697,7 @@ get_cumulative_proxy_stats() {
     fi
     [[ "${snap_in:-0}" =~ ^[0-9]+$ ]] || snap_in=0
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
+    ! _engine_is_new "$(_engine_start_time)" || snap_in=0 snap_out=0
 
     local live_in=0 live_out=0 conns=0 have_metrics=true
     _fetch_metrics >/dev/null || have_metrics=false
@@ -2749,6 +2765,7 @@ _load_all_cumulative_user_stats() {
             _snap_in["$_l"]=$_i; _snap_out["$_l"]=$_o
         done < "$_snap_file"
     fi
+    if _engine_is_new "$(_engine_start_time)"; then _snap_in=() _snap_out=(); fi
 
     # Fetch metrics once
     local _m=""
@@ -2917,9 +2934,12 @@ flush_traffic_to_disk() {
     [[ "${snap_gout:-0}" =~ ^[0-9]+$ ]] || snap_gout=0
 
     # Fetch current live metrics
-    local _metrics _have_metrics=false
+    local _metrics _have_metrics=false _start
+    _start=$(_engine_start_time)
+    _METRICS_CACHE=""
     _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
-    [ -n "$_metrics" ] && _have_metrics=true
+    # Only counters that surely belong to the engine that ran before and after
+    [ -n "$_metrics" ] && [ "$(_engine_start_time)" = "$_start" ] && _have_metrics=true
     _read_instance_traffic || true
     # Nothing new to add. The snapshots must stay as they are: with zeros in them, an
     # engine that only did not answer for a moment would have all its traffic added again.
@@ -2932,6 +2952,10 @@ flush_traffic_to_disk() {
     local -A _live_in=() _live_out=() _known=()
     ! _in_free_window || in_happy="true"
     if $_have_metrics; then
+        if _engine_is_new "$_start"; then
+            snap_gin=0 snap_gout=0
+            for _l in "${!_fu_snap_in[@]}"; do _fu_snap_in["$_l"]=0 _fu_snap_out["$_l"]=0; done
+        fi
         # Global traffic delta
         cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         cur_gout=$(echo "$_metrics" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -2999,6 +3023,7 @@ flush_traffic_to_disk() {
     local -a _files=("${_stats_dir}/.traffic_reset_pending" $'flush\n'
         "$_tf" "${cum_in}|${cum_out}"$'\n' "$_utf" "$_users" "$_snap" "$_snaps"
         "${_stats_dir}/global_traffic_snapshot" "${cur_gin}|${cur_gout}"$'\n')
+    ! $_have_metrics || _files+=("${_stats_dir}/engine_traffic_start" "${_start}${_start:+$'\n'}")
     if [ "$_XS_CHANGED" = true ]; then
         _instance_snapshot_text
         _files+=("${_stats_dir}/instance_traffic_snapshot" "$_XS_TEXT")
@@ -3012,9 +3037,11 @@ flush_traffic_to_disk() {
 }
 
 # Before something that needs all counters on the disk. Without extra instances the
-# callers handle the primary engine themselves.
-_flush_instance_traffic() {
-    [ ! -s "$INSTANCES_FILE" ] || flush_traffic_to_disk 2>/dev/null || true
+# callers handle the primary engine themselves, unless it is not the one of the snapshots:
+# a new line in an old snapshot would count from 0 too.
+_flush_before_change() {
+    [ -s "$INSTANCES_FILE" ] || _engine_is_new "$(_engine_start_time)" || return 0
+    flush_traffic_to_disk 2>/dev/null || true
 }
 
 # ── Who is turned off, and why ──
@@ -3367,7 +3394,7 @@ _move_user_data() {
     [ -n "$_map" ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null || true
     # Later the traffic of an extra port could count for another user of the same name
-    _flush_instance_traffic
+    _flush_before_change
     _metrics=$(_fetch_metrics 2>/dev/null) || _metrics=""
     # The engine keeps counting under a name it has seen; what it counted so far is not
     # traffic of the user that has this name now.
@@ -4213,7 +4240,7 @@ _reset_users_traffic() {
     [ "$#" -gt 0 ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null
     # What the extra instances counted so far belongs to the time before the reset
-    _flush_instance_traffic
+    _flush_before_change
     if ! _metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_metrics" ]; then
         log_error "Cannot reset traffic: live metrics are unavailable."
         return 1
@@ -4284,7 +4311,7 @@ secret_reset_traffic() {
     local _pending="${STATS_DIR}/.traffic_reset_pending"
     mkdir -p "${STATS_DIR}" 2>/dev/null
 
-    _flush_instance_traffic
+    _flush_before_change
     # A reset needs a live baseline. Without it the engine's lifetime
     # Prometheus counters would appear as newly consumed traffic immediately.
     local _reset_metrics
@@ -9712,7 +9739,7 @@ run_traffic_reset_global() {
     cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
     
     log_info "Resetting cumulative counters..."
-    _flush_instance_traffic
+    _flush_before_change
     exec 9>"${_stats_dir}/.traffic.lock"
     if ! _lock_fd 9; then
         log_error "Could not acquire traffic lock. Daemon may be busy."
@@ -13424,7 +13451,7 @@ _stop_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
     load_instances 2>/dev/null
     local i
-    _flush_instance_traffic
+    _flush_before_change
     for i in "${!INSTANCE_PORTS[@]}"; do
         docker update --restart=no "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
         docker stop --timeout 10 "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
@@ -13496,7 +13523,7 @@ _launch_instance_container() {
         --log-opt max-file=3
         -v "${CONFIG_DIR}:/etc/telemt:ro"
     )
-    if _instance_container_running "$_cname"; then _flush_instance_traffic; fi
+    if _instance_container_running "$_cname"; then _flush_before_change; fi
     # With this file, everything that a new container counts is new traffic
     [ -e "${STATS_DIR}/instance_traffic_snapshot" ] ||
         { mkdir -p "$STATS_DIR" && : > "${STATS_DIR}/instance_traffic_snapshot"; } 2>/dev/null || true
@@ -15836,6 +15863,8 @@ except ImportError:
         tomllib = None
 
 LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# Older versions allowed a new name to start with "-", which looks like an option
+NEW_LABEL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 LIMIT_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_BODY = 16384
@@ -16386,13 +16415,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         env = cfg_env()
         cmd = None
         if action in ("native_add", "native_enable", "native_disable", "native_rotate", "native_remove"):
-            if not LABEL_RE.fullmatch(user):
+            if not (NEW_LABEL_RE if action == "native_add" else LABEL_RE).fullmatch(user):
                 self._send(400, json.dumps({"error": "Invalid label"}))
                 return
             sub = action.split("_", 1)[1]
             cmd = ["secret", sub, user]
         elif action in ("web_add", "web_enable", "web_disable", "web_rotate", "web_remove"):
-            if not LABEL_RE.fullmatch(user):
+            if not (NEW_LABEL_RE if action == "web_add" else LABEL_RE).fullmatch(user):
                 self._send(400, json.dumps({"error": "Invalid WEB username"}))
                 return
             sub = action.split("_", 1)[1]
@@ -16461,6 +16490,7 @@ _webui_run() {
         MTPROXYMAX_WEBUI_TOKEN_FILE="$WEBUI_TOKEN_FILE" \
         MTPROXYMAX_CONTAINER_NAME="$CONTAINER_NAME" \
         MTPROXYMAX_VERSION="$VERSION" \
+        MTPROXYMAX_NO_HELP=true \
         MTPROXYMAX_WEBUI_BIND="${WEBUI_BIND:-127.0.0.1}" \
         MTPROXYMAX_WEBUI_PORT="${WEBUI_PORT:-8440}"
     exec python3 -I "${INSTALL_DIR}/webui_server.py"
@@ -17893,7 +17923,7 @@ TELEGRAM_HDR
     # Free traffic hours must mean the same here and in the manager
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
     # So must the traffic of the extra instances, and a write must work completely or not at all
-    declare -f _write_file_checked _replace_files_checked _instance_metrics \
+    declare -f _write_file_checked _replace_files_checked _instance_metrics _engine_start_time \
         _read_instance_traffic _instance_snapshot_text >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
@@ -17903,7 +17933,7 @@ PID_FILE="${INSTALL_DIR}/mtproxymax-telegram.pid"
 
 # Source the main script functions
 SCRIPT_PATH="${INSTALL_DIR}/mtproxymax"
-# Text from users must never make the manager print help and report success
+# Text from users must never be an option of the manager, or a request for its help
 export MTPROXYMAX_NO_HELP=true
 
 # Keep the generated bot daemon self-contained.  It does not source the main
@@ -18504,6 +18534,8 @@ declare -A _seen_user_in _seen_user_out
 # See _read_instance_traffic. _XS_UNSAVED: the copy in memory is newer than the file.
 declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
 _XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
+# See _engine_is_new
+_engine_start=""
 
 apply_pending_traffic_resets() {
     local _pending="${INSTALL_DIR}/relay_stats/.traffic_reset_pending"
@@ -18553,6 +18585,8 @@ apply_pending_traffic_resets() {
 }
 
 load_traffic() {
+    _engine_start=""
+    { read -r _engine_start < "${INSTALL_DIR}/relay_stats/engine_traffic_start"; } 2>/dev/null
     # A user that was renamed or removed must not come back from memory
     _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
     _XS_UNSAVED=false
@@ -18646,7 +18680,8 @@ _save_traffic_locked() {
     done
     _files=("$TRAFFIC_FILE" "${_cum_in}|${_cum_out}"$'\n' "$USER_TRAFFIC_FILE" "$_users"
         "${_tdir}/user_traffic_snapshot" "$_snaps"
-        "${_tdir}/global_traffic_snapshot" "${_prev_total_in}|${_prev_total_out}"$'\n')
+        "${_tdir}/global_traffic_snapshot" "${_prev_total_in}|${_prev_total_out}"$'\n'
+        "${_tdir}/engine_traffic_start" "${_engine_start}${_engine_start:+$'\n'}")
     if [ "$_XS_UNSAVED" = true ]; then
         _instance_snapshot_text
         _files+=("${_tdir}/instance_traffic_snapshot" "$_XS_TEXT")
@@ -18707,12 +18742,20 @@ update_traffic() {
     # Apply any CLI flush/reset before computing new deltas so they are not overwritten.
     apply_pending_traffic_resets
     # Fetch metrics once for both global and per-user stats
-    local _metrics
+    local _metrics _start
+    _start=$(_engine_start_time)
     _metrics=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null) || true
-    if [ -z "$_metrics" ]; then
+    # Only counters that surely belong to the engine that ran before and after
+    if [ -z "$_metrics" ] || [ "$(_engine_start_time)" != "$_start" ]; then
         exec 9>&-
         return 0
     fi
+    # Another engine than the one of the last sample: it started at 0
+    if [ -n "$_start" ] && [ -n "$_engine_start" ] && [ "$_start" != "$_engine_start" ]; then
+        _prev_total_in=0 _prev_total_out=0
+        for _pu in "${!_prev_user_in[@]}"; do _prev_user_in["$_pu"]=0 _prev_user_out["$_pu"]=0; done
+    fi
+    _engine_start="$_start"
     local cur_in cur_out
     cur_in=$(echo "$_metrics"|awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
     cur_out=$(echo "$_metrics"|awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -19433,7 +19476,7 @@ _process_cmd() {
         /mp_add|/mp_add\ *)
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_add <label>"; return; }
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label (use a-z, 0-9, \\_, -)"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label (use a-z, 0-9, \\_, -; not - at the start)"; return; }
             local _err
             if _err=$("${INSTALL_DIR}/mtproxymax" secret add "$label" 2>&1 >/dev/null); then
                 load_tg_settings
@@ -19480,8 +19523,6 @@ _process_cmd() {
             local label=$(echo "$text" | awk '{print $2}')
             [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_rotate <label>"; return; }
             [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
-            # "--all" is an option of the manager; the button for it asks first
-            [[ "$label" != --* ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
             local _err
             if _err=$("${INSTALL_DIR}/mtproxymax" secret rotate "$label" 2>&1 >/dev/null); then
                 load_tg_settings
@@ -20956,7 +20997,8 @@ _cb_exec_global() {
     local verb="$1" arg="$2" out=""
     case "$verb" in
         rotall)
-            if out=$("${INSTALL_DIR}/mtproxymax" secret rotate --all 2>&1); then
+            # The only option that the bot itself gives here, so not text from a user
+            if out=$(MTPROXYMAX_NO_HELP="" "${INSTALL_DIR}/mtproxymax" secret rotate --all 2>&1); then
                 _CB_TOAST="All secrets rotated"
             else
                 _CB_TOAST="Rotate-all failed"
@@ -23904,7 +23946,7 @@ run_installer() {
     local first_label
     read -r first_label
     [ -z "$first_label" ] && first_label="default"
-    if ! [[ "$first_label" =~ ^[a-zA-Z0-9_-]+$ ]] || [ ${#first_label} -gt 32 ]; then
+    if ! [[ "$first_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || [ ${#first_label} -gt 32 ]; then
         log_warn "Invalid label, using 'default'"
         first_label="default"
     fi
@@ -24425,7 +24467,7 @@ instance_remove() {
 
     # Stop and remove container
     local cname="mtproxymax-${port}"
-    _flush_instance_traffic
+    _flush_before_change
     docker stop "$cname" &>/dev/null || true
     docker rm -f "$cname" &>/dev/null || true
 
@@ -24682,6 +24724,7 @@ show_cli_help() {
     echo -e "    ${GREEN}secret sub${NC}                   Print a Base64 list of all links"
     echo -e "    ${GREEN}secret export-json${NC}           Export secrets as JSON (stdout)"
     echo -e "    ${DIM}Tip: add/remove support --no-restart flag for scripting${NC}"
+    echo -e "    ${DIM}Tip: for a user whose name looks like an option: secret remove -- <label>${NC}"
     echo ""
     echo -e "  ${BOLD}Upstream Routing:${NC}"
     echo -e "    ${GREEN}upstream list${NC}                  List upstreams"
@@ -25176,11 +25219,11 @@ show_status() {
 # Does this command line ask for help? Then nothing else may happen. The plain word
 # "help" counts only as the single argument, because it can also be a name or a message.
 _wants_help() {
-    # What the bot passes on was typed by its users: "--help" is a bad label there
+    # What the bot and the Web UI pass on was typed by somebody: "--help" is a bad label there
     [ -z "${MTPROXYMAX_NO_HELP:-}" ] || return 1
     local _a
     for _a in "${@:2}"; do
-        case "$_a" in -h|--help) ;; *) continue ;; esac
+        case "$_a" in --) break ;; -h|--help) ;; *) continue ;; esac
         # Up to v1.5-LTS "secret add --help" made a user with that name. It can be removed
         # or renamed only when the word is a name here.
         [ "$1" = secret ] && [ "$#" -gt 2 ] && [ "$2" != "$_a" ] &&
@@ -25324,14 +25367,18 @@ cli_main() {
         secret)
             load_settings
             load_secrets
-            local subcmd="${1:-list}"
+            local subcmd="${1:-list}" _literal=""
             shift 2>/dev/null || true
+            # A label can look like an option ("--all"). Nothing is an option after "--", or
+            # when the bot or the Web UI passes on what somebody typed.
+            if [ -n "${MTPROXYMAX_NO_HELP:-}" ]; then _literal=text:
+            elif [ "${1:-}" = -- ]; then _literal=text:; shift; fi
             case "$subcmd" in
                 add)
                     check_root
                     local _no_restart="false" _add_label="" _add_secret="" _add_template=""
                     while [ $# -gt 0 ]; do
-                        case "$1" in
+                        case "${_literal}${1}" in
                             --no-restart) _no_restart="true" ;;
                             --template) shift; _add_template="$1" ;;
                             *) [ -z "$_add_label" ] && _add_label="$1" || _add_secret="$1" ;;
@@ -25346,14 +25393,14 @@ cli_main() {
                 add-batch)
                     check_root
                     local _no_restart="false" _args=()
-                    for _a in "$@"; do [[ "$_a" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
+                    for _a in "$@"; do [[ "${_literal}${_a}" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
                     secret_add_batch "$_no_restart" "${_args[@]}"
                     ;;
                 remove)
                     check_root
                     local _no_restart="false" _rm_label="" _dry=""
                     while [ $# -gt 0 ]; do
-                        case "$1" in
+                        case "${_literal}${1}" in
                             --no-restart) _no_restart="true" ;;
                             --dry-run)    _dry="true" ;;
                             *) [ -z "$_rm_label" ] && _rm_label="$1" ;;
@@ -25369,7 +25416,7 @@ cli_main() {
                 remove-batch)
                     check_root
                     local _no_restart="false" _args=()
-                    for _a in "$@"; do [[ "$_a" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
+                    for _a in "$@"; do [[ "${_literal}${_a}" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
                     secret_remove_batch "false" "$_no_restart" "${_args[@]}"
                     ;;
                 list)
@@ -25383,11 +25430,11 @@ cli_main() {
                     ;;
                 rotate)
                     check_root
-                    if [ "${1:-}" = "--all" ]; then
+                    if [ "${_literal}${1:-}" = "--all" ]; then
                         local _dry="false"
                         [ "${2:-}" = "--dry-run" ] && _dry="true"
                         secret_rotate_all "$_dry"
-                    elif [ "${1:-}" = "--dry-run" ]; then
+                    elif [ "${_literal}${1:-}" = "--dry-run" ]; then
                         secret_rotate_all "true"
                     else
                         secret_rotate "$1"
@@ -25407,7 +25454,7 @@ cli_main() {
                     local _no_restart="false"
                     local _args=()
                     for _a in "$@"; do
-                        if [ "$_a" = "--no-restart" ]; then _no_restart="true"
+                        if [ "${_literal}${_a}" = "--no-restart" ]; then _no_restart="true"
                         else _args+=("$_a"); fi
                     done
                     set -- "${_args[@]}"
@@ -25428,6 +25475,7 @@ cli_main() {
                         esac
                         shift 2
                     done
+                    [ -z "${1:-}" ] || { log_error "No value for '${1}'. Nothing was changed."; return 1; }
                     secret_set_limits "$label" "$_sl_c" "$_sl_i" "$_sl_q" "$_sl_e" "$_no_restart"
                     ;;
                 setlimits)
@@ -25435,7 +25483,7 @@ cli_main() {
                     local _no_restart="false"
                     local _args=()
                     for _a in "$@"; do
-                        if [ "$_a" = "--no-restart" ]; then _no_restart="true"
+                        if [ "${_literal}${_a}" = "--no-restart" ]; then _no_restart="true"
                         else _args+=("$_a"); fi
                     done
                     set -- "${_args[@]}"
@@ -25466,7 +25514,7 @@ cli_main() {
                 adtag)
                     check_root
                     local _no_restart="false" _args=()
-                    for _a in "$@"; do [[ "$_a" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
+                    for _a in "$@"; do [[ "${_literal}${_a}" == "--no-restart" ]] && _no_restart="true" || _args+=("$_a"); done
                     set -- "${_args[@]}"
                     local label="$1"; shift 2>/dev/null || true
                     local at="$1"
@@ -28386,8 +28434,8 @@ def web_links(config, user):
 
 def add_web_user(config, user, host, native):
     users = config.setdefault("access", {}).setdefault("users", {})
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user) or user in users or user in native:
-        raise ConfigError("Choose a new WEB username of at most 32 letters, digits, underscores or hyphens.")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}", user) or user in users or user in native:
+        raise ConfigError("Choose a new WEB username of at most 32 letters, digits, underscores or hyphens. It cannot start with a hyphen.")
     targets = [vhost for vhost in config["web"]["vhosts"] if exact_web_hosts(vhost)
                and (not host or host.lower() in [name.lower() for name in exact_web_hosts(vhost)])]
     if len(targets) != 1:
@@ -28566,7 +28614,7 @@ def prepare_endpoint(config, config_path, native_db, cli_args, writer):
     domain_label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     if len(domain) > 253 or not re.fullmatch(rf"{domain_label}(?:\.{domain_label})+", domain):
         raise ConfigError("Enter an exact WEB domain name.")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", args.user):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}", args.user):
         raise ConfigError("Enter a WEB username of at most 32 letters, digits, underscores or hyphens.")
     base_path = args.base_path[1:] if args.base_path.startswith("/") else args.base_path
     base_path = base_path[:-1] if base_path.endswith("/") else base_path
