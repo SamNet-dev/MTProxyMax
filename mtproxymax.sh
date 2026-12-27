@@ -12888,11 +12888,12 @@ voucher_create() {
     conns="$_VALID_VALUE"
     _valid_uint_limit "$ips" || { log_error "IPs must be a number from 0 to 1000000"; return 1; }
     ips="$_VALID_VALUE"
+    tier="${tier//[^A-Za-z0-9 ._-]/}"; tier="${tier:-standard}"
 
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     load_vouchers
     exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
-    if ! _lock_fd 8; then
+    if ! _lock_fd 8 60; then
         exec 8>&-
         log_error "Voucher database is busy; try again"
         return 1
@@ -12946,7 +12947,7 @@ voucher_revoke() {
     [ -z "$target" ] && { log_error "Usage: voucher revoke <code>"; return 1; }
     load_vouchers
     exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
-    if ! _lock_fd 8; then
+    if ! _lock_fd 8 60; then
         exec 8>&-
         log_error "Voucher database is busy; try again"
         return 1
@@ -12956,9 +12957,88 @@ voucher_revoke() {
         log_error "Voucher '${target}' not found"
         return 1
     fi
-    awk -F'|' -v c="$target" 'BEGIN{OFS="|"} $1==c && $7=="ACTIVE"{$7="REVOKED"} {print}' "$VOUCHERS_FILE" > "${VOUCHERS_FILE}.tmp" && mv "${VOUCHERS_FILE}.tmp" "$VOUCHERS_FILE"
+    local row status owner
+    row=$(awk -F'|' -v c="$target" '$1==c {print $7 "|" $9; exit}' "$VOUCHERS_FILE")
+    IFS='|' read -r status owner <<< "$row"
+    if [ "$status" != "ACTIVE" ]; then
+        exec 8>&-
+        if [ "$status" = "REDEEMED" ] && [ -n "$owner" ] && [ "$owner" != "-" ]; then
+            log_error "Voucher '${target}' was already used by '${owner}'. To cut that access: mtproxymax secret disable ${owner}"
+        else
+            log_error "Voucher '${target}' is ${status}, not ACTIVE. Nothing was changed."
+        fi
+        return 1
+    fi
+    if ! awk -F'|' -v c="$target" 'BEGIN{OFS="|"} $1==c && $7=="ACTIVE"{$7="REVOKED"} {print}' "$VOUCHERS_FILE" > "${VOUCHERS_FILE}.tmp" ||
+        ! chmod 600 "${VOUCHERS_FILE}.tmp" || ! mv "${VOUCHERS_FILE}.tmp" "$VOUCHERS_FILE"; then
+        rm -f "${VOUCHERS_FILE}.tmp"
+        exec 8>&-
+        log_error "Could not write ${VOUCHERS_FILE}"
+        return 1
+    fi
     exec 8>&-
     log_success "Voucher '${target}' revoked"
+}
+
+# Renew account $1 with a voucher (conns, ips, quota in bytes, days). The customer never
+# gets less than before:
+#   days   are added to the days that are left ("never" stays "never")
+#   quota  is what is left of the running plan plus the voucher; the usage starts at 0
+#   conns/IPs  the larger value of both, while the plan still runs
+# An expired plan has nothing left: the voucher's plan starts now. Turned off for one of
+# these limits, the account is on again. One that an admin turned off is refused.
+# Returns 1, with the account unchanged, when the voucher cannot be used.
+_larger_limit() {
+    if [ "$1" = 0 ] || [ "$2" = 0 ]; then echo 0; elif [ "$1" -gt "$2" ]; then echo "$1"; else echo "$2"; fi
+}
+
+_RENEWED=""
+_renew_account() {
+    local label="$1" conns="$2" ips="$3" quota="$4" days="$5"
+    local idx cur used left=0 expires now hit
+    idx=$(_get_secret_idx "$label")
+    [ "$idx" != "-1" ] || { log_error "Secret '${label}' not found"; return 1; }
+    _note_who_is_off "$label"
+    if [ ${#_OFF_BY_HAND[@]} -gt 0 ]; then
+        log_error "The account '${label}' was turned off by the administrator"
+        return 1
+    fi
+    _load_limit_state
+    _limit_hit "$idx"
+    hit="$_HIT" used="$_USED"
+    if [ -n "${_POOL_FULL["$label"]:-}" ]; then
+        log_error "The shared quota pool of '${label}' is used up; a voucher cannot change that"
+        return 1
+    fi
+
+    cur="${SECRETS_QUOTA[$idx]:-0}"
+    expires="${SECRETS_EXPIRES[$idx]:-0}"
+    now=$(date +%s)
+    if [ "$hit" = expiry ]; then
+        expires="$now"
+    else
+        [ "$cur" -le "$used" ] || left=$((cur - used))
+        if [ "$expires" = 0 ]; then days=0; else expires=$(_iso_to_epoch "$expires"); fi
+        [ "$cur" != 0 ] || quota=0
+        conns=$(_larger_limit "$conns" "${SECRETS_MAX_CONNS[$idx]:-0}")
+        ips=$(_larger_limit "$ips" "${SECRETS_MAX_IPS[$idx]:-0}")
+    fi
+    if [ "$days" = 0 ]; then
+        expires=0
+    else
+        [ "$expires" -gt "$now" ] || expires="$now"
+        expires=$(_utc_from_epoch "$((expires + days * 86400))" '+%Y-%m-%dT%H:%M:%SZ') && _valid_expiry "$expires" || {
+            log_error "Could not calculate the new expiry date"; return 1; }
+    fi
+    if [ "$quota" != 0 ]; then
+        quota=$((quota + left))
+        # Without live counters the usage cannot be reset now: raise the quota instead
+        _reset_users_traffic "$label" >/dev/null 2>&1 || quota=$((quota + used))
+    fi
+    secret_set_limits "$label" "$conns" "$ips" "$quota" "$expires" >/dev/null 2>&1 || {
+        log_error "Could not change the limits of '${label}'"; return 1; }
+    if [ "$quota" = 0 ]; then _RENEWED="unlimited data"; else _RENEWED="$(format_bytes "$quota") of data"; fi
+    if [ "$expires" = 0 ]; then _RENEWED+=", no expiry"; else _RENEWED+=", valid until ${expires%%T*}"; fi
 }
 
 voucher_redeem() {
@@ -12967,7 +13047,7 @@ voucher_redeem() {
     load_vouchers
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
-    if ! _lock_fd 8; then
+    if ! _lock_fd 8 60; then
         exec 8>&-
         log_error "Voucher database is busy; try again"
         return 1
@@ -12982,9 +13062,9 @@ voucher_redeem() {
     local code quota days conns ips tier status created_at redeemed_by redeemed_at
     IFS='|' read -r code quota days conns ips tier status created_at redeemed_by redeemed_at <<< "$line"
     [ -z "$label" ] && label="v_${code//MTP-/}"
-    [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] && [ ${#label} -le 32 ] || {
+    [[ "$label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] && [ ${#label} -le 32 ] || {
         exec 8>&-
-        log_error "Label must contain only a-z, A-Z, 0-9, _ or - and be at most 32 characters"
+        log_error "Label must contain only a-z, A-Z, 0-9, _ or - (not first) and be at most 32 characters"
         return 1
     }
 
@@ -13048,17 +13128,21 @@ voucher_redeem() {
     # Create or update the account first. A failed account operation must leave
     # the voucher ACTIVE so that the customer can retry it.
     if grep -q "^${label}|" "$SECRETS_FILE" 2>/dev/null; then
-        if ! secret_set_limits "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${exp_iso}" >/dev/null 2>&1; then
+        if ! _renew_account "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${days:-0}"; then
             exec 8>&-
-            log_error "Could not apply voucher to secret '${label}'"
+            log_error "Voucher '${target}' was not used and stays valid"
             return 1
         fi
-        local result_msg="Applied voucher '${target}' to existing secret '${label}'"
+        local result_msg="Applied voucher '${target}' to existing secret '${label}' (${_RENEWED})"
     else
-        if ! secret_add "$label" "" "true" >/dev/null 2>&1 ||
-           ! secret_set_limits "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${exp_iso}" "true" >/dev/null 2>&1 ||
-           ! secret_edit_note "$label" "Voucher ${target}" >/dev/null 2>&1 ||
-           ! reload_proxy_config >/dev/null 2>&1; then
+        if ! secret_add "$label" "" "true" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${exp_iso}" "Voucher ${target}" >/dev/null 2>&1; then
+            exec 8>&-
+            log_error "Could not create secret '${label}'; voucher was not consumed"
+            return 1
+        fi
+        if ! reload_proxy_config >/dev/null 2>&1; then
+            # Without this the next try would find the account and count it as a renewal
+            secret_remove "$label" "true" "true" >/dev/null 2>&1 || true
             exec 8>&-
             log_error "Could not create secret '${label}'; voucher was not consumed"
             return 1
@@ -16430,7 +16514,8 @@ _process_cmd() {
             local vcode=$(echo "$text" | awk '{print $2}')
             local vlabel="tg_${chat_id}"
             [ -z "$vcode" ] && { tg_send_to "$chat_id" "❌ Usage: /redeem <code>"; return; }
-            if "${INSTALL_DIR}/mtproxymax" voucher redeem "$vcode" "$vlabel" &>/dev/null; then
+            local vout
+            if vout=$("${INSTALL_DIR}/mtproxymax" voucher redeem "$vcode" "$vlabel" 2>&1); then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
                 local ns=$(grep "^${vlabel}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
@@ -16443,6 +16528,10 @@ _process_cmd() {
                 fi
                 tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *$(_esc "$vlabel")*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
+            elif [[ "$vout" == *"stays valid"* ]]; then
+                tg_send_to "$chat_id" "❌ This voucher was not used and stays valid, but your account cannot be renewed right now. Please contact the administrator: /support <message>"
+            elif [[ "$vout" == *"is busy"* ]]; then
+                tg_send_to "$chat_id" "⏳ The server is busy. Your voucher was not used, please try again in a minute."
             else
                 tg_send_to "$chat_id" "❌ Failed to redeem voucher '$(_esc "$vcode")' — invalid, expired, or already redeemed."
             fi
@@ -16496,13 +16585,17 @@ _process_cmd() {
                     local cnt=$(echo "$text" | awk '{print $3}')
                     local qta=$(echo "$text" | awk '{print $4}')
                     local dys=$(echo "$text" | awk '{print $5}')
-                    [[ "$cnt" =~ ^[0-9]+$ ]] && [ "$cnt" -ge 1 ] && [ "$cnt" -le 100 ] || cnt=1
+                    # Never create something else than asked for
+                    cnt="${cnt:-1}"
                     # Snapshot the active count first: the vault is append-only,
                     # so the rows past that index are exactly the new ones. The
                     # previous version read the list back and did `tail -n +3`,
                     # which silently showed the wrong rows.
                     local _before; _before=$(_tg_voucher_count)
-                    "${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" &>/dev/null
+                    if ! "${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" &>/dev/null; then
+                        tg_send_to "$chat_id" "❌ No vouchers were created. Usage: /mp\\_voucher create <count 1-100> <quota, e.g. 5G or 0> <days>"
+                        return
+                    fi
                     local vbody; vbody=$(_tg_voucher_lines "$_before")
                     if [ -n "$vbody" ]; then
                         tg_send_to "$chat_id" "🎟 *Generated ${cnt} voucher(s)*${vbody}"
@@ -23414,7 +23507,7 @@ cli_main() {
             case "$subcmd" in
                 create)
                     check_root
-                    voucher_create "${1:-1}" "${2:-10G}" "${3:-30}"
+                    voucher_create "${1:-1}" "${2:-10G}" "${3:-30}" "${4:-15}" "${5:-5}" "${6:-standard}"
                     ;;
                 list)
                     voucher_list "${1:-all}"
