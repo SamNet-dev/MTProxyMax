@@ -6174,7 +6174,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set remove apply clear list status" -- "${cur}") )
             ;;
         fleet)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status collect" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status collect nodes" -- "${cur}") )
             ;;
         ssl)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "issue status clear" -- "${cur}") )
@@ -13855,6 +13855,17 @@ FLEET_JSON
     fi
 }
 
+# For programs: one line "hostname|ip|connections|bytes|load|age in seconds" per server
+fleet_nodes() {
+    fleet_collect_slave_metrics
+    local j _now; _now=$(date +%s)
+    for j in "${FLEET_DATA_DIR}"/*.json; do
+        [ -f "$j" ] || continue
+        sed -n 's/.*"hostname":"\([^"|]*\)","ip":"\([^"|]*\)","active_conns":\([0-9]*\),"bytes_out":\([0-9]*\),"cpu_load":"\([^"|]*\)","timestamp":\([0-9]*\).*/\1|\2|\3|\4|\5|\6/p' "$j" | \
+            awk -F'|' -v now="$_now" 'NR == 1 { $6 = now - $6; print }' OFS='|'
+    done
+}
+
 fleet_status() {
     fleet_collect_slave_metrics
     echo -e "\n  🌐 ${BOLD}Global Federation & Fleet Dashboard (Multi-Server Telemetry):${NC}\n"
@@ -20716,7 +20727,7 @@ show_cli_help() {
     echo -e "    ${GREEN}speed-limit${NC} [set|remove|apply|clear|list|status] Hierarchical Token Bucket (HTB) QoS Throttling"
     echo ""
     echo -e "  ${BOLD}Enterprise Fleet & Cloud Integration (v1.4 LTS):${NC}"
-    echo -e "    ${GREEN}fleet${NC} [status|collect]         Multi-Server Federation Telemetry Dashboard"
+    echo -e "    ${GREEN}fleet${NC} [status|collect|nodes]   Multi-Server Federation Telemetry Dashboard"
     echo -e "    ${GREEN}ssl${NC} [issue|status|clear]       Automated Let's Encrypt / ACME Certificate Management"
     echo -e "    ${GREEN}backup-cloud${NC} [toggle|push|status|off] Automated Off-Site Cloud & Telegram Backups"
     echo ""
@@ -22940,7 +22951,8 @@ cli_main() {
             case "$sub" in
                 status|"") fleet_status ;;
                 collect) fleet_collect_slave_metrics ;;
-                *) log_error "Usage: mtproxymax fleet [status|collect]"; return 1 ;;
+                nodes) fleet_nodes ;;
+                *) log_error "Usage: mtproxymax fleet [status|collect|nodes]"; return 1 ;;
             esac
             ;;
 
