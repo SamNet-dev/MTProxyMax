@@ -1661,7 +1661,8 @@ wait_for_docker() {
     return 1
 }
 
-# Obtain the pinned telemt image, or build the exact commit from source
+# Obtain the pinned telemt image, or build the exact commit from source. $1: true = also
+# when it is here already, source = only build, pull = never build
 build_telemt_image() {
     local force="${1:-false}"
 
@@ -1683,6 +1684,8 @@ build_telemt_image() {
         echo "$version" > "${INSTALL_DIR}/.telemt_version"
         return 0
     fi
+
+    [ "$force" != pull ] || return 1
 
     # Never relabel registry :latest as the requested version.
     # If the exact tag is unavailable (or source was requested), build the pin.
@@ -1755,6 +1758,19 @@ get_docker_image() {
     else
         echo "${DOCKER_IMAGE_BASE}:${ver}"
     fi
+}
+
+# Have an engine image to start with. A new version is worth a download, but when that fails
+# the one that is already here has to do: a start must not depend on the registry, and
+# building takes many minutes. "mtproxymax update" builds it when it has to.
+_ensure_engine_image() {
+    if docker image inspect "${DOCKER_IMAGE_BASE}:${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}" &>/dev/null; then return 0; fi
+    if ! docker image inspect "$(get_docker_image)" &>/dev/null; then
+        build_telemt_image
+        return
+    fi
+    if ! _engine_update_due || build_telemt_image pull; then return 0; fi
+    log_warn "Engine v${TELEMT_MIN_VERSION}-${TELEMT_COMMIT} could not be downloaded; using the installed v$(get_telemt_version). Try again with: mtproxymax update"
 }
 
 # ── Section 7: Telemt Engine ─────────────────────────────────
@@ -5813,12 +5829,30 @@ _fetch_missing_geo_lists() {
     done
 }
 
+# A save from another server can name a bind address that this one does not have. The engine
+# does not start with it, so listen on all addresses instead and say so.
+_drop_missing_bind_addresses() {
+    local _missing=""
+    if [ -n "$PROXY_BIND_IPV4" ] && ! _check_bind_address "$PROXY_BIND_IPV4" 4 2>/dev/null; then
+        _missing="$PROXY_BIND_IPV4"
+        PROXY_BIND_IPV4="0.0.0.0"
+    fi
+    if [ -n "$PROXY_BIND_IPV6" ] && ! _check_bind_address "$PROXY_BIND_IPV6" 6 2>/dev/null; then
+        _missing+="${_missing:+ and }${PROXY_BIND_IPV6}"
+        PROXY_BIND_IPV6="::"
+    fi
+    [ -n "$_missing" ] || return 0
+    save_settings || return 1
+    log_warn "This server does not have the bind address ${_missing}. The proxy listens on all addresses instead. Choose one with: mtproxymax bind <ipv4> [ipv6]"
+}
+
 # Make the system follow the managed files that were just replaced: engine, extra
 # instances, bans and geo-blocking. Returns 1, with a message, when the proxy does not
 # serve with them.
 _activate_restored_state() {
     local _name _ok=true
     load_settings || return 1
+    _drop_missing_bind_addresses || return 1
     load_secrets
     load_upstreams
     load_instances
@@ -5829,15 +5863,15 @@ _activate_restored_state() {
         docker rm -f "$_name" >/dev/null 2>&1 || true
         rm -f "${CONFIG_DIR}/config-${_name##*-}.toml"
     done <<< "$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}-[0-9]+\$" || true)"
-    # Starting only adds rules, so the old ones have to go first
+    # Bans are only added, so the old ones have to go first. Geo-blocking is replaced when the
+    # engine starts: until then, or when the restart is refused, the old engine needs its rules.
     _ipt_delete_by_comment 'mtproxymax-ban' || true
-    geoblock_remove_all
+    bans_reapply 2>/dev/null || true
     _fetch_missing_geo_lists
     if is_proxy_running; then
         restart_proxy_container || _ok=false
     elif generate_telemt_config; then
-        bans_reapply 2>/dev/null || true
-        geoblock_reapply_all || true
+        apply_firewall_rules geoblock_reapply_all || true
         apply_firewall_rules 2>/dev/null || true
         log_info "The proxy is not running; this applies when it starts"
     else
@@ -6098,9 +6132,15 @@ _apply_web_archive() (
     if [ "$failed" = false ] && [ -d "$STATS_DIR" ]; then
         echo "flush" >> "${STATS_DIR}/.traffic_reset_pending" 2>/dev/null || true
     fi
+    if [ "$failed" = false ]; then
+        load_settings && _drop_missing_bind_addresses || failed=true
+    fi
+    if [ "$failed" = false ]; then
+        # A rollback that restarts the proxy makes them again
+        _remove_unlisted_instances now || true
+    fi
     if [ "$failed" = false ] && [ "$mode" = migrate ]; then
         activating=true
-        load_settings
         load_secrets
         if [ "$was_running" = true ]; then
             restart_proxy_container && is_proxy_running &&
@@ -12733,9 +12773,8 @@ run_proxy_container() {
 # Everything a start needs that can fail without touching a running engine: the image,
 # the users and a config. Usage: _prepare_proxy_start [--keep-primary-config]
 _prepare_proxy_start() {
-    # Build telemt image if not present
-    build_telemt_image || {
-        log_error "Failed to build telemt image"
+    _ensure_engine_image || {
+        log_error "Failed to get the telemt image"
         return 1
     }
 
@@ -12811,8 +12850,8 @@ _stop_all_instances() {
 # Remove containers and configs of instances that instances.conf does not list, for example
 # after the master of this slave removed one. Docker would start them at every boot. A very
 # new one can belong to an "instance add" that is still running; "now" removes it as well.
+# Without the file no instance is listed: a restore removes it when the save had none.
 _remove_unlisted_instances() {
-    [ -f "$INSTANCES_FILE" ] || return 0
     load_instances
     local _known=" ${INSTANCE_PORTS[*]} " _names _name _port _cfg
     _names=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^mtproxymax-[0-9]+$') || _names=""
@@ -12836,8 +12875,8 @@ _remove_unlisted_instances() {
 }
 
 _start_all_instances() {
-    [ -f "$INSTANCES_FILE" ] || return 0
     _remove_unlisted_instances || true
+    [ -f "$INSTANCES_FILE" ] || return 0
     load_instances 2>/dev/null
     local i _failed=0
     for i in "${!INSTANCE_PORTS[@]}"; do
@@ -13424,11 +13463,6 @@ _apply_country_rules() {
                 -m comment --comment "$GEOBLOCK_COMMENT" -j DROP || _rc=1
     done
     return "$_rc"
-}
-
-# Remove whitelist default-DROP rule
-_remove_default_drop() {
-    _ipt_delete_by_comment "${GEOBLOCK_COMMENT}-default" || true
 }
 
 # Whitelist mode: one rule that drops everything outside the listed countries
@@ -23364,8 +23398,9 @@ save_instances() {
     }
 }
 
+# A metrics port for the new instance on port $1
 _next_free_metrics_port() {
-    local prim_m="${PROXY_METRICS_PORT:-9090}"
+    local mp prim_m="${PROXY_METRICS_PORT:-9090}"
     local prim_s=$((prim_m + 1))
     local p=9091
     while [ "${p:-0}" -lt 9200 ]; do
@@ -23391,7 +23426,12 @@ _next_free_metrics_port() {
             done
         fi
 
-        if [ "$used" = "false" ]; then
+        # Not a port that clients use, and not one that another program holds
+        for mp in "${1:-}" "$PROXY_PORT" "${INSTANCE_PORTS[@]}"; do
+            [ "$p" != "$mp" ] || used=true
+        done
+
+        if [ "$used" = "false" ] && ! _port_listening "$p"; then
             echo "$p"
             return 0
         fi
@@ -23418,7 +23458,7 @@ instance_add() {
     _check_proxy_port "$port" || return 1
 
     local mport
-    mport=$(_next_free_metrics_port) || {
+    mport=$(_next_free_metrics_port "$port") || {
         log_error "No free metrics ports available in range 9091-9199"
         return 1
     }
@@ -23630,6 +23670,9 @@ restore_backup() {
     # A restart adds the restored bans, but does not know which ones are gone
     _ipt_delete_by_comment 'mtproxymax-ban' || true
     bans_reapply || true
+    load_settings && _drop_missing_bind_addresses || return 1
+    # Their users can be gone, so they must not run until somebody restarts the proxy
+    _remove_unlisted_instances now || true
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
@@ -24628,11 +24671,13 @@ cli_main() {
             check_root
             if validate_port "$new_port"; then
                 [ "$new_port" = "$PROXY_PORT" ] || _check_proxy_port "$new_port" || return 1
+                local _rc=0
                 engine_settings_begin
-                # Remove geoblock rules on old port before changing
-                [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
                 PROXY_PORT="$new_port"
-                apply_engine_settings "Port changed to ${new_port}" || { geoblock_reapply_all || true; return 1; }
+                apply_engine_settings "Port changed to ${new_port}" || _rc=1
+                # A stopped proxy was not restarted: move the rules here
+                [ -z "$BLOCKLIST_COUNTRIES" ] || apply_firewall_rules geoblock_reapply_all || true
+                return "$_rc"
             else
                 log_error "Invalid port: ${new_port} (must be 1-65535)"
                 return 1
@@ -28481,10 +28526,10 @@ show_settings_menu() {
                         continue
                     fi
                     engine_settings_begin
-                    # Remove geoblock rules on old port before changing
-                    [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
                     PROXY_PORT="$p"
-                    apply_engine_settings "Port set to ${p}" || geoblock_reapply_all || true
+                    apply_engine_settings "Port set to ${p}" || true
+                    # A stopped proxy was not restarted: move the rules here
+                    [ -z "$BLOCKLIST_COUNTRIES" ] || apply_firewall_rules geoblock_reapply_all || true
                 else
                     log_error "Invalid port (must be 1-65535)"
                 fi
