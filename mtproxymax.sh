@@ -1339,8 +1339,9 @@ _normalise_settings() {
     [[ "$WEBUI_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
     [[ "${PORTAL_BIND:-}" =~ ^[0-9a-fA-F.:]*$ ]] || PORTAL_BIND="127.0.0.1"
     [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
-    # "domain clear" of older versions left it empty
-    [ -n "${PROXY_DOMAIN:-}" ] || PROXY_DOMAIN="cloudflare.com"
+    # "domain clear" of older versions left it empty. Other characters never got in with a
+    # command, only with a file that somebody made by hand.
+    [[ "${PROXY_DOMAIN:-}" =~ ^[A-Za-z0-9.,\ -]+$ ]] || PROXY_DOMAIN="cloudflare.com"
     [[ "${MASKING_ENABLED:-true}" == "false" ]] || MASKING_ENABLED="true"
     [[ -z "${MASKING_RELAY_MAX_BYTES:-}" ]] || [[ "$MASKING_RELAY_MAX_BYTES" =~ ^([1-9][0-9]*|0)$ ]] || MASKING_RELAY_MAX_BYTES=""
     [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
@@ -1366,6 +1367,8 @@ _normalise_settings() {
     [[ "$REPLICATION_SYNC_INTERVAL" =~ ^[0-9]+$ ]] && [ "$REPLICATION_SYNC_INTERVAL" -ge 10 ] || REPLICATION_SYNC_INTERVAL=60
     [[ "$REPLICATION_SSH_PORT" =~ ^[0-9]+$ ]] && [ "$REPLICATION_SSH_PORT" -ge 1 ] && [ "$REPLICATION_SSH_PORT" -le 65535 ] || REPLICATION_SSH_PORT=22
     [[ "$REPLICATION_SSH_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || REPLICATION_SSH_USER="root"
+    # Part of the ssh command line of rsync
+    [[ "$REPLICATION_SSH_KEY_PATH" =~ ^/[A-Za-z0-9_./@+-]+$ ]] || REPLICATION_SSH_KEY_PATH="${INSTALL_DIR}/.ssh/id_ed25519"
     [[ "$REPLICATION_DELETE_EXTRA" == "false" ]] || REPLICATION_DELETE_EXTRA="true"
     [[ "$REPLICATION_ENABLED" == "true" ]] || REPLICATION_ENABLED="false"
     [[ "$REPLICATION_RESTART_ON_CHANGE" == "false" ]] || REPLICATION_RESTART_ON_CHANGE="true"
@@ -7752,6 +7755,10 @@ _emit_tunings_for_section() {
 }
 
 # ── End-to-end install verification ──
+_verify_tls() { echo | timeout 5 openssl s_client -connect "127.0.0.1:${PROXY_PORT}" -servername "$1" 2>&1 | grep -c 'CONNECTED'; }
+# $1: a curl config with the address
+_verify_bot_token() { curl -fsS --max-time 5 -K "$1" | grep -c '"ok":true'; }
+
 run_verify() {
     echo ""
     draw_header "VERIFY"
@@ -7761,9 +7768,12 @@ run_verify() {
     local -a _domains=()
     IFS=', ' read -ra _domains <<< "${PROXY_DOMAIN:-cloudflare.com}"
     [ ${#_domains[@]} -gt 0 ] || _domains=(cloudflare.com)
+    # Usage: _check <name> <command> [arguments]. Never a text to evaluate: settings can come
+    # from an archive that somebody else made.
     _check() {
-        local name="$1" cmd="$2"
-        if eval "$cmd" &>/dev/null; then
+        local name="$1"
+        shift
+        if "$@" &>/dev/null; then
             echo -e "  ${GREEN}${SYM_CHECK}${NC} ${name}"
             pass=$((pass + 1))
         else
@@ -7772,30 +7782,30 @@ run_verify() {
         fi
     }
 
-    _check "Docker running"             "docker info"
-    _check "Engine container running"   "[ \"\$(proxy_state)\" = running ]"
-    _check "Port ${PROXY_PORT} listening" "_port_listening ${PROXY_PORT}"
-    _check "Metrics endpoint responds"  "curl -fsS --max-time 3 http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics -o /dev/null"
-    _check "TLS handshake on proxy port" "echo | timeout 5 openssl s_client -connect 127.0.0.1:${PROXY_PORT} -servername ${_domains[0]} 2>&1 | grep -c 'CONNECTED' >/dev/null"
+    _check "Docker running"             docker info
+    _check "Engine container running"   [ "$(proxy_state)" = running ]
+    _check "Port ${PROXY_PORT} listening" _port_listening "$PROXY_PORT"
+    _check "Metrics endpoint responds"  curl -fsS --max-time 3 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" -o /dev/null
+    _check "TLS handshake on proxy port" _verify_tls "${_domains[0]}"
     # As in doctor, every answer counts, also "403 Forbidden": the engine needs only the TLS part
     for _dom in "${_domains[@]}"; do
-        _check "Domain ${_dom} reachable" "curl -s --max-time 5 -o /dev/null https://${_dom}"
+        _check "Domain ${_dom} reachable" curl -s --max-time 5 -o /dev/null "https://${_dom}"
     done
-    _check "api.telegram.org reachable" "curl -fsS --max-time 5 -o /dev/null https://api.telegram.org"
+    _check "api.telegram.org reachable" curl -fsS --max-time 5 -o /dev/null https://api.telegram.org
     local _active=0 _vi _vnow
     _vnow=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     for _vi in "${!SECRETS_LABELS[@]}"; do
         [ "${SECRETS_ENABLED[$_vi]}" = true ] && ! _expiry_passed "${SECRETS_EXPIRES[$_vi]:-0}" "$_vnow" || continue
         _active=$((_active + 1))
     done
-    _check "At least one active secret"  "[ ${_active} -gt 0 ]"
-    _check "Config file exists"          "[ -f '${CONFIG_DIR}/config.toml' ]"
+    _check "At least one active secret"  [ "$_active" -gt 0 ]
+    _check "Config file exists"          [ -f "${CONFIG_DIR}/config.toml" ]
 
     # Telegram bot if configured
     if [ "$TELEGRAM_ENABLED" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         local _cfg; _cfg=$(_mktemp)
         printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$TELEGRAM_BOT_TOKEN" > "$_cfg"
-        _check "Telegram bot token valid" "curl -fsS --max-time 5 -K '$_cfg' | grep -c '\"ok\":true' >/dev/null"
+        _check "Telegram bot token valid" _verify_bot_token "$_cfg"
         rm -f "$_cfg"
     fi
 
@@ -15752,6 +15762,12 @@ voucher_redeem() {
     fi
     local code quota days conns ips tier status created_at redeemed_by redeemed_at
     IFS='|' read -r code quota days conns ips tier status created_at redeemed_by redeemed_at <<< "$line"
+    # They are used in calculations, where bash would run a command that is in them
+    if ! [[ "${quota}${days}${conns}${ips}" =~ ^[0-9]*$ ]]; then
+        exec 8>&-
+        log_error "Voucher '${target}' has limits that cannot be read. It was not used and stays valid"
+        return 1
+    fi
     if [ -z "$label" ] && [ "$recreate" = true ] && [ "${redeemed_by:--}" != - ]; then label="$redeemed_by"; fi
     [ -z "$label" ] && label="v_${code//MTP-/}"
     [[ "$label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] && [ ${#label} -le 32 ] || {
@@ -25323,8 +25339,10 @@ load_instances() {
     while IFS='|' read -r port mport enabled label || [ -n "$port" ]; do
         [[ "$port" =~ ^[[:space:]]*# ]] && continue
         [[ "$port" =~ ^[0-9]+$ ]] || continue
+        # Bash would run a command in it as part of a calculation
+        [[ "$mport" =~ ^[1-9][0-9]{0,4}$ ]] || mport=9091
         INSTANCE_PORTS+=("$port")
-        INSTANCE_METRICS_PORTS+=("${mport:-9091}")
+        INSTANCE_METRICS_PORTS+=("$mport")
         INSTANCE_ENABLED+=("${enabled:-true}")
         INSTANCE_LABELS+=("${label:-port-${port}}")
     done < "$INSTANCES_FILE"
