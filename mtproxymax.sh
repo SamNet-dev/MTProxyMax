@@ -10353,11 +10353,17 @@ run_daily_report() {
 }
 
 _SSH_JAIL_FILE="/etc/fail2ban/jail.d/mtproxymax-ssh.conf"
-_FAIL2BAN_MARK="/etc/mtproxymax/fail2ban-installed" # fail2ban came with ssh-shield
+# Exists when fail2ban came with ssh-shield, and holds the checksum of its configuration then
+_FAIL2BAN_MARK="/etc/mtproxymax/fail2ban-installed"
+
+# Checksum of the fail2ban configuration without our own file
+_fail2ban_config_sum() {
+    find "${_SSH_JAIL_FILE%/jail.d/*}" \( -type f -o -type l \) ! -path "$_SSH_JAIL_FILE" -exec cksum {} + 2>/dev/null | sort | cksum
+}
 
 # Take our SSH jail away and free the addresses it banned
 _ssh_shield_remove() {
-    local _ip
+    local _ip _unused=false
     [ -f "$_SSH_JAIL_FILE" ] || return 0
     if command -v fail2ban-client >/dev/null 2>&1; then
         for _ip in $({ fail2ban-client status sshd 2>/dev/null || true; } | sed -n 's/.*Banned IP list:[[:space:]]*//p'); do
@@ -10366,8 +10372,11 @@ _ssh_shield_remove() {
     fi
     rm -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf
     if [ -f "$_FAIL2BAN_MARK" ]; then
-        # Nobody else asked for it
+        # Nobody else asked for it, unless its configuration was changed since then
+        [ "$(cat "$_FAIL2BAN_MARK")" != "$(_fail2ban_config_sum)" ] || _unused=true
         rm -f /etc/mtproxymax/fail2ban-installed
+    fi
+    if [ "$_unused" = true ]; then
         if command -v systemctl >/dev/null 2>&1; then
             systemctl disable --now fail2ban >/dev/null 2>&1 || true
         else
@@ -10395,7 +10404,7 @@ run_ssh_shield() {
                     return 1
                 fi
                 mkdir -p "$_HOST_STATE_DIR"
-                : > "$_FAIL2BAN_MARK"
+                _fail2ban_config_sum > "$_FAIL2BAN_MARK"
             fi
             mkdir -p /etc/fail2ban/jail.d
             _log="logpath = /var/log/auth.log"
@@ -10452,6 +10461,8 @@ F2B
             log_success "SSH Intrusion Shield disabled, all addresses banned from SSH are free again."
             if fail2ban-client status sshd >/dev/null 2>&1; then
                 log_info "fail2ban itself keeps running with the rules of your system, which also watch SSH"
+            elif fail2ban-client ping >/dev/null 2>&1; then
+                log_info "fail2ban itself keeps running with your other rules"
             fi
             ;;
         status|"")
