@@ -164,6 +164,8 @@ TELEGRAM_HISTORY_INTERVAL_MIN="5"
 TELEGRAM_HISTORY_RETENTION_DAYS="7"
 # auto = send a full report only when there was traffic, else a heartbeat.
 TELEGRAM_REPORT_DETAIL="auto"
+CUSTOMER_LANGUAGE="en"           # en, fa or ru: the default for the portal and for customers of the bot
+REMIND_ENABLED="false"           # Reminders to customers, see run_reminders
 AUTO_UPDATE_ENABLED="true"
 
 # Anti-DPI & Stealth Defenses
@@ -944,7 +946,7 @@ _SETTINGS_KEYS=(
     PROXY_CONFIG_V4_URL PROXY_CONFIG_V6_URL TELEGRAM_ENABLED TELEGRAM_BOT_TOKEN
     TELEGRAM_CHAT_ID TELEGRAM_INTERVAL TELEGRAM_ALERTS_ENABLED TELEGRAM_SERVER_LABEL
     TELEGRAM_HISTORY_ENABLED TELEGRAM_HISTORY_INTERVAL_MIN TELEGRAM_HISTORY_RETENTION_DAYS
-    TELEGRAM_REPORT_DETAIL AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
+    TELEGRAM_REPORT_DETAIL CUSTOMER_LANGUAGE REMIND_ENABLED AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
     QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP LOCKDOWN_MODE
     PORT_POOL_PORTS QOS_LIMIT_MBPS QOS_UNIT LOCKDOWN_PREV COVER_PREV_MASK
     HAPPY_HOURS_WINDOW REPLICATION_ENABLED REPLICATION_ROLE
@@ -1198,6 +1200,8 @@ TELEGRAM_HISTORY_ENABLED='${TELEGRAM_HISTORY_ENABLED}'
 TELEGRAM_HISTORY_INTERVAL_MIN='${TELEGRAM_HISTORY_INTERVAL_MIN}'
 TELEGRAM_HISTORY_RETENTION_DAYS='${TELEGRAM_HISTORY_RETENTION_DAYS}'
 TELEGRAM_REPORT_DETAIL='${TELEGRAM_REPORT_DETAIL}'
+CUSTOMER_LANGUAGE='${CUSTOMER_LANGUAGE}'
+REMIND_ENABLED='${REMIND_ENABLED}'
 
 # Auto-Update
 AUTO_UPDATE_ENABLED='${AUTO_UPDATE_ENABLED}'
@@ -1370,6 +1374,8 @@ _normalise_settings() {
         printf -v "$_num" '%s' "$_VALID_VALUE"
     done
     [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
+    case "$CUSTOMER_LANGUAGE" in en | fa | ru) ;; *) CUSTOMER_LANGUAGE="en" ;; esac
+    [ "$REMIND_ENABLED" = true ] || REMIND_ENABLED="false"
 
     # Replication validation
     [[ "$REPLICATION_ROLE" =~ ^(standalone|master|slave)$ ]] || REPLICATION_ROLE="standalone"
@@ -6432,11 +6438,11 @@ secret_logs() {
 }
 
 # ── Server migration: export/import ──
-MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf" "${INSTALL_DIR}/secrets_disabled.conf")
+MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/bot_languages.conf" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf" "${INSTALL_DIR}/secrets_disabled.conf")
 
 # Not configuration but records that cannot be made again. Loading a save from before they
 # existed never deletes them.
-_KEPT_RECORDS=" vouchers.conf admins.conf secrets_archive.conf "
+_KEPT_RECORDS=" vouchers.conf admins.conf bot_languages.conf secrets_archive.conf "
 
 # Note in folder $1 which files (the other arguments) a save covers. One that is listed but
 # not in the save did not exist at that time, so loading the save removes it again.
@@ -7974,7 +7980,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score reach webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score reach webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal language remind webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -8082,6 +8088,12 @@ _mtproxymax_completion() {
             ;;
         portal)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable port generate serve stop status" -- "${cur}") )
+            ;;
+        language)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "en fa ru" -- "${cur}") )
+            ;;
+        remind)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
             ;;
         webui)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "start stop status token" -- "${cur}") )
@@ -12866,7 +12878,7 @@ run_cert_check() {
 _CLONE_SKIP_KEYS=" CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 REPLICATION_ENABLED REPLICATION_ROLE
  REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER REPLICATION_DELETE_EXTRA
  REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG
- TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND REACH_CONSENT REACH_WATCH_HOURS "
+ TELEGRAM_ENABLED REMIND_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND REACH_CONSENT REACH_WATCH_HOURS "
 # Settings that give access to an account
 _CLONE_SECRET_KEYS=" TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DDNS_CF_TOKEN DDNS_CF_ZONE_ID DDNS_RECORD_NAME "
 
@@ -16955,6 +16967,359 @@ admin_list() {
 }
 
 
+# ── Section 13d-2: Languages for customers ──────────────────
+# Everything a customer reads, in the portal and from the bot, in English, Persian and
+# Russian. This table is the only place with these texts: the bot script gets a copy of the
+# functions, the portal page is written from it. Admin texts stay English.
+# In {braces}: values, and marks for right-to-left text. {ltr}...{/ltr} keeps commands,
+# names, dates and links in their own order; {rtl} makes a line that starts with other
+# characters a right-to-left one. Bot texts are Markdown, in which \n is a new line.
+# The caller has the variables en, fa and ru. p_* belongs to the portal.
+_customer_table() {
+    case "$1" in
+    # Words
+    unlimited) en='Unlimited' fa='نامحدود' ru='без ограничений' ;;
+    no_end) en='Never' fa='بدون تاریخ پایان' ru='бессрочно' ;;
+    units) en='B KB MB GB TB' fa='بایت کیلوبایت مگابایت گیگابایت ترابایت' ru='Б КБ МБ ГБ ТБ' ;;
+    st_on) en='🟢 Active' fa='🟢 فعال' ru='🟢 Активен' ;;
+    st_off) en='🔴 Disabled' fa='🔴 غیرفعال' ru='🔴 Отключён' ;;
+    menu) en='Menu' fa='منو' ru='Меню' ;;
+    help) en='Help' fa='راهنما' ru='Помощь' ;;
+    # The "/" menu of Telegram: plain text
+    cmd_start)
+        en='Self-service onboarding and help'
+        fa='شروع و راهنما'
+        ru='Начало работы и помощь' ;;
+    cmd_my_status)
+        en='Check your data quota and expiry (usage: /my_status <label>)'
+        fa='حجم و اعتبار حساب شما'
+        ru='Трафик и срок действия аккаунта' ;;
+    cmd_redeem)
+        en='Redeem a voucher code (usage: /redeem <code>)'
+        fa='ثبت کد (کد را بعد از دستور بنویسید)'
+        ru='Активировать код (напишите его после команды)' ;;
+    cmd_voucher)
+        en='Alias for /redeem'
+        fa='همان دستور redeem'
+        ru='То же, что и redeem' ;;
+    cmd_support)
+        en='Send a support request to the server admins'
+        fa='پیام به پشتیبانی (متن را بعد از دستور بنویسید)'
+        ru='Написать в поддержку (текст — после команды)' ;;
+    cmd_language)
+        en='Choose your language'
+        fa='انتخاب زبان'
+        ru='Выбрать язык' ;;
+    # The bot
+    start)
+        en='🛡️ *Welcome to MTProxyMax Self-Service Portal ({version})*\n\n👋 Hello! You can use this bot to check your proxy status, data limits, and connection links without admin assistance.\n\n📱 *Public Commands Available:*\n  /my\_status <label> — Check your data quota & expiration\n  /redeem <code> — Redeem a gift code / voucher\n  /voucher <code> — Alias for /redeem\n  /support <message> — Send a support request to server admins\n  /language — Choose your language'
+        fa='🛡️ *به ربات خدمات کاربران خوش آمدید* {ltr}(MTProxyMax {version}){/ltr}\n\n👋 سلام! اینجا می‌توانید حجم مصرفی و اعتبار پروکسی خود را ببینید و کد خود را ثبت کنید.\n\n📱 *دستورها:*\n{ltr}/my\_status <نام حساب>{/ltr} — حجم و اعتبار حساب شما\n{ltr}/redeem <کد>{/ltr} — ثبت کد\n{ltr}/voucher <کد>{/ltr} — همان {ltr}/redeem{/ltr}\n{ltr}/support <پیام>{/ltr} — پیام به پشتیبانی\n{ltr}/language{/ltr} — انتخاب زبان'
+        ru='🛡️ *Добро пожаловать в MTProxyMax ({version})*\n\n👋 Здравствуйте! Здесь вы можете узнать расход трафика и срок действия своего прокси, а также активировать код.\n\n📱 *Команды:*\n  /my\_status <имя аккаунта> — трафик и срок действия\n  /redeem <код> — активировать код\n  /voucher <код> — то же, что и /redeem\n  /support <сообщение> — написать в поддержку\n  /language — выбрать язык' ;;
+    hub)
+        en='🛡️ *MTProxyMax* — {server}\n\n/my\_status — your data quota and expiry\n/redeem <code> — redeem a voucher\n/support <message> — ask the administrators\n/language — choose your language'
+        fa='{rtl}🛡️ {ltr}*MTProxyMax* — {server}{/ltr}\n\n{ltr}/my\_status{/ltr} — حجم و اعتبار حساب شما\n{ltr}/redeem <کد>{/ltr} — ثبت کد\n{ltr}/support <پیام>{/ltr} — پیام به پشتیبانی\n{ltr}/language{/ltr} — انتخاب زبان'
+        ru='🛡️ *MTProxyMax* — {server}\n\n/my\_status — трафик и срок действия\n/redeem <код> — активировать код\n/support <сообщение> — написать в поддержку\n/language — выбрать язык' ;;
+    commands) en='📋 *Commands*' fa='📋 *دستورها*' ru='📋 *Команды*' ;;
+    menu_old)
+        en='This menu is out of date — send /menu'
+        fa='این منو قدیمی است؛ {ltr}/menu{/ltr} را بفرستید'
+        ru='Это меню устарело — отправьте /menu' ;;
+    status)
+        en='🏷 *Your Proxy Account Status*\n\n🔖 *Label*: `{label}`\n🔌 *Status*: {state}\n📊 *Data Used*: {used} / {quota}\n⏳ *Expiry*: {expires}'
+        fa='🏷 *وضعیت حساب شما*\n\n🔖 *نام حساب*: {ltr}`{label}`{/ltr}\n🔌 *وضعیت*: {state}\n📊 *حجم مصرفی*: {used} / {quota}\n⏳ *پایان اعتبار*: {ltr}{expires}{/ltr}'
+        ru='🏷 *Ваш аккаунт*\n\n🔖 *Имя*: `{label}`\n🔌 *Состояние*: {state}\n📊 *Использовано*: {used} / {quota}\n⏳ *Срок действия*: {expires}' ;;
+    status_usage)
+        en='❌ Usage: /my\_status <your account label>'
+        fa='❌ نام حساب خود را بعد از دستور بنویسید:\n{ltr}/my\_status <نام حساب>{/ltr}'
+        ru='❌ Укажите имя аккаунта: /my\_status <имя аккаунта>' ;;
+    status_bad)
+        en='❌ Invalid label name'
+        fa='❌ این نام حساب درست نیست.'
+        ru='❌ Неверное имя аккаунта.' ;;
+    status_unknown)
+        en="❌ Account label '{label}' not found on this proxy server."
+        fa='❌ حسابی با نام «{ltr}{label}{/ltr}» در این سرور پیدا نشد.'
+        ru='❌ Аккаунт «{label}» на этом сервере не найден.' ;;
+    redeem_usage)
+        en='❌ Usage: /redeem <code>'
+        fa='❌ کد خود را بعد از دستور بنویسید:\n{ltr}/redeem <کد>{/ltr}'
+        ru='❌ Отправьте код вместе с командой: /redeem <код>' ;;
+    redeem_ok)
+        en='🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *{label}*!\n\n🔗 [Connect Now]({url})\n📡 `{address}`'
+        fa='🎉 *کد شما با موفقیت ثبت شد!*\n\nنام حساب شما: {ltr}*{label}*{/ltr}\n\n🔗 [اتصال به پروکسی]({url})\n📡 {ltr}`{address}`{/ltr}'
+        ru='🎉 *Код успешно активирован!*\n\nИмя вашего аккаунта: *{label}*\n\n🔗 [Подключиться]({url})\n📡 `{address}`' ;;
+    redeem_ok_nolink)
+        en='🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *{label}*! Please ask the support for your connection link.'
+        fa='🎉 *کد شما با موفقیت ثبت شد!*\n\nنام حساب شما: {ltr}*{label}*{/ltr}\nلطفاً لینک اتصال خود را از پشتیبانی بگیرید.'
+        ru='🎉 *Код успешно активирован!*\n\nИмя вашего аккаунта: *{label}*\nСсылку для подключения запросите, пожалуйста, у поддержки.' ;;
+    qr)
+        en='Scan in Telegram to connect'
+        fa='{rtl}برای اتصال، این کد QR را اسکن کنید'
+        ru='Отсканируйте, чтобы подключиться' ;;
+    connect)
+        en='🔗 Connect: {url}'
+        fa='🔗 لینک اتصال: {url}'
+        ru='🔗 Ссылка для подключения: {url}' ;;
+    redeem_unavailable)
+        en='❌ This voucher was not used and stays valid, but the server cannot set up your account right now. Please contact the administrator: /support <message>'
+        fa='❌ سرور الان نمی‌تواند حساب شما را آماده کند. کد شما مصرف نشده و همچنان معتبر است. لطفاً به پشتیبانی پیام دهید:\n{ltr}/support <پیام>{/ltr}'
+        ru='❌ Сейчас сервер не может настроить ваш аккаунт. Код не использован и остаётся действительным. Пожалуйста, напишите в поддержку: /support <сообщение>' ;;
+    redeem_busy)
+        en='⏳ The server is busy. Your voucher was not used, please try again in a minute.'
+        fa='⏳ سرور مشغول است. کد شما مصرف نشده است؛ لطفاً یک دقیقهٔ دیگر دوباره امتحان کنید.'
+        ru='⏳ Сервер занят. Код не использован, попробуйте ещё раз через минуту.' ;;
+    redeem_unmarked)
+        en='⚠️ Your account *{label}* is updated, but the server could not mark the voucher as used. Please tell the administrator: /support <message>'
+        fa='⚠️ حساب شما {ltr}(*{label}*){/ltr} به‌روز شد، اما سرور نتوانست کد را به‌عنوان مصرف‌شده ثبت کند. لطفاً به پشتیبانی اطلاع دهید:\n{ltr}/support <پیام>{/ltr}'
+        ru='⚠️ Ваш аккаунт *{label}* обновлён, но сервер не смог отметить код как использованный. Пожалуйста, сообщите об этом в поддержку: /support <сообщение>' ;;
+    redeem_bad)
+        en="❌ Failed to redeem voucher '{code}' — invalid, expired, or already redeemed."
+        fa='❌ کد «{ltr}{code}{/ltr}» پذیرفته نشد. این کد نادرست یا منقضی است، یا قبلاً استفاده شده است.'
+        ru='❌ Код «{code}» не принят: он неверный, истёк или уже использован.' ;;
+    redeem_error)
+        en='❌ The server could not finish this. Keep your voucher and send it again in a few minutes. If that does not help, contact the administrator: /support <message>'
+        fa='❌ سرور نتوانست این کار را کامل کند. کد خود را نگه دارید و چند دقیقهٔ دیگر دوباره بفرستید. اگر باز هم نشد، به پشتیبانی پیام دهید:\n{ltr}/support <پیام>{/ltr}'
+        ru='❌ Сервер не смог завершить операцию. Сохраните код и отправьте его ещё раз через несколько минут. Если это не поможет, напишите в поддержку: /support <сообщение>' ;;
+    support_usage)
+        en='❌ Usage: /support <your question or issue>'
+        fa='❌ سؤال یا مشکل خود را بعد از دستور بنویسید:\n{ltr}/support <پیام>{/ltr}'
+        ru='❌ Напишите свой вопрос вместе с командой: /support <сообщение>' ;;
+    support_failed)
+        en='❌ Your message could not be delivered. Please try again later.'
+        fa='❌ پیام شما ارسال نشد. لطفاً کمی بعد دوباره امتحان کنید.'
+        ru='❌ Не удалось доставить сообщение. Попробуйте ещё раз позже.' ;;
+    support_ok)
+        en='✅ *Ticket Received!*\n\nYour message has been forwarded to our support team. We will get back to you shortly.'
+        fa='✅ *پیام شما دریافت شد!*\n\nپیام شما را برای پشتیبانی فرستادیم. به‌زودی پاسخ می‌دهیم.'
+        ru='✅ *Сообщение получено!*\n\nМы передали его в поддержку и скоро вам ответим.' ;;
+    support_reply)
+        en='💬 *Support Team Reply*:\n\n{answer}\n\n👉 *To reply back*, use `/support <message>`'
+        fa='💬 *پاسخ پشتیبانی*:\n\n{answer}\n\n👉 برای جواب دادن بنویسید: {ltr}`/support <پیام>`{/ltr}'
+        ru='💬 *Ответ поддержки*:\n\n{answer}\n\n👉 Чтобы ответить, напишите `/support <сообщение>`' ;;
+    lang_choose)
+        en='🌐 *Choose your language*'
+        fa='🌐 *زبان خود را انتخاب کنید*'
+        ru='🌐 *Выберите язык*' ;;
+    lang_set)
+        en='✅ The bot now answers in English.'
+        fa='✅ از این به بعد ربات به فارسی پاسخ می‌دهد.'
+        ru='✅ Теперь бот отвечает на русском языке.' ;;
+    lang_failed)
+        en='❌ Your choice could not be saved. Please try again later.'
+        fa='❌ انتخاب شما ذخیره نشد. لطفاً کمی بعد دوباره امتحان کنید.'
+        ru='❌ Не удалось сохранить выбор. Попробуйте ещё раз позже.' ;;
+    lang_private)
+        en='ℹ️ You can choose the language in a private chat with the bot.'
+        fa='ℹ️ زبان را در گفت‌وگوی خصوصی با ربات انتخاب کنید.'
+        ru='ℹ️ Язык можно выбрать в личном чате с ботом.' ;;
+    # Reminders: one title, then the details, then how to renew
+    rem_data)
+        en='📊 *You have used {percent}% of your data.*'
+        fa='📊 *شما {percent}% از حجم خود را مصرف کرده‌اید.*'
+        ru='📊 *Вы израсходовали {percent}% трафика.*' ;;
+    rem_days)
+        en='⏳ *Your proxy access ends soon.*'
+        fa='⏳ *اعتبار پروکسی شما به‌زودی تمام می‌شود.*'
+        ru='⏳ *Срок действия вашего прокси скоро закончится.*' ;;
+    rem_day)
+        en='⏳ *Your proxy access ends in less than 24 hours.*'
+        fa='⏳ *اعتبار پروکسی شما تا کمتر از 24 ساعت دیگر تمام می‌شود.*'
+        ru='⏳ *Срок действия вашего прокси закончится менее чем через 24 часа.*' ;;
+    rem_end_date)
+        en='🔴 *Your proxy access has expired and is now off.*'
+        fa='🔴 *اعتبار پروکسی شما تمام شده و دسترسی شما قطع است.*'
+        ru='🔴 *Срок действия вашего прокси закончился, доступ отключён.*' ;;
+    rem_end_data)
+        en='🔴 *Your data is used up and your proxy access is now off.*'
+        fa='🔴 *حجم شما تمام شده و دسترسی شما قطع است.*'
+        ru='🔴 *Ваш трафик израсходован, доступ отключён.*' ;;
+    rem_used)
+        en='\n\n📊 Data used: {used} / {quota}'
+        fa='\n\n📊 حجم مصرفی: {used} / {quota}'
+        ru='\n\n📊 Использовано: {used} / {quota}' ;;
+    rem_until)
+        en='\n📅 Valid until: {expires}'
+        fa='\n📅 پایان اعتبار: {ltr}{expires}{/ltr}'
+        ru='\n📅 Срок действия: {expires}' ;;
+    rem_left)
+        en='\n🗓 Days left: {days}'
+        fa='\n🗓 روزهای باقی‌مانده: {days}'
+        ru='\n🗓 Осталось дней: {days}' ;;
+    rem_renew)
+        en='\n\n🔁 To renew, send a new code: /redeem <code>\n💬 Questions: /support <message>'
+        fa='\n\n🔁 برای تمدید، کد جدید خود را بفرستید:\n{ltr}/redeem <کد>{/ltr}\n💬 اگر سؤالی دارید:\n{ltr}/support <پیام>{/ltr}'
+        ru='\n\n🔁 Чтобы продлить, отправьте новый код: /redeem <код>\n💬 Вопросы: /support <сообщение>' ;;
+    # The portal
+    p_tab) en='MTProxyMax Access Portal' fa='پنل کاربری MTProxyMax' ru='Личный кабинет MTProxyMax' ;;
+    p_title) en='Access Portal' fa='پنل کاربری' ru='Личный кабинет' ;;
+    p_subtitle)
+        en='Check live bandwidth, expiry, and Telegram connection link'
+        fa='حجم مصرفی، اعتبار و لینک اتصال تلگرام خود را ببینید'
+        ru='Расход трафика, срок действия и ссылка для подключения в Telegram' ;;
+    p_input)
+        # Short: it must fit into the field on a phone
+        en='Key or proxy link'
+        fa='کلید یا لینک پروکسی'
+        ru='Ключ или ссылка' ;;
+    p_lookup) en='Lookup' fa='بررسی' ru='Проверить' ;;
+    p_hint)
+        en='Private token-hashed lookup — usernames cannot be enumerated.'
+        fa='کلید شما در همین مرورگر می‌ماند و خود آن به سرور فرستاده نمی‌شود.'
+        ru='Ключ остаётся в вашем браузере: сам он на сервер не отправляется.' ;;
+    p_private) en='Token-hashed privacy' fa='بررسی خصوصی' ru='Приватная проверка' ;;
+    p_updated) en='Updated: {time}' fa='به‌روزرسانی: {time}' ru='Обновлено: {time}' ;;
+    p_looking) en='Looking up token...' fa='در حال بررسی…' ru='Проверяем…' ;;
+    p_missing)
+        en='Token not found or access disabled.'
+        fa='این کلید پیدا نشد. لطفاً لینک پروکسی خود را کامل بچسبانید.'
+        ru='Ключ не найден. Вставьте ссылку на прокси целиком.' ;;
+    p_offline)
+        en='The server does not answer. Please try again in a minute.'
+        fa='سرور پاسخ نمی‌دهد. لطفاً یک دقیقهٔ دیگر دوباره امتحان کنید.'
+        ru='Сервер не отвечает. Попробуйте ещё раз через минуту.' ;;
+    p_active) en='Active' fa='فعال' ru='Активен' ;;
+    p_disabled) en='Disabled' fa='غیرفعال' ru='Отключён' ;;
+    p_expired) en='Expired' fa='منقضی‌شده' ru='Срок истёк' ;;
+    p_used) en='Data Consumed' fa='حجم مصرفی' ru='Использовано' ;;
+    p_ips) en='IP Limit' fa='حداکثر IP هم‌زمان' ru='Лимит IP-адресов' ;;
+    p_ips_count) en='{count} IPs' fa='{count}' ru='{count}' ;;
+    p_expires) en='Expires' fa='پایان اعتبار' ru='Срок действия' ;;
+    p_open) en='Open in Telegram' fa='اتصال در تلگرام' ru='Открыть в Telegram' ;;
+    p_copy) en='Copy Link' fa='کپی لینک' ru='Копировать' ;;
+    p_copied) en='Copied!' fa='کپی شد' ru='Скопировано' ;;
+    p_copy_failed) en='Not copied' fa='کپی نشد' ru='Не удалось' ;;
+    p_nolink)
+        en='No connection link configured'
+        fa='لینک اتصال در دسترس نیست'
+        ru='Ссылка для подключения недоступна' ;;
+    p_qr) en='QR Code' fa='کد QR' ru='QR-код' ;;
+    p_language) en='Language' fa='زبان' ru='Язык' ;;
+    p_noscript)
+        en='This page needs JavaScript.'
+        fa='برای این صفحه باید جاوااسکریپت مرورگر روشن باشد.'
+        ru='Для этой страницы нужен JavaScript.' ;;
+    esac
+}
+
+# Text $1 in the language _CUST_LANG, with values: _ct <key> [<name> <value>]... Sets _CT.
+# The values are put in once and never read as text with braces themselves.
+_CUST_LANG="" _CT="" _CV=""
+_ct() {
+    local en="" fa="" ru="" _s _o='{' _c='}' _name _i
+    _customer_table "$1"
+    case "${_CUST_LANG:-en}" in fa) _s="$fa" ;; ru) _s="$ru" ;; *) _s="$en" ;; esac
+    [ -n "$_s" ] || _s="${en:-$1}"
+    shift
+    _CT=""
+    while [[ "$_s" == *"$_o"*"$_c"* ]]; do
+        _CT+="${_s%%"$_o"*}"
+        _s="${_s#*"$_o"}"
+        _name="${_s%%"$_c"*}"
+        _s="${_s#*"$_c"}"
+        case "$_name" in
+        ltr) _CT+=$'\xe2\x81\xa6' ;;  # U+2066, left-to-right isolate
+        /ltr) _CT+=$'\xe2\x81\xa9' ;; # U+2069, its end
+        rtl) _CT+=$'\xe2\x80\x8f' ;;  # U+200F, right-to-left mark
+        *)
+            for ((_i = 1; _i < $#; _i += 2)); do
+                [ "${!_i}" = "$_name" ] || continue
+                _i=$((_i + 1))
+                _CT+="${!_i}"
+                break
+            done ;;
+        esac
+    done
+    _CT+="$_s"
+}
+
+# A size like "1.25 GB" with the unit of the customer's language. Sets _CV.
+_customer_size() {
+    local _n="${1% *}" _u="${1##* }" _w _want _have
+    _ct units
+    read -ra _want <<< "$_CT"
+    _have=(B KB MB GB TB)
+    for _w in "${!_have[@]}"; do
+        if [ "${_have[$_w]}" = "$_u" ]; then _u="${_want[$_w]}"; break; fi
+    done
+    [ "$_CUST_LANG" != ru ] || _n="${_n/./,}"
+    _CV="${_n} ${_u}"
+}
+
+# The end of the validity ("2027-01-30T23:59:59Z", 0 or nothing: none) for a customer. Sets _CV.
+_customer_date() {
+    case "${1:-0}" in 0 | never) _ct no_end; _CV="$_CT"; return 0 ;; esac
+    _CV="$1"
+    [[ ! "$1" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}):[0-9]{2}(\.[0-9]+)?Z$ ]] ||
+        _CV="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} UTC"
+}
+
+# The commands for everybody, one "command|description" per line, in the language
+# _CUST_LANG. Sets _CV.
+_customer_commands() {
+    local _name _list=""
+    for _name in start my_status redeem voucher support language; do
+        _ct "cmd_${_name}"
+        _list+="${_name}|${_CT}"$'\n'
+    done
+    _CV="${_list%$'\n'}"
+}
+
+# en, fa or ru from a language code of Telegram ("fa", "ru-RU"), or nothing. Sets _CV.
+_customer_language_code() {
+    _CV="${1%%[-_]*}"
+    _CV="${_CV,,}"
+    case "$_CV" in en | fa | ru) ;; *) _CV="" ;; esac
+}
+
+# bot_languages.conf has "<chat>|<chosen with /language>|<language of the Telegram app>"
+# for private chats; the bot writes it. Sets _CUST_LANG to the language for chat $1: the
+# chosen one, else that of the app ($2 when the message tells it, else the last known one),
+# else the default of the server. An administrator ($3 is the role) gets English unless one
+# was chosen. Also sets _LANG_CHOSEN and _LANG_APP to what the file has.
+_customer_language() {
+    local _row=""
+    _LANG_CHOSEN="" _LANG_APP=""
+    [ ! -s "${INSTALL_DIR}/bot_languages.conf" ] ||
+        _row=$(grep -m 1 "^${1}|" "${INSTALL_DIR}/bot_languages.conf" 2>/dev/null) || _row=""
+    [ -z "$_row" ] || IFS='|' read -r _ _LANG_CHOSEN _LANG_APP <<< "$_row"
+    if [ -n "$_LANG_CHOSEN" ]; then _CUST_LANG="$_LANG_CHOSEN"
+    elif [ "${3:-none}" != none ]; then _CUST_LANG=en
+    elif [ -n "${2:-}" ]; then _customer_language_code "$2"; _CUST_LANG="$_CV"
+    else _CUST_LANG="$_LANG_APP"; fi
+    case "$_CUST_LANG" in en | fa | ru) ;; *) _CUST_LANG="${CUSTOMER_LANGUAGE:-en}" ;; esac
+}
+
+# The names of the languages, in themselves
+_language_name() {
+    case "$1" in fa) echo "فارسی" ;; ru) echo "Русский" ;; *) echo "English" ;; esac
+}
+
+# mtproxymax language [en|fa|ru]
+run_language() {
+    local _new="${1:-}"
+    load_settings
+    if [ -z "$_new" ] || [ "$_new" = status ]; then
+        echo -e "  ${BOLD}Language for customers:${NC} ${CUSTOMER_LANGUAGE} ($(_language_name "$CUSTOMER_LANGUAGE"))"
+        echo -e "  ${DIM}The default of the portal and of the bot's answers to customers. A customer can choose another${NC}"
+        echo -e "  ${DIM}one: on the portal page, or with /language in the bot. Admin texts are always English.${NC}"
+        echo -e "  ${DIM}Change it: mtproxymax language en|fa|ru${NC}"
+        return 0
+    fi
+    case "$_new" in
+    en | fa | ru) ;;
+    *) log_error "Usage: mtproxymax language [en|fa|ru]"; return 1 ;;
+    esac
+    [ "$#" -le 1 ] || { log_error "Usage: mtproxymax language [en|fa|ru]"; return 1; }
+    check_root
+    CUSTOMER_LANGUAGE="$_new"
+    save_settings || return 1
+    if [ "${PORTAL_ENABLED:-false}" = true ]; then portal_generate >/dev/null || return 1; fi
+    # The "/" menu of customers whose own language is none of the three
+    telegram_sync_commands &>/dev/null &
+    audit_log "language for customers: ${_new}"
+    log_success "Language for customers: ${_new} ($(_language_name "$_new"))"
+}
+
 # ── Section 13e: Decoupled Self-Service Web Portal v2 ─────────
 # The address for links in the portal and the Web UI. It is looked up at most once an hour;
 # when that fails, the last known one is used. Prints nothing when it was never known.
@@ -17372,15 +17737,44 @@ UINDEX_EOF
     rm -f "${PORTAL_DATA:?}" "${PORTAL_WWW:?}/data.json" 2>/dev/null || true
 )
 
+# The texts of the page as a JavaScript object: {"en":{"p_title":"..."},"fa":...,"ru":...}
+_PORTAL_TEXTS=(p_tab p_title p_subtitle p_input p_lookup p_hint p_private p_updated p_looking p_missing
+    p_offline p_active p_disabled p_expired p_used p_ips p_ips_count p_expires p_open p_copy p_copied
+    p_copy_failed p_nolink p_qr p_language units unlimited no_end)
+_portal_texts() {
+    local _k _l en fa ru _text _out=""
+    local -A _object=()
+    for _k in "${_PORTAL_TEXTS[@]}"; do
+        en="" fa="" ru=""
+        _customer_table "$_k"
+        for _l in en fa ru; do
+            _text="${!_l}"
+            _text="${_text//\\/\\\\}"
+            _text="${_text//\"/\\\"}"
+            # Never the end of the script element
+            _object[$_l]+="${_object[$_l]:+,}\"${_k}\":\"${_text//</\\u003c}\""
+        done
+    done
+    for _l in en fa ru; do _out+="${_out:+,}\"${_l}\":{${_object[$_l]}}"; done
+    printf '{%s}' "$_out"
+}
+
 portal_generate() {
     mkdir -p "$PORTAL_WWW"
     portal_export_data force || { log_error "The portal pages could not be written"; return 1; }
-    cat > "${PORTAL_WWW}/.index.new" << 'HTML_EOF'
+    local _lang="${CUSTOMER_LANGUAGE:-en}" _dir=ltr _title _noscript
+    local _CUST_LANG="$_lang"
+    [ "$_lang" != fa ] || _dir=rtl
+    _ct p_tab; _title="$_CT"
+    _ct p_noscript; _noscript="$_CT"
+    if ! { cat << HTML_EOF
 <!DOCTYPE html>
-<html lang="en">
+<html lang="${_lang}" dir="${_dir}">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MTProxyMax Access Portal</title>
+<title>${_title}</title>
+HTML_EOF
+    cat << 'HTML_EOF'
 <style>
   :root { --bg: #090d14; --card: rgba(15, 23, 42, 0.92); --panel: rgba(2, 6, 23, 0.72); --accent: #0ea5e9; --ok: #22c55e; --bad: #f43f5e; --text: #f1f5f9; --dim: #94a3b8; --border: #1e293b; }
   * { box-sizing: border-box; }
@@ -17393,7 +17787,9 @@ portal_generate() {
   .subtitle { color: var(--dim); font-size: 0.85rem; margin: 0; }
   .ver-badge { font-size: 0.72rem; font-family: monospace; color: #cbd5e1; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; white-space: nowrap; }
   .search-form { display: flex; gap: 8px; margin-bottom: 0.5rem; }
-  input { flex: 1; min-width: 0; padding: 0.72rem 0.9rem; border-radius: 9px; border: 1px solid #334155; background: #020617; color: var(--text); font-size: 0.92rem; }
+  /* Keys and links keep their own direction, only the hint in the empty field follows the page */
+  input { direction: ltr; flex: 1; min-width: 0; padding: 0.72rem 0.9rem; border-radius: 9px; border: 1px solid #334155; background: #020617; color: var(--text); font-size: 0.92rem; }
+  [dir=rtl] input:placeholder-shown { direction: rtl; }
   input:focus { outline: none; border-color: var(--accent); }
   button.primary { padding: 0.72rem 1rem; background: var(--accent); color: #fff; border: none; border-radius: 9px; font-weight: 600; font-size: 0.9rem; cursor: pointer; white-space: nowrap; transition: filter 0.15s; }
   button.primary:hover { filter: brightness(1.1); }
@@ -17418,31 +17814,93 @@ portal_generate() {
   .btn-copy { padding: 0.68rem 0.9rem; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: var(--text); font-weight: 600; font-size: 0.86rem; cursor: pointer; }
   .qr-wrap { text-align: center; margin-top: 12px; padding-top: 12px; border-top: 1px solid #1e293b; }
   .qr-wrap img { border-radius: 8px; background: #fff; padding: 6px; }
-  .foot { display: flex; justify-content: space-between; margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border); font-size: 0.72rem; color: #64748b; }
+  .foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border); font-size: 0.72rem; color: #64748b; }
+  .btn-connect { display: flex; align-items: center; justify-content: center; }
+  .user-kind bdi { display: inline-block; }
+  .langs { display: flex; justify-content: flex-end; gap: 4px; margin: -0.6rem -0.5rem 0.4rem; }
+  .langs button { background: none; border: none; border-radius: 6px; color: var(--dim); cursor: pointer; font: inherit; font-size: 0.8rem; padding: 0.55rem 0.5rem; }
+  .langs button:hover, .langs button[aria-pressed=true] { color: var(--text); }
+  .langs button[aria-pressed=true] { font-weight: 700; text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 6px; }
+  button:focus-visible, a:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+  .note { color: var(--dim); font-size: 0.85rem; text-align: center; }
+  .note.bad { color: #fb7185; }
+  .user-top > div { min-width: 0; }
+  .user-name, .user-kind { overflow-wrap: anywhere; }
+  .status-pill { white-space: nowrap; }
+  /* Spaced letters break the joined Persian script */
+  [dir=rtl] body, [dir=rtl] button { font-family: Vazirmatn, "Segoe UI", Tahoma, "Noto Sans Arabic", "Noto Naskh Arabic", sans-serif; }
+  [dir=rtl] body { line-height: 1.6; }
+  [dir=rtl] .online-pill { letter-spacing: 0; }
+  [dir=rtl] .progress-fill { background: linear-gradient(270deg, #0ea5e9, #34d399); }
+  /* On a phone the hint of the field needs the whole line */
+  @media (max-width: 480px) {
+    .search-form { flex-direction: column; }
+    .search-form input { flex: none; }
+  }
 </style>
 </head>
 <body>
 <div class="portal-card">
+HTML_EOF
+    printf '  <noscript><p class="note">%s</p></noscript>
+' "$_noscript"
+    cat << 'HTML_EOF'
+  <div class="langs" id="langs" role="group">
+    <button type="button" lang="en" data-lang="en">English</button>
+    <button type="button" lang="fa" data-lang="fa">فارسی</button>
+    <button type="button" lang="ru" data-lang="ru">Русский</button>
+  </div>
   <div class="head">
     <div>
-      <div class="online-pill"><span class="dot"></span><span id="srvName">MTProxyMax</span></div>
-      <h1>Access Portal</h1>
-      <p class="subtitle">Check live bandwidth, expiry, and Telegram connection link</p>
+      <div class="online-pill"><span class="dot"></span><bdi id="srvName">MTProxyMax</bdi></div>
+      <h1 data-t="p_title"></h1>
+      <p class="subtitle" data-t="p_subtitle"></p>
     </div>
-    <span class="ver-badge" id="srvVer">Portal</span>
+    <bdi class="ver-badge" id="srvVer" dir="ltr">MTProxyMax</bdi>
   </div>
   <form class="search-form" onsubmit="event.preventDefault(); lookup();">
-    <input type="text" id="secInput" placeholder="Paste secret key or Telegram proxy URL..." autocomplete="off" />
-    <button class="primary" type="submit">Lookup</button>
+    <input type="text" id="secInput" autocomplete="off" autocapitalize="off" spellcheck="false" />
+    <button class="primary" type="submit" data-t="p_lookup"></button>
   </form>
-  <div class="hint">Private token-hashed lookup — usernames cannot be enumerated.</div>
-  <div id="result"></div>
+  <div class="hint" data-t="p_hint"></div>
+  <div id="result" aria-live="polite"></div>
   <div class="foot">
-    <span>Token-hashed privacy</span>
+    <span data-t="p_private"></span>
     <span id="srvUpdated"></span>
   </div>
 </div>
-<script>
+HTML_EOF
+    printf '<script>\nconst TEXTS = %s;\nconst DEFAULT_LANG = "%s";\n' "$(_portal_texts)" "$_lang"
+    cat << 'HTML_EOF'
+// The language: chosen on this page before, else that of the browser if the page has it,
+// else the default of the server.
+let lang = DEFAULT_LANG;
+{
+  let first = String(navigator.language || '').toLowerCase().split('-')[0];
+  try { first = localStorage.getItem('lang') || first; } catch (_) {}
+  if (Object.keys(TEXTS).includes(first)) lang = first;
+}
+let updatedAt = '';
+let shown = null;   // What #result shows: {user: ...} or {note: <text key>, bad: true}
+
+function t(key, values) {
+  return TEXTS[lang][key].replace(/\{(\w+)\}/g, (all, name) => values && name in values ? values[name] : all);
+}
+
+function applyLanguage() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr';
+  document.title = t('p_tab');
+  document.querySelectorAll('[data-t]').forEach(e => { e.textContent = t(e.dataset.t); });
+  document.querySelectorAll('[data-lang]').forEach(e => e.setAttribute('aria-pressed', String(e.dataset.lang === lang)));
+  document.getElementById('langs').setAttribute('aria-label', t('p_language'));
+  const input = document.getElementById('secInput');
+  input.placeholder = t('p_input');
+  input.setAttribute('aria-label', t('p_input'));
+  document.getElementById('srvUpdated').innerHTML = updatedAt ? escHtml(t('p_updated')).replace('{time}', ltr(updatedAt)) : '';
+  showResult();
+}
+
 // Pure-JS SHA-256 (works on plain http://<ip> where window.crypto.subtle is unavailable).
 function sha256Hex(str) {
   const bytes = new TextEncoder().encode(str);
@@ -17489,7 +17947,30 @@ function escHtml(s) {
 function extractToken(raw) {
   const s = raw.trim();
   const m = s.match(/[?&]secret=([^&#]+)/i);
-  return m ? decodeURIComponent(m[1]) : s;
+  return m ? decode(m[1]) : s;
+}
+
+function decode(s) {
+  try { return decodeURIComponent(s); } catch (_) { return s; }
+}
+
+// A text of the table that stands alone in a card
+function alone(key) {
+  const s = t(key);
+  return escHtml(s.charAt(0).toUpperCase() + s.slice(1));
+}
+
+// Names, dates and addresses keep their order in right-to-left text
+function ltr(s) {
+  return '<bdi dir="ltr">' + escHtml(s) + '</bdi>';
+}
+
+function size(bytes) {
+  const units = t('units').split(' ');
+  let n = Number(bytes) || 0, i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  const text = i === 0 ? String(n) : n.toFixed(i === 1 ? 1 : 2);
+  return (lang === 'ru' ? text.replace('.', ',') : text) + ' ' + units[i];
 }
 
 async function initMeta() {
@@ -17499,69 +17980,113 @@ async function initMeta() {
     const m = await r.json();
     if (m.server_label) document.getElementById('srvName').textContent = m.server_label;
     if (m.version) document.getElementById('srvVer').textContent = 'v' + m.version;
-    if (m.updated_at) document.getElementById('srvUpdated').textContent = 'Updated: ' + m.updated_at;
+    if (m.updated_at) { updatedAt = m.updated_at; applyLanguage(); }
   } catch (_) {}
 }
 
 async function lookup() {
   const raw = document.getElementById('secInput').value;
   const tok = extractToken(raw);
-  const resDiv = document.getElementById('result');
   if (!tok) return;
-  resDiv.style.display = 'block';
-  resDiv.innerHTML = '<div style="text-align:center;color:#94a3b8;font-size:0.85rem;">Looking up token...</div>';
-  let u = null;
+  shown = { note: 'p_looking' };
+  showResult();
+  let u = null, answered = false;
   const candidates = [tok, tok.toLowerCase()];
   for (const c of [...new Set(candidates)]) {
     try {
       const resp = await fetch('u/' + sha256Hex(c) + '.json', { cache: 'no-store' });
       if (resp.ok) { u = await resp.json(); break; }
+      if (resp.status < 500) answered = true;
     } catch (_) {}
   }
-  if (!u) {
-    resDiv.innerHTML = '<div style="color:#fb7185;text-align:center;font-size:0.86rem;">Token not found or access disabled.</div>';
+  shown = u ? { user: u } : { note: answered ? 'p_missing' : 'p_offline', bad: true };
+  showResult();
+}
+
+function showResult() {
+  const resDiv = document.getElementById('result');
+  if (!shown) return;
+  resDiv.style.display = 'block';
+  if (!shown.user) {
+    resDiv.innerHTML = `<div class="note ${shown.bad ? 'bad' : ''}">${escHtml(t(shown.note))}</div>`;
     return;
   }
+  const u = shown.user;
   const active = u.status === 'Active';
+  const status = { Active: 'p_active', Disabled: 'p_disabled', Expired: 'p_expired' }[u.status];
+  const quota = Number(u.quota_bytes) > 0 ? size(u.quota_bytes) : t('unlimited');
+  const ips = String(u.ips_limit || '').match(/^\d+/);
+  const date = String(u.expires || '').match(/^(\d{4}-\d\d-\d\d)T(\d\d:\d\d):\d\d(\.\d+)?Z$/);
+  const expires = date ? date[1] + ' ' + date[2] + ' UTC' : u.expires;
   const pct = Math.min(Number(u.usage_percent || 0), 100);
-  const qrBlock = u.qr_data_uri ? `<div class="qr-wrap"><img src="${escHtml(u.qr_data_uri)}" width="140" height="140" alt="QR Code" /></div>` : '';
-  const connectBtn = u.link ? `<a class="btn-connect" href="${escHtml(u.link)}">Open in Telegram</a><button class="btn-copy" type="button" id="copyBtn">Copy Link</button>` : '<span style="color:#94a3b8;font-size:0.8rem;">No connection link configured</span>';
+  const qrBlock = u.qr_data_uri ? `<div class="qr-wrap"><img src="${escHtml(u.qr_data_uri)}" width="140" height="140" alt="${escHtml(t('p_qr'))}" /></div>` : '';
+  const connectBtn = u.link ? `<a class="btn-connect" href="${escHtml(u.link)}">${escHtml(t('p_open'))}</a><button class="btn-copy" type="button" id="copyBtn">${escHtml(t('p_copy'))}</button>` : `<span class="note">${escHtml(t('p_nolink'))}</span>`;
   resDiv.innerHTML = `
     <div class="user-top">
       <div>
-        <div class="user-name">${escHtml(u.label)}</div>
-        <div class="user-kind">${escHtml(u.kind || 'Proxy')} &middot; ${escHtml(u.endpoint || '')}</div>
+        <div class="user-name">${ltr(u.label)}</div>
+        <div class="user-kind">${ltr(u.kind || 'Proxy')} &middot; ${ltr(u.endpoint || '')}</div>
       </div>
-      <span class="status-pill ${active ? 'st-ok' : 'st-bad'}">${escHtml(u.status)}</span>
+      <span class="status-pill ${active ? 'st-ok' : 'st-bad'}">${escHtml(status ? t(status) : u.status)}</span>
     </div>
-    <div class="stat-row"><span>Data Consumed</span><strong>${escHtml(u.used_human)} / ${escHtml(u.quota_human)}</strong></div>
+    <div class="stat-row"><span>${escHtml(t('p_used'))}</span><strong>${escHtml(size(u.used_bytes))} / ${escHtml(quota)}</strong></div>
     <div class="progress"><div class="progress-fill" style="width:${pct}%"></div></div>
     <div class="grid2">
-      <div class="mini-card"><div class="mini-label">IP Limit</div><div class="mini-val">${escHtml(u.ips_limit || 'Unlimited')}</div></div>
-      <div class="mini-card"><div class="mini-label">Expires</div><div class="mini-val">${escHtml(u.expires || 'never')}</div></div>
+      <div class="mini-card"><div class="mini-label">${escHtml(t('p_ips'))}</div><div class="mini-val">${ips ? escHtml(t('p_ips_count', { count: ips[0] })) : alone('unlimited')}</div></div>
+      <div class="mini-card"><div class="mini-label">${escHtml(t('p_expires'))}</div><div class="mini-val">${!u.expires || u.expires === 'never' ? alone('no_end') : ltr(expires)}</div></div>
     </div>
     <div class="actions">${connectBtn}</div>
     ${qrBlock}
   `;
   const cp = document.getElementById('copyBtn');
-  if (cp && u.link) {
-    cp.addEventListener('click', () => {
-      navigator.clipboard?.writeText(u.link);
-      cp.textContent = 'Copied!';
-      setTimeout(() => { cp.textContent = 'Copy Link'; }, 1400);
+  if (cp) {
+    cp.addEventListener('click', async () => {
+      cp.textContent = t(await copyText(u.link) ? 'p_copied' : 'p_copy_failed');
+      setTimeout(() => { cp.textContent = t('p_copy'); }, 1400);
     });
   }
 }
 
+// Browsers offer the clipboard only on https pages; the old way also works on http
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {}
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.cssText = 'position:fixed;top:0;opacity:0';
+  document.body.appendChild(area);
+  area.select();
+  let done = false;
+  try { done = document.execCommand('copy'); } catch (_) {}
+  area.remove();
+  return done;
+}
+
+document.getElementById('langs').addEventListener('click', e => {
+  const chosen = e.target.dataset.lang;
+  if (!chosen) return;
+  lang = chosen;
+  try { localStorage.setItem('lang', lang); } catch (_) {}
+  applyLanguage();
+});
+
+applyLanguage();
 initMeta();
 if (window.location.hash && window.location.hash.length > 1) {
-  document.getElementById('secInput').value = decodeURIComponent(window.location.hash.slice(1));
+  document.getElementById('secInput').value = decode(window.location.hash.slice(1));
   lookup();
 }
 </script>
 </body>
 </html>
 HTML_EOF
+    } 2>/dev/null > "${PORTAL_WWW}/.index.new" || [ "$(tail -n 1 "${PORTAL_WWW}/.index.new")" != "</html>" ]; then
+        rm -f "${PORTAL_WWW}/.index.new"
+        log_error "Could not write the portal page (is the disk full?). The old one stays."
+        return 1
+    fi
     chmod 644 "${PORTAL_WWW}/.index.new" 2>/dev/null || true
     mv -f "${PORTAL_WWW}/.index.new" "${PORTAL_WWW}/index.html" || return 1
     log_success "Decoupled Web Portal v2 generated at ${PORTAL_WWW}/index.html"
@@ -19212,8 +19737,9 @@ backup_cloud_status() {
 
 # Send text to a chat, in several messages when it is too long for one. Text with broken
 # Markdown goes out as plain text: that costs the formatting, not the message. Returns 1
-# when Telegram did not accept it; its answer is then in _TG_ANSWER.
-_TG_ANSWER=""
+# when Telegram did not accept it; its answer is then in _TG_ANSWER, and the exit code of
+# curl in _TG_CURL.
+_TG_ANSWER="" _TG_CURL=0
 _tg_send_text() {
     local chat_id="$1" rest="$2" part _cfg _try _wait _rc=0
     local -a _format
@@ -19235,11 +19761,12 @@ _tg_send_text() {
         _format=(--data-urlencode "parse_mode=Markdown")
         _rc=1
         for _try in 1 2 3 4; do
+            _TG_CURL=0
             _TG_ANSWER=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
                 -K "$_cfg" \
                 --data-urlencode "chat_id=${chat_id}" \
                 --data-urlencode "text=${part}" \
-                "${_format[@]}" 2>/dev/null) || true
+                "${_format[@]}" 2>/dev/null) || _TG_CURL=$?
             _wait=3
             case "$_TG_ANSWER" in
                 *'"ok":true'*) _rc=0; break ;;
@@ -19278,11 +19805,10 @@ telegram_send_message() {
 # single source of truth: the bot daemon re-runs `mtproxymax telegram
 # sync-commands` on boot rather than duplicating them into its own heredoc.
 # Format is one "command|description" per line, without the leading slash.
-TG_CMDS_PUBLIC="start|Self-service onboarding and help
-my_status|Check your data quota and expiry (usage: /my_status <label>)
-redeem|Redeem a voucher code (usage: /redeem <code>)
-voucher|Alias for /redeem
-support|Send a support request to the server admins"
+# The public ones are also there in the other languages for customers (_customer_commands).
+_CUST_LANG=en
+_customer_commands
+TG_CMDS_PUBLIC="$_CV"
 
 TG_CMDS_ADMIN="mp_help|Show all commands
 mp_status|Proxy status, uptime and traffic
@@ -19349,12 +19875,15 @@ _tg_api_post() {
 }
 
 # Register a command list for one scope. An empty scope means the default scope,
-# which applies to every user who has no more specific scope.
+# which applies to every user who has no more specific scope. $3: only for users whose
+# Telegram app has this language.
 _tg_set_commands() {
-    local scope="$1" commands="$2"
+    local scope="$1" commands="$2" language="${3:-}"
     local body
     if [ -n "$scope" ]; then
         body="{\"commands\":${commands},\"scope\":${scope}}"
+    elif [ -n "$language" ]; then
+        body="{\"commands\":${commands},\"language_code\":\"${language}\"}"
     else
         body="{\"commands\":${commands}}"
     fi
@@ -19390,12 +19919,19 @@ telegram_sync_commands() {
     [ "${TELEGRAM_ENABLED:-false}" = "true" ] || return 0
     [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
 
-    local pub reseller super
-    pub=$(_tg_commands_json "$TG_CMDS_PUBLIC")
+    local pub reseller super language
+    _CUST_LANG="${CUSTOMER_LANGUAGE:-en}"
+    _customer_commands
+    pub=$(_tg_commands_json "$_CV")
     reseller=$(_tg_commands_json "$(telegram_print_commands reseller)")
     super=$(_tg_commands_json "$TG_CMDS_SUPERADMIN")
 
     _tg_set_commands "" "$pub" || log_warn "Could not register the public command menu"
+    for language in en fa ru; do
+        _CUST_LANG="$language"
+        _customer_commands
+        _tg_set_commands "" "$(_tg_commands_json "$_CV")" "$language" || true
+    done
 
     if [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
         _tg_set_commands "{\"type\":\"chat\",\"chat_id\":${TELEGRAM_CHAT_ID}}" "$super" || true
@@ -19422,6 +19958,278 @@ telegram_clear_commands() {
     [[ "$cid" =~ ^-?[0-9]+$ ]] || return 0
     _tg_api_post deleteMyCommands "{\"scope\":{\"type\":\"chat\",\"chat_id\":${cid}}}" || true
     return 0
+}
+
+# ── Reminders for customers ─────────────────────────────────
+# The bot writes to a customer whose account was made with /redeem in a private chat (label
+# tg_<chat id>): at 80% and 95% of the quota, 3 days and 1 day before the end, and when the
+# access ended. Off by default. What every customer knows is in relay_stats/.reminders:
+#   #<time of the last check>|<time of the last message>|<number of messages>
+#   label|quota step|expiry step|ended|blocked|quota|expiry date
+# Steps: quota 1 = 80%, 2 = 95%; expiry 1 = 3 days, 2 = 1 day. A new row is only noted, so
+# nobody gets old news after the start, a renewal or a change of the limits.
+_REMINDERS_FILE="${STATS_DIR}/.reminders"
+_REMIND_MAX=100         # Messages in one check; the others follow in the next one
+_REMIND_STALE=172800    # After such a long pause everything is only noted
+
+# Step and percent for usage $1 of quota $2, $3 percent added. Sets _STEP and _PCT.
+_remind_quota_step() {
+    _STEP=0 _PCT=0
+    [ "$2" -gt 0 ] || return 0
+    if [ "$1" -ge "$2" ]; then _PCT=100
+    elif [ "$2" -ge 1000000 ]; then _PCT=$(($1 / ($2 / 100)))
+    else _PCT=$(($1 * 100 / $2)); fi
+    [ "$_PCT" -le 100 ] || _PCT=100
+    if [ "$((_PCT + ${3:-0}))" -ge 95 ]; then _STEP=2
+    elif [ "$((_PCT + ${3:-0}))" -ge 80 ]; then _STEP=1; fi
+}
+
+# Write the state (_rows, _r_last, _r_count) of the caller. $1: also when only the time is new
+_remind_save() {
+    local _l _text=""
+    for _l in "${!_rows[@]}"; do _text+="${_l}|${_rows[$_l]}"$'\n'; done
+    if [ "${1:-}" != now ] && [ "$_text" = "$_r_saved" ] && [ $((_now - _r_check)) -lt 3600 ]; then return 0; fi
+    _replace_file_checked "$_REMINDERS_FILE" "#${_now}|${_r_last}|${_r_count}"$'\n'"$_text" || return 1
+    _r_check="$_now" _r_saved="$_text"
+}
+
+# One check, started by the background service next to its own work. A message is noted as
+# sent before it is sent: a restart in between can cost a message, but never repeats one.
+# When it surely did not leave this server, or Telegram asks to try later, the note is taken
+# back. A subshell, because of the lock.
+run_reminders() (
+    load_settings
+    [ "${REMIND_ENABLED:-false}" = true ] && [ "${REPLICATION_ROLE:-standalone}" != slave ] || return 0
+    mkdir -p "$STATS_DIR"
+    _take_file_lock "${_REMINDERS_FILE}.lock" "${1:-0}" || return 0
+    local _now _r_check=0 _r_last=0 _r_count=0 _r_saved="" _silent=false _l _row _i
+    local _oq _oe _oend _oblocked _oquota _oexp _q _exp _used _left _quiet _end _kind _new_row
+    local -A _old=() _rows=() _known=()
+    local -a _jobs=()
+    _now=$(date +%s)
+    if [ -f "$_REMINDERS_FILE" ]; then
+        while IFS='|' read -r _l _row || [ -n "$_l" ]; do
+            if [[ "$_l" == \#* ]]; then
+                _r_check="${_l#\#}"
+                IFS='|' read -r _r_last _r_count <<< "$_row"
+            elif [[ "${_l}|${_row}" =~ ^tg_[1-9][0-9]*\|[0-2]\|[0-2]\|[01]\|[01]\|[0-9]{1,19}\|[0-9TZ:.+-]*$ ]]; then
+                _old["$_l"]="$_row"
+                _r_saved+="${_l}|${_row}"$'\n'
+            fi
+        done < "$_REMINDERS_FILE"
+    fi
+    [[ "$_r_check" =~ ^[1-9][0-9]{0,11}$ ]] || _r_check=0
+    [[ "$_r_last" =~ ^[1-9][0-9]{0,11}$ ]] || _r_last=0
+    [[ "$_r_count" =~ ^[1-9][0-9]{0,11}$ ]] || _r_count=0
+    # The clock is behind the last check: wait until it is right again, or has caught up. What
+    # is due stays so. A last check in the far future was itself made with a wrong clock.
+    if [ "$_r_check" -gt "$_now" ] && [ $((_r_check - _now)) -le "$_REMIND_STALE" ]; then return 0; fi
+    # The first check, a long pause, or the clock was wrong
+    if [ "$_r_check" -gt "$_now" ] || [ $((_now - _r_check)) -gt "$_REMIND_STALE" ]; then _silent=true _r_check=0; fi
+
+    load_secrets
+    _load_limit_state
+    if [ -s "${INSTALL_DIR}/bot_users.txt" ]; then
+        while read -r _l; do [ -z "$_l" ] || _known["$_l"]=1; done < "${INSTALL_DIR}/bot_users.txt"
+    fi
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}"
+        [[ "$_l" =~ ^tg_[1-9][0-9]{0,18}$ ]] || continue
+        _q="${SECRETS_QUOTA[$_i]:-0}" _exp="${SECRETS_EXPIRES[$_i]:-0}"
+        [[ "$_q" =~ ^[0-9]{1,19}$ ]] || _q=0
+        # Somebody whom an admin turned off, or a full shared pool, is not a matter of /redeem
+        _quiet=false
+        if [ "${SECRETS_ENABLED[$_i]}" != true ]; then _why_off "$_i"; [ "$_WHY" != admin ] || _quiet=true; fi
+        _limit_hit "$_i"
+        _used="$_USED" _end=0
+        case "$_HIT" in expiry | quota) _end=1 ;; pool) _quiet=true ;; esac
+        _days_left "$_exp" "$_now"
+        _left=$((_EXPIRY_EPOCH > 0 ? _EXPIRY_EPOCH - _now : 0))
+        local _e=0
+        if [ "$_EXPIRY_EPOCH" -gt 0 ]; then
+            if [ "$_left" -le 86400 ]; then _e=2; elif [ "$_left" -le 259200 ]; then _e=1; fi
+        fi
+        _remind_quota_step "$_used" "$_q"
+        local _qs="$_STEP"
+
+        _kind=""
+        if [ -z "${_old[$_l]:-}" ]; then
+            _rows["$_l"]="${_qs}|${_e}|${_end}|0|${_q}|${_exp}"
+            continue
+        fi
+        IFS='|' read -r _oq _oe _oend _oblocked _oquota _oexp <<< "${_old[$_l]}"
+        # Who writes to the bot again gets reminders again
+        [ -z "${_known["${_l#tg_}"]:-}" ] || _oblocked=0
+        if [ "$_q" != "$_oquota" ]; then _oq="$_qs"
+        elif [ "$_batch_live_ok" = true ] && [ "$_qs" -lt "$_oq" ]; then
+            # Less than before: the usage was reset. A little less can be a gap in the counters.
+            _remind_quota_step "$_used" "$_q" 5
+            [ "$_STEP" -ge "$_oq" ] || _oq="$_STEP"
+        fi
+        # A wrong clock can have noted the last steps far too early
+        if [ "$_exp" != "$_oexp" ] || [ "$_silent" = true ]; then _oe="$_e"; fi
+        # On again. While the engine is down the usage is only a lower bound.
+        if [ "$_end" = 0 ] && [ "${SECRETS_ENABLED[$_i]}" = true ] && [ "$_batch_live_ok" = true ]; then _oend=0; fi
+
+        if [ "$_end" = 1 ]; then
+            if [ "$_oend" = 0 ]; then
+                _kind="end_data"
+                [ "$_HIT" != expiry ] || { _kind="end_date"; [ "$_left" -ge "-${_REMIND_STALE}" ] || _kind=""; }
+            fi
+        elif [ "$_e" -gt "$_oe" ]; then
+            if [ "$_e" = 2 ]; then _kind="day"; else _kind="days"; fi
+        elif [ "$_qs" -gt "$_oq" ]; then _kind="data"
+        fi
+        if [ "$_silent" = true ] || [ "$_quiet" = true ] || [ "$_oblocked" = 1 ]; then _kind=""; fi
+        # Every message has both the usage and the date, so it settles both
+        _new_row="$((_qs > _oq ? _qs : _oq))|$((_e > _oe ? _e : _oe))|$((_end | _oend))|${_oblocked}|${_q}|${_exp}"
+        if [ -n "$_kind" ]; then
+            _rows["$_l"]="${_oq}|${_oe}|${_oend}|${_oblocked}|${_q}|${_exp}"
+            _remind_quota_step "$_used" "$_q"
+            _jobs+=("${_l}|${_kind}|${_PCT}|${_used}|${_left}|${_new_row}")
+        else
+            _rows["$_l"]="$_new_row"
+        fi
+    done
+    _remind_save || return 1
+    [ "${#_jobs[@]}" -gt 0 ] && [ "${TELEGRAM_ENABLED:-false}" = true ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
+    _remind_send "${_jobs[@]}"
+)
+
+# The part of run_reminders that sends: "label|kind|percent|used|seconds left|new row" ...
+_remind_send() {
+    local _job _kind _pct _used _left _new _was _text _used_h _quota_h _sent=0 _n=0 _users _why _go
+    # Without an answer nothing is noted, and the next check tries again
+    _tg_api_post getMe '{}' || return 0
+    for _job; do
+        [ "$_n" -lt "$_REMIND_MAX" ] || break
+        IFS='|' read -r _l _kind _pct _used _left _new <<< "$_job"
+        IFS='|' read -r _ _ _ _ _q _exp <<< "$_new"
+        [ "$_n" -eq 0 ] || sleep 1
+        # Turned off, renewed or removed while the others got their message
+        grep -c "^REMIND_ENABLED='true'" "$SETTINGS_FILE" >/dev/null 2>&1 || break
+        [ "$(_get_row "$SECRETS_FILE" "$_l" | cut -d'|' -f7,8)" = "${_q}|${_exp}" ] || continue
+        _n=$((_n + 1))
+        _customer_language "${_l#tg_}"
+        _format_bytes_to _used_h "$_used"; _customer_size "$_used_h"; _used_h="$_CV"
+        if [ "$_q" -gt 0 ]; then _format_bytes_to _quota_h "$_q"; _customer_size "$_quota_h"; _quota_h="$_CV"
+        else _ct unlimited; _quota_h="$_CT"; fi
+        _ct "rem_${_kind}" percent "$_pct"; _text="$_CT"
+        _ct rem_used used "$_used_h" quota "$_quota_h"; _text+="$_CT"
+        # Without data the date means nothing any more, and it would contradict the title
+        if [ "$_kind" != end_data ] && [ "$_exp" != 0 ]; then
+            _customer_date "$_exp"; _ct rem_until expires "$_CV"; _text+="$_CT"
+            if [ "$_left" -gt 0 ]; then _ct rem_left days "$(((_left + 86399) / 86400))"; _text+="$_CT"; fi
+        fi
+        _ct rem_renew; _text+="$_CT"
+
+        _was="${_rows[$_l]}" _now=$(date +%s)
+        _rows["$_l"]="$_new"
+        _remind_save now || break
+        _TG_CURL=0 _go=true
+        if tg_send_to "${_l#tg_}" "$_text"; then
+            _sent=$((_sent + 1)) _r_last="$_now" _r_count=$((_r_count + 1))
+            continue
+        fi
+        _why=keep
+        case "$_TG_ANSWER" in
+        *'"error_code":403'* | *'chat not found'*) _why=blocked ;;
+        *'"error_code":429'* | *'"error_code":5'[0-9][0-9]* | *'"error_code":401'* | *'"error_code":404'*) _why=later ;;
+        "") case "$_TG_CURL" in 5 | 6 | 7 | 35) _why=later ;; *) _go=false ;; esac ;;
+        *'"ok":false'*) ;;
+        *) _why=later ;;
+        esac
+        case "$_why" in
+        later) _rows["$_l"]="$_was"; _go=false ;;
+        blocked)
+            # As after a broadcast: off the list until this chat writes again
+            IFS='|' read -r _oq _oe _oend _ _q _exp <<< "$_new"
+            _rows["$_l"]="${_oq}|${_oe}|${_oend}|1|${_q}|${_exp}"
+            if grep -cxF -- "${_l#tg_}" "${INSTALL_DIR}/bot_users.txt" >/dev/null 2>&1; then
+                _users=$(grep -vxF -- "${_l#tg_}" "${INSTALL_DIR}/bot_users.txt") || true
+                _replace_file_checked "${INSTALL_DIR}/bot_users.txt" "${_users}${_users:+$'\n'}" || true
+            fi ;;
+        esac
+        [ "$_go" = true ] || break
+    done
+    [ "$_n" -eq 0 ] || _remind_save now || true
+    [ "$_sent" -eq 0 ] || audit_log "reminders sent to customers: ${_sent}"
+}
+
+_remind_status() {
+    local _on _users _blocked=0 _head="" _check _last _count _wait
+    _users=$(grep -c '^tg_[1-9][0-9]*|' "$SECRETS_FILE" 2>/dev/null) || _users=0
+    if [ "${REMIND_ENABLED:-false}" = true ]; then _on="${GREEN}ON${NC}"; else _on="${YELLOW}OFF${NC}"; fi
+    echo -e "  ${BOLD}Reminders for customers:${NC} ${_on}"
+    echo -e "  ${DIM}The bot writes to customers who used /redeem in a private chat: at 80% and 95% of their data,${NC}"
+    echo -e "  ${DIM}3 days and 1 day before the end, and when their access ended.${NC}"
+    echo -e "  Customers with such an account: ${_users}"
+    if [ "${REMIND_ENABLED:-false}" = true ]; then
+        if [ -f "$_REMINDERS_FILE" ]; then
+            _blocked=$(awk -F'|' '$5 == 1 { n++ } END { print n + 0 }' "$_REMINDERS_FILE") || _blocked=0
+            read -r _head < "$_REMINDERS_FILE" || true
+        fi
+        IFS='|' read -r _check _last _count <<< "$_head"
+        if [[ "$_last" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            echo -e "  Messages sent: ${_count}, the last one $(_utc_from_epoch "$_last" '+%Y-%m-%d %H:%M UTC')"
+        else
+            echo -e "  Messages sent: none yet"
+        fi
+        [ "$_blocked" = 0 ] || echo -e "  Blocked the bot (no reminders until they write to it again): ${_blocked}"
+        _check="${_check#\#}"
+        if [[ "$_check" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            _wait=$((_check - $(date +%s)))
+            [ "$_wait" -lt 60 ] || [ "$_wait" -gt "$_REMIND_STALE" ] ||
+                log_warn "The clock of this server is behind the last check ($(_utc_from_epoch "$_check" '+%Y-%m-%d %H:%M UTC')). Nothing is sent until then. Is the clock right?"
+        fi
+        if [ "${REPLICATION_ROLE:-standalone}" = slave ]; then
+            log_warn "This server is a replication slave, so it sends none. The master does that for its own bot."
+        elif [ "${TELEGRAM_ENABLED:-false}" != true ] || [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            log_warn "The Telegram bot is off, so nothing is sent: mtproxymax telegram setup"
+        fi
+    fi
+    echo -e "  ${DIM}Usage: mtproxymax remind on|off|status${NC}"
+}
+
+# mtproxymax remind on|off|status
+run_remind() {
+    local _users
+    load_settings
+    [ "$#" -le 1 ] || { log_error "Usage: mtproxymax remind on|off|status"; return 1; }
+    case "${1:-status}" in
+    on | enable)
+        check_root
+        if [ "${REPLICATION_ROLE:-standalone}" = slave ]; then
+            log_error "This server is a replication slave: the users belong to its master. Turn the reminders on there."
+            return 1
+        fi
+        if [ "${REMIND_ENABLED:-false}" = true ]; then log_info "Reminders for customers are on already"; return 0; fi
+        # Start from the state of this moment, also when they were on some time ago
+        mkdir -p "$STATS_DIR"
+        _take_file_lock "${_REMINDERS_FILE}.lock" 30 || { log_error "The last reminders are still being sent. Try again in a minute."; return 1; }
+        rm -f "$_REMINDERS_FILE"
+        _release_file_lock "$_LOCK_FD"
+        REMIND_ENABLED=true
+        save_settings || return 1
+        run_reminders 15 || log_warn "The present state could not be noted (is the disk full?). The background service tries it again."
+        audit_log "reminders for customers: on"
+        _users=$(grep -c '^tg_[1-9][0-9]*|' "$SECRETS_FILE" 2>/dev/null) || _users=0
+        log_success "Reminders for customers are on (${_users} customer(s) with an account from /redeem)"
+        log_info "Nobody gets a message about what happened before now"
+        [ "${TELEGRAM_ENABLED:-false}" = true ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] ||
+            log_warn "The Telegram bot is off, so nothing is sent: mtproxymax telegram setup"
+        ;;
+    off | disable)
+        check_root
+        REMIND_ENABLED=false
+        save_settings || return 1
+        rm -f "$_REMINDERS_FILE"
+        audit_log "reminders for customers: off"
+        log_success "Reminders for customers are off"
+        ;;
+    status) _remind_status ;;
+    *) log_error "Usage: mtproxymax remind on|off|status"; return 1 ;;
+    esac
 }
 
 # Inspect and maintain the rolling traffic history written by the bot daemon.
@@ -19799,6 +20607,10 @@ TELEGRAM_HDR
     # So must the traffic of the extra instances, and a write must work completely or not at all
     declare -f _write_file_checked _replace_files_checked _finish_replacing _instance_metrics _engine_start_time \
         _read_instance_traffic _instance_snapshot_text >> "$script_path"
+    # And the texts for customers, with the choice of the language
+    { declare -f _customer_table _ct _customer_size _customer_date _customer_commands \
+        _customer_language_code _customer_language _language_name _move_file_synced
+      echo '_CUST_LANG="" _CT="" _CV="" _LANG_CHOSEN="" _LANG_APP=""'; } >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -19885,6 +20697,7 @@ load_tg_settings() {
                 TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
+                CUSTOMER_LANGUAGE|REMIND_ENABLED|\
                 LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|REACH_CONSENT|DDNS_ENABLED|DDNS_RECORD_NAME)
                     printf -v "$key" '%s' "$val" ;;
             esac
@@ -20042,13 +20855,21 @@ _tg_send_photo_file() {
         label=$(_esc "$label")
         format=(--form-string "parse_mode=Markdown")
     fi
+    # Before right-to-left text (it starts with the mark {rtl} of the table) the label goes
+    # behind that mark, in its own order. Otherwise it would turn the whole line around.
+    local rtl=$'\xe2\x80\x8f'
+    if [[ "$caption" == "$rtl"* ]]; then
+        caption="${rtl}"$'\xe2\x81\xa6'"${label}"$'\xe2\x81\xa9'" ${caption#"$rtl"}"
+    else
+        caption="${label} ${caption}"
+    fi
     [ -s "$file" ] || return 1
     local response
     response=$(curl -s --max-time 30 -X POST \
         -K <(printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$TELEGRAM_BOT_TOKEN") \
         --form-string "chat_id=${chat}" \
         -F "photo=@${file}" \
-        --form-string "caption=${label} ${caption}" \
+        --form-string "caption=${caption}" \
         "${format[@]}" 2>/dev/null) || return 1
     # HTTP 400/403 responses do not make curl fail. Check the Bot API result.
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
@@ -20075,8 +20896,9 @@ _send_qr() {
     # handing the credential to a third-party QR service.
     # Plain text also works when the URL or server label contains Markdown.
     local response
+    _ct connect url "$link"
     response=$(_tg_post_method sendMessage "chat_id=${chat}" \
-        "text=🔗 Connect: ${link}") || return 1
+        "text=${_CT}") || return 1
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
 }
 
@@ -20776,7 +21598,8 @@ _tg_have_python() {
 #
 #   <update_id>\t<kind>\t<chat_id>\t<message_id>\t<callback_id>\t<sender_id>\t<payload>
 #
-# A line break in the payload travels as 0x1e. Someone who writes as a
+# A line break in the payload travels as 0x1e. When Telegram tells the language of the
+# sender's app, it follows the sender after a slash: "111/fa". Someone who writes as a
 # chat (an anonymous administrator as the group, others as their channel) has that chat as
 # sender: "from" is then a general Telegram account, which many people share.
 #
@@ -20786,7 +21609,7 @@ _tg_have_python() {
 # Telegram redeliver it forever.
 _tg_parse_updates_py() {
     printf '%s' "$1" | python3 -c '
-import json,sys
+import json,re,sys
 
 # Pin LF. Python in text mode translates "\n" to os.linesep, so on Windows the
 # records would come out CRLF and the trailing "\r" would end up inside the
@@ -20810,7 +21633,11 @@ def sender(o, m):
     if o is m and isinstance(sc, dict):
         return sc.get("id", "")
     f = o.get("from")
-    return f.get("id", "") if isinstance(f, dict) else ""
+    if not isinstance(f, dict):
+        return ""
+    lang = f.get("language_code")
+    ok = isinstance(lang, str) and re.match(r"[A-Za-z]{2,3}(?![A-Za-z])", lang)
+    return "%s/%s" % (f.get("id", ""), ok.group()) if ok else f.get("id", "")
 
 try:
     data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
@@ -20855,7 +21682,7 @@ _tg_parse_updates_awk() {
     LC_ALL=C awk '
     function reset() {
         e_upd=""; e_chat=""; e_msgid=""; e_text=""; e_cbid=""; e_cbdata=""; e_cb=0
-        e_from=""; e_schat=""
+        e_from=""; e_schat=""; e_lang=""
     }
     # Value of the 4 hex digits at p, or -1
     function hex4(p,   k, v, d) {
@@ -20890,6 +21717,7 @@ _tg_parse_updates_awk() {
         else if (k == "id"         && (path == ".message.chat" || path == ".callback_query.message.chat")) e_chat = v
         else if (k == "text"       && path == ".message")                                 e_text   = v
         else if (k == "id"         && (path == ".message.from" || path == ".callback_query.from")) e_from = v
+        else if (k == "language_code" && (path == ".message.from" || path == ".callback_query.from")) e_lang = v
         else if (k == "id"         && path == ".message.sender_chat")                     e_schat  = v
         else if (k == "id"         && path == ".callback_query")                          e_cbid   = v
         else if (k == "data"       && path == ".callback_query")                          e_cbdata = v
@@ -20901,7 +21729,9 @@ _tg_parse_updates_awk() {
         gsub(/[\r\b\f]/, "", pay)
         gsub(/\t/, " ", pay)
         gsub(/\n/, sprintf("%c", 30), pay)
+        sub(/[^A-Za-z].*$/, "", e_lang)
         if (!e_cb && e_schat != "") e_from = e_schat
+        else if (length(e_lang) == 2 || length(e_lang) == 3) e_from = e_from "/" e_lang
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e_upd, kind, e_chat, e_msgid, cbid, e_from, clip(pay)
     }
     { if (NR == 1) s = $0; else s = s "\n" $0; next }
@@ -21019,13 +21849,15 @@ _consume_updates() {
         _TG_OFFSET=$(( _uid + 1 ))
         { printf '%s\n' "$_TG_OFFSET" > "${OFFSET_FILE}.tmp" && mv -f "${OFFSET_FILE}.tmp" "$OFFSET_FILE"; } 2>/dev/null || true
         # Who wrote it. In a group an unknown sender (0) has no rights.
+        _TG_LANG=""
+        case "$_from" in */*) _TG_LANG="${_from#*/}"; _from="${_from%%/*}" ;; esac
         _TG_FROM="${_from:-0}"
         [[ "$_cid" == -* ]] && _tg_load_group_admins "$_cid"
         case "$_kind" in
             msg) _process_cmd "$_uid" "$_cid" "$_pay" ;;
             cb)  _process_callback "$_cid" "$_mid" "$_cbid" "$_pay" ;;
         esac
-        _TG_FROM=""
+        _TG_FROM="" _TG_LANG=""
     done < <(if _tg_have_python; then _tg_parse_updates_py "$1"; else _tg_parse_updates_awk "$1"; fi)
 }
 
@@ -21077,6 +21909,59 @@ _check_tg_role() {
         esac
     fi
     echo "$role"
+}
+
+# Remember for private chat $1 the chosen language $2 and the language of the app $3. The
+# file keeps the last 5000 chats; those that chose nothing themselves go first. Returns 1,
+# with the old file, when it could not be written.
+_TG_LANG=""
+_tg_store_language() {
+    local _file="${INSTALL_DIR}/bot_languages.conf" _in=/dev/null _text
+    [ ! -e "$_file" ] || _in="$_file"
+    _text=$(ID="$1" ROW="$1|$2|$3" awk -F'|' -v max=5000 '
+        ($1 "") == (ENVIRON["ID"] "") || $0 !~ /^[1-9][0-9]*\|(en|fa|ru)?\|(en|fa|ru)?$/ { next }
+        { line[++n] = $0; own[n] = ($2 != ""); chosen += own[n] }
+        END {
+            drop = n + 1 - max
+            guests = n - chosen
+            if (drop > guests) { more = drop - guests; drop = guests }
+            for (i = 1; i <= n; i++) {
+                if (own[i] ? more-- > 0 : drop-- > 0) continue
+                print line[i]
+            }
+            print ENVIRON["ROW"]
+        }' "$_in" 2>/dev/null) || return 1
+    ( umask 077; : > "${_file}.new" ) 2>/dev/null &&
+        _write_file_checked "${_file}.new" "$_text"$'\n' && _move_file_synced "${_file}.new" "$_file" 2>/dev/null ||
+        { rm -f "${_file}.new"; return 1; }
+}
+
+# Set _CUST_LANG for the texts of the answer in chat $1 to somebody with role $2. The
+# language of the app is kept for messages that nobody asked for, like reminders.
+_tg_use_language() {
+    _customer_language "$1" "$_TG_LANG" "$2"
+    [ -n "$_TG_LANG" ] && [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 0
+    _customer_language_code "$_TG_LANG"
+    [ "$_CV" = "$_LANG_APP" ] || _tg_store_language "$1" "$_LANG_CHOSEN" "$_CV" || true
+}
+
+# /language, and its buttons: show the choice ($2 empty) or take language $2. Sets _TG_KB
+# and _CV, the text of the answer.
+_tg_language() {
+    local _code
+    if ! [[ "$1" =~ ^[1-9][0-9]*$ ]]; then _kb_reset; _ct lang_private; _CV="$_CT"; return 1; fi
+    if [ -n "$2" ]; then
+        _customer_language "$1"
+        if _tg_store_language "$1" "$2" "$_LANG_APP"; then _CUST_LANG="$2"; _ct lang_set
+        else _ct lang_failed; fi
+        _CV="$_CT"
+    fi
+    _ct lang_choose
+    if [ -n "$2" ]; then _CV+="\\n\\n${_CT}"; else _CV="$_CT"; fi
+    _kb_reset
+    _kb_row "English|l:en" "$(_language_name fa)|l:fa" "$(_language_name ru)|l:ru"
+    _ct menu
+    _kb_row "🏠 ${_CT}|m"
 }
 
 # Seconds since the boot. For everything that is done every few minutes: setting the clock
@@ -21166,6 +22051,8 @@ _process_cmd() {
         grep -q "^${chat_id}$" "${INSTALL_DIR}/bot_users.txt" 2>/dev/null || echo "$chat_id" >> "${INSTALL_DIR}/bot_users.txt" 2>/dev/null || true
     fi
 
+    _tg_use_language "$chat_id" "$role"
+
     # An armed prompt owns the next plain message from this chat. It runs before
     # the command table so a value can never be mistaken for a command, and it
     # deliberately sits AFTER the role lookup — the answer still executes as the
@@ -21183,39 +22070,49 @@ _process_cmd() {
     # Public user or unauthenticated commands
     case "$text" in
         /start|/start\ *|/menu|/menu\ *)
-            tg_send_to_kb "$chat_id" "🛡️ *Welcome to MTProxyMax Self-Service Portal (${VERSION})*\n\n👋 Hello! You can use this bot to check your proxy status, data limits, and connection links without admin assistance.\n\n📱 *Public Commands Available:*\n  /my\\_status <label> — Check your data quota & expiration\n  /redeem <code> — Redeem a gift code / voucher\n  /voucher <code> — Alias for /redeem\n  /support <message> — Send a support request to server admins" \
-                "$(_tg_button_bar "$chat_id")"
+            _ct start version "$VERSION"
+            tg_send_to_kb "$chat_id" "$_CT" "$(_tg_button_bar "$chat_id")"
+            return
+            ;;
+        /language|/language\ *)
+            _customer_language_code "${rest%%[[:space:]]*}"
+            _tg_language "$chat_id" "$_CV" || true
+            tg_send_to_kb "$chat_id" "$_CV" "$(_kb_json)"
             return
             ;;
         /my_status|/my_status\ *)
             local sl_lbl=$(echo "$text" | awk '{print $2}')
             # Without a label: the account made from a voucher in this chat
             [ -n "$sl_lbl" ] || ! grep -q "^tg_${chat_id}|" "$SECRETS_FILE" 2>/dev/null || sl_lbl="tg_${chat_id}"
-            [ -z "$sl_lbl" ] && { tg_send_to "$chat_id" "❌ Usage: /my\\_status <your account label>"; return; }
-            [[ "$sl_lbl" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "❌ Invalid label name"; return; }
+            [ -z "$sl_lbl" ] && { _ct status_usage; tg_send_to "$chat_id" "$_CT"; return; }
+            [[ "$sl_lbl" =~ ^[a-zA-Z0-9_-]+$ ]] || { _ct status_bad; tg_send_to "$chat_id" "$_CT"; return; }
             if [ -f "$SECRETS_FILE" ] && grep -E -q "^${sl_lbl}\|" "$SECRETS_FILE" 2>/dev/null; then
                 local line; line=$(grep -E "^${sl_lbl}\|" "$SECRETS_FILE" 2>/dev/null | head -1)
                 IFS='|' read -r _l _s _c _en _mc _mi _q _ex _notes <<< "$line"
-                local st="🟢 Active"; [ "$_en" != "true" ] && st="🔴 Disabled"
-                local qstr="Unlimited"; [ -n "$_q" ] && [ "$_q" -gt 0 ] 2>/dev/null && qstr="$(format_bytes "$_q")"
-                local exstr="Never"; [ -n "$_ex" ] && [ "$_ex" != "0" ] && exstr="$_ex"
+                local st qstr exstr usedstr
+                if [ "$_en" = "true" ]; then _ct st_on; else _ct st_off; fi
+                st="$_CT"
+                _ct unlimited; qstr="$_CT"
+                [ -n "$_q" ] && [ "$_q" -gt 0 ] 2>/dev/null && { _customer_size "$(format_bytes "$_q")"; qstr="$_CV"; }
+                _customer_date "$_ex"; exstr="$_CV"
                 local cui=${_cum_user_in["$_l"]:-0} cuo=${_cum_user_out["$_l"]:-0}
-                local used=$((cui + cuo))
-                tg_send_to "$chat_id" "🏷 *Your Proxy Account Status*\n\n🔖 *Label*: \`${_l}\`\n🔌 *Status*: ${st}\n📊 *Data Used*: $(format_bytes "$used") / ${qstr}\n⏳ *Expiry*: ${exstr}"
+                _customer_size "$(format_bytes "$((cui + cuo))")"; usedstr="$_CV"
+                _ct status label "$_l" state "$st" used "$usedstr" quota "$qstr" expires "$exstr"
             else
-                tg_send_to "$chat_id" "❌ Account label '$(_esc "$sl_lbl")' not found on this proxy server."
+                _ct status_unknown label "$(_esc "$sl_lbl")"
             fi
+            tg_send_to "$chat_id" "$_CT"
             return
             ;;
         /voucher|/voucher\ *|/redeem|/redeem\ *|/mp_redeem|/mp_redeem\ *)
             local vcode=$(echo "$text" | awk '{print $2}')
             local vlabel="tg_${chat_id}"
-            [ -z "$vcode" ] && { tg_send_to "$chat_id" "❌ Usage: /redeem <code>"; return; }
+            [ -z "$vcode" ] && { _ct redeem_usage; tg_send_to "$chat_id" "$_CT"; return; }
             local vout
             if vout=$("${INSTALL_DIR}/mtproxymax" voucher redeem "$vcode" "$vlabel" 2>&1); then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
-                [ -z "$ip" ] && { tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*! Please ask the support for your connection link."; return; }
+                [ -z "$ip" ] && { _ct redeem_ok_nolink label "$vlabel"; tg_send_to "$chat_id" "$_CT"; return; }
                 local ns=$(grep "^${vlabel}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
                 local fs
                 if [ "${MASKING_ENABLED:-true}" != "false" ]; then
@@ -21224,28 +22121,33 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
-                send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
+                _ct redeem_ok label "$vlabel" url "$(_proxy_link "$ip" "$PROXY_PORT" "$fs")" address "${ip}:${PROXY_PORT}"
+                tg_send_to "$chat_id" "$_CT"
+                _ct qr
+                send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs" "$_CT"
+                return
             elif [[ "$vout" == *"stays valid"* || "$vout" == *"replication slave"* ]]; then
-                tg_send_to "$chat_id" "❌ This voucher was not used and stays valid, but the server cannot set up your account right now. Please contact the administrator: /support <message>"
+                _ct redeem_unavailable
             elif [[ "$vout" == *"is busy"* ]]; then
-                tg_send_to "$chat_id" "⏳ The server is busy. Your voucher was not used, please try again in a minute."
+                _ct redeem_busy
             elif [[ "$vout" == *"Account was updated"* ]]; then
-                tg_send_to "$chat_id" "⚠️ Your account *${vlabel}* is updated, but the server could not mark the voucher as used. Please tell the administrator: /support <message>"
+                _ct redeem_unmarked label "$vlabel"
             elif [[ "$vout" == *"does not exist"* || "$vout" == *"is already"* ]]; then
-                tg_send_to "$chat_id" "❌ Failed to redeem voucher '$(_esc "$vcode")' — invalid, expired, or already redeemed."
+                _ct redeem_bad code "$(_esc "$vcode")"
             else
-                tg_send_to "$chat_id" "❌ The server could not finish this. Keep your voucher and send it again in a few minutes. If that does not help, contact the administrator: /support <message>"
+                _ct redeem_error
             fi
+            tg_send_to "$chat_id" "$_CT"
             return
             ;;
         /support|/support\ *|/mp_support|/mp_support\ *)
-            [ -z "$rest" ] && { tg_send_to "$chat_id" "❌ Usage: /support <your question or issue>"; return; }
+            [ -z "$rest" ] && { _ct support_usage; tg_send_to "$chat_id" "$_CT"; return; }
             if ! tg_send_to "$TELEGRAM_CHAT_ID" "$(_tg_header)📩 *New Customer Support Ticket*\n\n👤 *User Chat ID*: \`${chat_id}\`\n💬 *Message*:\n$(_esc "$rest")\n\n👉 *To reply*, type: \`/reply ${chat_id} <your answer>\`"; then
-                tg_send_to "$chat_id" "❌ Your message could not be delivered. Please try again later."
-                return
+                _ct support_failed
+            else
+                _ct support_ok
             fi
-            tg_send_to "$chat_id" "✅ *Ticket Received!*\n\nYour message has been forwarded to our support team. We will get back to you shortly."
+            tg_send_to "$chat_id" "$_CT"
             return
             ;;
 
@@ -21684,7 +22586,9 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}❌ Usage: /reply <chat\\_id> <message>"
                 return
             fi
-            if ! tg_send_to "$target_cid" "💬 *Support Team Reply*:\n\n$(_esc "$ans")\n\n👉 *To reply back*, use \`/support <message>\`"; then
+            _customer_language "$target_cid"
+            _ct support_reply answer "$(_esc "$ans")"
+            if ! tg_send_to "$target_cid" "$_CT"; then
                 tg_send_to "$chat_id" "${hdr}❌ The reply could not be delivered to \`${target_cid}\`. The chat id is wrong or the person blocked the bot."
                 return
             fi
@@ -22134,7 +23038,8 @@ c:update=superadmin
 a:lockdown=superadmin
 c:lockdown=superadmin
 a:reach=superadmin
-c:reach=superadmin"
+c:reach=superadmin
+l=public"
 
 _tg_cap_rank() {
     case "$1" in
@@ -22252,7 +23157,8 @@ _cb_render_hub() {
     _msg="🛡️ *MTProxyMax* — $(_esc "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")"
     if [ "$(_tg_role_rank "${_UI_ROLE:-none}")" -lt 2 ]; then
         # The figures of the server are for its administrators
-        _msg+="\n\n/my\\_status — your data quota and expiry\n/redeem <code> — redeem a voucher\n/support <message> — ask the administrators"
+        _ct hub server "$(_esc "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")"
+        _msg="$_CT"
     elif is_running; then
         _msg+="\n\n🟢 Running · ⏱ $(format_duration "$(get_uptime)")"
         _msg+="\n👥 $(get_active_connections) live connections"
@@ -22264,7 +23170,26 @@ _cb_render_hub() {
     _kb_row "$(_cb_can u l && printf '👥 Users|u:l:0')" "$(_cb_can t && printf '📈 Traffic|t')"
     _kb_row "$(_cb_can y && printf '🖥 Server|y')"     "$(_cb_can k && printf '🧩 Templates|k')"
     _kb_row "$(_cb_can g && printf '🛠 Tools|g')"      "$(_cb_can s && printf '⚙️ Settings|s')"
-    _kb_row "❓ Help|m:h"
+    _ct help
+    if [ "${_UI_ROLE:-none}" = none ]; then _kb_row "❓ ${_CT}|m:h"; else _kb_row "❓ Help|m:h"; fi
+    _cb_edit "$_msg" "$(_kb_json)"
+}
+
+# For customers, in their language
+_cb_render_customer_help() {
+    local _name _desc _msg
+    _ct commands
+    _msg="${_CT}\n"
+    _customer_commands
+    while IFS='|' read -r _name _desc; do
+        _name="$(_esc "/${_name}")"
+        # In its own order in right-to-left text, like {ltr} and {/ltr} of the table
+        [ "$_CUST_LANG" != fa ] || _name=$'\xe2\x81\xa6'"${_name}"$'\xe2\x81\xa9'
+        _msg+="\n${_name} — $(_esc "$_desc")"
+    done <<< "$_CV"
+    _kb_reset
+    _ct menu
+    _kb_row "🏠 ${_CT}|m"
     _cb_edit "$_msg" "$(_kb_json)"
 }
 
@@ -22277,7 +23202,7 @@ _cb_render_help() {
     case "${_UI_ROLE:-none}" in
         superadmin) _case="superadmin" ;;
         reseller)   _case="reseller" ;;
-        *)          _case="public" ;;
+        *)          _cb_render_customer_help; return ;;
     esac
 
     local out
@@ -23415,7 +24340,9 @@ _tg_button_bar() {
     _UI_ROLE="$(_check_tg_role "$chat")"
     _kb_reset
     _kb_row "$(_cb_can u l && printf '👥 Users|u:l:0')" "$(_cb_can t && printf '📈 Traffic|t')"
-    _kb_row "$(_cb_can y && printf '🩺 Health|y')" "🏠 Menu|m"
+    _ct menu
+    [ "$_UI_ROLE" = none ] || _CT=Menu
+    _kb_row "$(_cb_can y && printf '🩺 Health|y')" "🏠 ${_CT}|m"
     _kb_json
 }
 
@@ -23627,13 +24554,14 @@ _cb_web_action() {
 # ── Dispatch ────────────────────────────────────────────────────────────────
 _cb_dispatch() {
     local role cap need have
-    if ! _cb_dec "$_CB_DATA"; then
-        _CB_TOAST="This menu is out of date — send /menu"
-        return 1
-    fi
     load_tg_settings
     role=$(_check_tg_role "$_CB_CHAT")
     _UI_ROLE="$role"
+    _tg_use_language "$_CB_CHAT" "$role"
+    if ! _cb_dec "$_CB_DATA"; then
+        _ct menu_old; _CB_TOAST="$_CT"
+        return 1
+    fi
 
     # Track the chatter so /mp_broadcast reaches button-only users too.
     if [ -n "$_CB_CHAT" ]; then
@@ -23644,7 +24572,7 @@ _cb_dispatch() {
 
     cap=$(_tg_cap_for "$_CB_NS" "$_CB_ACT")
     if [ -z "$cap" ]; then
-        _CB_TOAST="This menu is out of date — send /menu"
+        _ct menu_old; _CB_TOAST="$_CT"
         return 1
     fi
     need=$(_tg_cap_rank "$cap")
@@ -23751,7 +24679,15 @@ _cb_dispatch() {
             esac
             ;;
         s) _cb_render_settings ;;
-        *) _CB_TOAST="This menu is out of date — send /menu" ;;
+        l)
+            case "$_CB_ACT" in
+                en|fa|ru)
+                    _tg_language "$_CB_CHAT" "$_CB_ACT" || true
+                    _cb_edit "$_CV" "$(_kb_json)" ;;
+                *) _ct menu_old; _CB_TOAST="$_CT" ;;
+            esac
+            ;;
+        *) _ct menu_old; _CB_TOAST="$_CT" ;;
     esac
     return 0
 }
@@ -24314,6 +25250,11 @@ while true; do
         # The sweep may have set counters to zero. Take that over before the quota check,
         # which would otherwise use the old totals and turn the user off again.
         [ ! -s "${INSTALL_DIR}/relay_stats/.traffic_reset_pending" ] || save_traffic
+
+        # Reminders for customers, next to this loop: it does not wait for them
+        if [ "${REMIND_ENABLED:-false}" = true ] && [ "$TELEGRAM_ENABLED" = true ]; then
+            { exec 7>&-; "${INSTALL_DIR}/mtproxymax" _remind-customers; } </dev/null &>/dev/null &
+        fi
 
         # Secret expiry warnings
         if [ "$_alerts" = "true" ]; then
@@ -27091,6 +28032,8 @@ show_cli_help() {
     echo -e "    ${GREEN}admin remove${NC} <chat_id>         Remove Telegram admin"
     echo -e "    ${GREEN}admin list${NC}                     List role-based Telegram admins"
     echo -e "    ${GREEN}portal${NC} [enable|disable|port|generate|serve|stop|status] Manage Self-Service HTML Dashboard"
+    echo -e "    ${GREEN}language${NC} [en|fa|ru]            Default language of the portal and of the bot for customers"
+    echo -e "    ${GREEN}remind${NC} [on|off|status]         Bot reminders to customers: 80/95% of the data, 3 days, 1 day, end"
     echo -e "    ${GREEN}webui${NC}  [start|stop|status|token [--rotate]] Manage Token-Protected Admin Web UI"
     echo -e "    ${GREEN}scanner-shield${NC} [enable|disable|update|status] Automated Shodan/Censys Threat Scanner Shield"
     echo ""
@@ -29119,6 +30062,10 @@ cli_main() {
             esac
             ;;
 
+        language) run_language "$@" ;;
+        remind) run_remind "$@" ;;
+        _remind-customers) run_reminders ;; # internal: the bot service runs this
+
         _run-portal) load_settings; _portal_run ;; # internal: the services run these
         _run-webui) load_settings; _webui_run ;;
 
@@ -29759,6 +30706,14 @@ show_rbac_menu() {
     done
 }
 
+_ask_customer_language() {
+    local _lang
+    echo -en "  ${BOLD}Language for customers, en, fa (Persian) or ru (Russian) [${CUSTOMER_LANGUAGE}]:${NC} "
+    read -r _lang || { _prompt_cancelled; return 0; }
+    if [ -z "$_lang" ]; then log_info "Keeping: ${CUSTOMER_LANGUAGE}"; else run_language "$_lang" || true; fi
+    press_any_key
+}
+
 show_portal_menu() {
     while true; do
         clear_screen
@@ -29768,12 +30723,14 @@ show_portal_menu() {
         echo -e "  ${BOLD}Status:${NC} $([ "${PORTAL_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}Port:${NC}   ${PORTAL_PORT:-8080}"
         echo -e "  ${BOLD}Directory:${NC} ${PORTAL_DIR}"
+        echo -e "  ${BOLD}Language:${NC} ${CUSTOMER_LANGUAGE} ${DIM}(default; visitors can switch between en, fa and ru)${NC}"
         echo ""
         echo -e "  ${DIM}[1]${NC} Toggle Portal Enable/Disable"
         echo -e "  ${DIM}[2]${NC} Change Portal Port"
         echo -e "  ${DIM}[3]${NC} Force Regenerate HTML Dashboard & Snapshot Data"
         echo -e "  ${DIM}[4]${NC} Start / Restart Background Portal Server"
         echo -e "  ${DIM}[5]${NC} Stop Background Portal Server"
+        echo -e "  ${DIM}[6]${NC} Language for Customers"
         echo -e "  ${DIM}[0]${NC} Back"
         echo ""
         local choice
@@ -29814,6 +30771,7 @@ show_portal_menu() {
                 portal_stop
                 press_any_key
                 ;;
+            6) _ask_customer_language ;;
             0|q|Q|"") return ;;
             *) ;;
         esac
@@ -31711,6 +32669,8 @@ show_telegram_menu() {
         echo -e "  ${DIM}[6]${NC} Send custom notification"
         echo -e "  ${DIM}[7]${NC} Change report interval (${TELEGRAM_INTERVAL}h)"
         echo -e "  ${DIM}[8]${NC} Change server label (${TELEGRAM_SERVER_LABEL})"
+        echo -e "  ${DIM}[9]${NC} Language for customers (${CUSTOMER_LANGUAGE})"
+        echo -e "  ${DIM}[10]${NC} Toggle reminders for customers (${REMIND_ENABLED})"
         echo -e "  ${DIM}[0]${NC} Back"
 
         local choice
@@ -31780,6 +32740,18 @@ show_telegram_menu() {
                     fi
                 else
                     log_info "Keeping current label: ${TELEGRAM_SERVER_LABEL}"
+                fi
+                press_any_key
+                ;;
+            9) _ask_customer_language ;;
+            10)
+                if [ "$REMIND_ENABLED" = true ]; then
+                    run_remind off || true
+                else
+                    _remind_status
+                    echo -en "  ${BOLD}Send these messages to customers? [y/N]:${NC} "
+                    local yn; read -r yn || { _prompt_cancelled; continue; }
+                    if [[ "$yn" =~ ^[yY] ]]; then run_remind on || true; else log_info "Reminders stay off"; fi
                 fi
                 press_any_key
                 ;;

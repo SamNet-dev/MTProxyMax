@@ -361,7 +361,7 @@ cap_leaks() {
             # sends the server address to an outside service.
             a:rotall|c:rotall|a:restart|c:restart|a:update|c:update|a:lockdown|c:lockdown|a:reach|c:reach)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
-            n|m|m:h|p|p:x)
+            n|m|m:h|l|p|p:x)
                 [ "$cap" = "public" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             *)
                 printf 'unclassified:%s\n' "$key" ;;
