@@ -377,6 +377,7 @@ mtproxymax reach watch off
 - **What it cannot prove:** an open port does not prove that Telegram works through it. The test servers are in data centres, and home and mobile networks are often blocked more. A country with one test server is weak evidence.
 - Exit code: `0` reachable everywhere you asked, `1` not reachable somewhere, `2` could not check.
 - **Regular check (`reach watch`):** looks at Iran and Russia. It sends an alert to the Telegram admin and the webhooks only when two checks in a row, about 10 minutes apart, show the same change, and again when the country can connect again. A check that fails, or a port that is closed for everybody, sends nothing; `reach watch status` shows it.
+  - If Geo-Blocking on this server lets in none of the comparison countries (for example `geofence allow IR`), a block and a closed port look the same. Then the alert says only that nobody there can connect any more. A country that this server refuses itself is not checked.
 - In the bot: `/mp_reach`, or the button on the server card (superadmin only). Only IPv4 addresses and domains can be checked.
 
 ---
@@ -979,7 +980,7 @@ Loading a profile, restoring a snapshot or a backup, and importing a migration w
 - Files that did not exist when the save was made are removed. Vouchers, admins and archived users are never deleted this way.
 - Saves from older versions do not know which files were missing, so newer files stay as they are.
 - Only known data files are taken from a backup or migration archive. The program itself and unknown files are left out, and an archive with links is refused.
-- `migrate import` keeps the replication role of this server.
+- `migrate import` keeps the replication role of this server, and its own setting for `reach watch`: that check sends the address of the server to an outside service. The other commands take `reach watch` from the save only if you have already said yes to `reach` on this server. If it stays off, they name the command to turn it on.
 - Afterwards the proxy restarts by itself, except after `mtproxymax restore`: run `mtproxymax restart` then.
 
 ---
@@ -1597,7 +1598,7 @@ mtproxymax migrate export [file]        # Export all state to a tarball
 mtproxymax migrate import <file> [--force] # Import a tarball (safety backup first)
 ```
 
-The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled.
+The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled. The same goes for `reach watch`.
 
 </details>
 

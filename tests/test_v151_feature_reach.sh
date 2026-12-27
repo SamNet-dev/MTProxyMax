@@ -279,6 +279,7 @@ due() { sed -i.bak 's/^checked|[0-9]*/checked|1000/' "$_REACH_STATE" 2>/dev/null
 round() { due; : > "$T/asked"; (set -eo pipefail; cli_main reach watch run) >/dev/null 2>&1 </dev/null; }
 kind() { sed -n 's/^checked|[0-9]*|\([a-z]*\)|.*/\1/p' "$_REACH_STATE"; }
 alerts() { grep -c "^$1 " "$ALERTS"; }
+state() { sed -n "s/^c|$1|[^|]*|\([a-z]*\)|.*/\1/p" "$_REACH_STATE"; }
 
 world '* ok'; round
 check "the first check is noted" "normal ok ok" "$(kind) $(sed -n 's/^c|ir|Iran|\([a-z]*\)|\([a-z]*\)|.*/\1 \2/p' "$_REACH_STATE")"
@@ -313,6 +314,56 @@ check "tried again without another check" "2 3 " "$(alerts tg) $(alerts wh) $(ca
 TG_WORKS=true; (cli_main reach watch run) >/dev/null 2>&1; (cli_main reach watch run) >/dev/null 2>&1
 check "sent once when it is back" "3 3" "$(alerts tg) $(alerts wh)"
 
+# Only Iran may connect, so there is no other country to compare with
+geo() { load_settings; GEOBLOCK_MODE="$1" BLOCKLIST_COUNTRIES="$2"; save_settings; }
+world '* ok'; round; round; geo whitelist ir; round; : > "$ALERTS"
+check "only Iran may connect: it is reachable" ok "$(state ir)"
+world 'ir timeout' '* ok'; round
+check "one failure is no news yet" "confirm 0" "$(kind) $(alerts tg)"
+round; round
+check "two are: one alert each" "noaccess normal 1 1" "$(state ir) $(kind) $(alerts tg) $(alerts wh)"
+has "it does not claim a block" "either it is blocked there, or the port is closed for everybody" "$(cat "$ALERTS")"
+hasnt "nor that other countries can connect" "Other countries can" "$(cat "$ALERTS")"
+cli reach watch status
+has "status: the last check" "Result:      Iran: NOT reachable" "$OUT"
+has "status: the same below" "Iran:        NOT reachable (blocked there, or closed for everybody) since" "$OUT"
+has "status names the limit" "lets in none of the countries to compare with" "$OUT"
+has "and the country that is not checked" "Russia is not checked, because this server refuses it itself" "$OUT"
+cli doctor
+has "doctor has a warning" "!  Reach watch: Iran: NOT reachable" "$OUT"
+geo blacklist ""; round; round
+check "with a comparison it is a block, which is no second alert" "blocked 1" "$(state ir) $(alerts tg)"
+geo whitelist ir; world '* ok'; round; round
+check "free again: an alert" "ok 2 2" "$(state ir) $(alerts tg) $(alerts wh)"
+world 'ir timeout' '* ok'; round; geo blacklist ""; round
+check "the two checks may see it in different ways" "blocked 3" "$(state ir) $(alerts tg)"
+world '* ok'; round; round
+cli reach watch on; hasnt "no word about it without a country filter" "geo-blocking" "$OUT"
+geo whitelist ir; cli reach watch on
+has "watch on names the limit" "lets in none of the countries to compare with" "$OUT"
+geo whitelist ir,de; cli reach watch on
+hasnt "Germany is enough to compare with" "to compare with" "$OUT"
+geo blacklist ir,ru; cli reach watch on
+has "nothing left to check" "no alert can come" "$OUT"
+round; cli doctor; has "doctor does not call that fine" "!  Reach watch: Iran: refused by this server" "$OUT"
+geo blacklist ""; world '* ok'; round; round
+cli doctor; has "doctor is green when all is well" "Reach watch on (last check: Iran: reachable, Russia: reachable)" "$OUT"
+echo 28 > "$T/broken"; round; rm -f "$T/broken"
+cli doctor; has "but not after a check that did not work" "!  Reach watch: check-host.net did not answer" "$OUT"
+
+# A server that cannot be checked at all
+cli reach watch off
+for ADDRESS in 2001:db8::1 10.0.0.1; do
+    cli reach watch on
+    check "watch on is refused with the address ${ADDRESS}" "1 0" "$RC $(sed -n "s/^REACH_WATCH_HOURS='\(.*\)'/\1/p" "$SETTINGS_FILE")"
+    has "it says why" "address" "$OUT"; hasnt "without a success" "Reach watch is on" "$OUT"
+done
+unset ADDRESS
+STATE=stopped; cli reach watch on 6; STATE=running
+has "a stopped proxy can be started later: only a warning" "0 " "$RC $OUT"
+has "with the reason" "At the moment nothing can be checked: The proxy is not running" "$OUT"
+rm -f "$_REACH_STATE"; round
+
 # Full disk: no question and no alert
 real=$(declare -f _replace_file_checked)
 _replace_file_checked() { return 1; }
@@ -338,6 +389,41 @@ load_settings; check "bad values count as off" "0 false" "$REACH_WATCH_HOURS $RE
 sed -i.bak "/^REACH_/d" "$SETTINGS_FILE"
 REACH_WATCH_HOURS=0 REACH_CONSENT=false; load_settings; check "settings of v1.5-LTS: off" "0 false" "$REACH_WATCH_HOURS $REACH_CONSENT"
 has "a cloned server asks for itself" " REACH_CONSENT REACH_WATCH_HOURS " "$_CLONE_SKIP_KEYS"
+
+# ── Saves from another server ──
+echo "reach and saves"
+restart_proxy_container() { :; }
+_engine_config_in_sync() { :; }
+apply_firewall_rules() { :; }
+_host_tuning() { :; }
+get_export_dir() { echo "$T"; }
+reach_is() { REACH_CONSENT="$1" REACH_WATCH_HOURS="$2"; save_settings >/dev/null 2>&1; }
+now() { sed -n "s/^REACH_[A-Z_]*='\(.*\)'/\1/p" "$SETTINGS_FILE" | tr '\n' ' '; }
+reach_is true 3; printf 'checked|1000|normal|old server\n' > "$_REACH_STATE"
+migrate_export "$T/m.tgz" >/dev/null 2>&1; profile_save p >/dev/null 2>&1; run_snapshot create s >/dev/null 2>&1
+cp "$INSTALL_DIR/profiles/p/settings.conf" "$T/p.before"
+rm -f "$_REACH_STATE"
+for how in "migrate_import $T/m.tgz" "restore_backup $T/m.tgz" "profile_load p" "run_snapshot restore s"; do
+    reach_is false 0; rm -f "$_REACH_STATE"
+    OUT=$($how <<< y 2>&1); RC=$?
+    check "${how%% *}: no yes and no regular check from another server" "0 false 0 " "$RC $(now)"
+    check "${how%% *}: says once how to turn it on" 1 "$(grep -c 'mtproxymax reach watch on 3' <<< "$OUT")"
+done
+check "the profile itself is unchanged" same "$(cmp -s "$T/p.before" "$INSTALL_DIR/profiles/p/settings.conf" && echo same)"
+for how in "restore_backup $T/m.tgz" "profile_load p" "run_snapshot restore s"; do
+    reach_is true 0; OUT=$($how <<< y 2>&1)
+    check "${how%% *}: comes back where there is a yes" "true 3 " "$(now)"
+    hasnt "${how%% *}: without a word" "reach check" "$OUT"
+done
+reach_is true 5; printf 'checked|2000|normal|this server\n' > "$_REACH_STATE"
+OUT=$(migrate_import "$T/m.tgz" 2>&1)
+check "migrate import: this server keeps its own check" "true 5 " "$(now)"
+check "and its own results" "checked|2000|normal|this server" "$(cat "$_REACH_STATE")"
+hasnt "nothing to say then" "reach check" "$OUT"
+reach_is true 0; rm -f "$_REACH_STATE"; migrate_import "$T/m.tgz" >/dev/null 2>&1
+check "migrate import: the results of the other server stay behind" "true 0  no" "$(now) $([ -e "$_REACH_STATE" ] && echo yes || echo no)"
+sed -i.bak '/^REACH_/d' "$INSTALL_DIR/profiles/p/settings.conf"; reach_is false 0
+OUT=$(profile_load p 2>&1); check "a save of v1.5-LTS" "0 " "$? $(grep -o 'reach check' <<< "$OUT")"
 
 # ── The bot ──
 echo "reach in the bot"
@@ -378,9 +464,18 @@ _process_cmd 1 5 "/mp_reach --port 22"; _process_cmd 1 5 '/mp_reach $(id)'; wait
 ROLE=reseller; _process_cmd 1 5 "/mp_reach"; ROLE=none; _process_cmd 1 5 "/mp_reach"
 _process_callback 5 7 1 "c:reach:ir"; ROLE=reseller; _process_callback 5 7 1 "c:reach:ir"; wait; echo "E $(cat "$T/started")"
 ROLE=superadmin; : > "$sends"; _process_callback 5 7 1 "a:reach:_"; wait; echo "F $(cat "$T/started")|$(cat "$sends")"
+# A check that takes a while. A second person asks, then the bot is restarted.
+printf '#!/bin/bash\necho "$*" >> "%s"\nwhile [ ! -e "%s" ]; do sleep 0.1; done\n' "$T/started" "$T/go" > "$INSTALL_DIR/mtproxymax"
+rm -f "$T/go"; : > "$T/started"; _process_cmd 1 5 "/mp_reach"
+for _ in $(seq 50); do [ ! -s "$T/started" ] || break; sleep 0.1; done
+: > "$sends"; _process_cmd 1 7 "/mp_reach de"; _process_callback 7 7 1 "c:reach:de"; echo "G $(cat "$T/started")|$(cat "$sends")"
+MARK=$(ls "$INSTALL_DIR"/relay_stats/.reach_ask.*); echo "H $(cat "$MARK")"
+touch "$T/go"; wait; echo "I $(ls "$INSTALL_DIR"/relay_stats/.reach_ask.* 2>/dev/null)"
+: > "$sends"; echo 5 > "$INSTALL_DIR/relay_stats/.reach_ask.999999999"
+_tg_report_cut_broadcasts; _tg_report_cut_broadcasts; echo "J $(cat "$sends")"
 BOT
 BOT=$(export T DAEMON INSTALL_DIR; bash "$T/bot.sh" 2>&1)
-part() { printf '%s\n' "$BOT" | awk -v p="$1" '/^[A-F] / { on = ($1 == p) } on'; }
+part() { printf '%s\n' "$BOT" | awk -v p="$1" '/^[A-J] / { on = ($1 == p) } on'; }
 has "without a yes the bot asks first" "A |🌍 *Check the reach?*" "$(part A)"
 has "with a button" '"callback_data":"c:reach:ir-ru"' "$(part A)"
 check "the button starts it" "B reach ir tr --yes" "$(part B)"
@@ -389,6 +484,13 @@ check "no options and no shell from the chat" "D " "$(part D)"
 check "resellers and strangers cannot" "E " "$(part E)"
 has "the menu button explains it first" "sends the address and port of the proxy to check-host.net" "$(part F)"
 has "and only then has the button" '"callback_data":"c:reach:_"' "$(part F)"
+check "a second question during a check is not started" "G reach ir ru --yes" "$(part G | head -1 | cut -d'|' -f1)"
+has "and the person hears it" "this one was not started. Try again in a minute" "$(part G)"
+has "the button too" "toast Another check is running" "$(part G)"
+hasnt "no result is promised" "result comes" "$(part G)"
+check "a running check is noted with its chat" "H 5" "$(part H)"
+check "and no longer when it is done" "I " "$(part I)"
+check "a check that a restart cut off is reported once" 1 "$(part J | grep -c 'no result. To check again: /mp\\_reach')"
 has "it does not keep the lock of the bot" "exec 7>&-" "$(sed -n '/^_tg_reach()/,/^}/p' "$DAEMON")"
 has "for superadmins in the command list" "mp_reach|" "$(telegram_print_commands superadmin)"
 hasnt "not for resellers" "mp_reach" "$(telegram_print_commands reseller)"

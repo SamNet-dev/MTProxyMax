@@ -199,6 +199,9 @@ esac
 
 # ── Test 3: migrate_export and migrate_import preserve WEB state ──
 migrate_archive="${TEST_TMPDIR}/migrate-web.tar.gz"
+# The regular reach check of the old server; the new one has not said yes to it
+printf "REACH_CONSENT='true'\nREACH_WATCH_HOURS='3'\n" >> "$SETTINGS_FILE"
+mkdir -p "$STATS_DIR" && echo old > "$STATS_DIR/.reach_state"
 migrate_export "$migrate_archive" >/dev/null
 assert_ok "migrate_export succeeds" "$([ -f "$migrate_archive" ] && echo 0 || echo 1)"
 
@@ -218,7 +221,20 @@ printf '{"wiped":true}\n' > "${CONFIG_DIR}/.web-import.json"
 printf '# wiped\n' > "${CONFIG_DIR}/config.toml"
 pre_mig_inode=$(stat -c '%i' "${CONFIG_DIR}/config.toml" 2>/dev/null || echo "")
 
-migrate_import "$migrate_archive" >/dev/null
+sed -i.bak "s/^REACH_CONSENT=.*/REACH_CONSENT='false'/; s/^REACH_WATCH_HOURS=.*/REACH_WATCH_HOURS='0'/" "$SETTINGS_FILE"
+rm -f "$STATS_DIR/.reach_state"
+log_info() { printf '%s\n' "$1"; }
+printf 'y\n' | restore_backup "$migrate_archive" > "$TEST_TMPDIR/restore.out"
+assert_eq "restore_backup without a yes leaves the reach check off" "REACH_CONSENT='false' REACH_WATCH_HOURS='0' " \
+    "$(grep '^REACH_' "$SETTINGS_FILE" | tr '\n' ' ')"
+rm -f "$STATS_DIR/.reach_state"
+migrate_import "$migrate_archive" > "$TEST_TMPDIR/import.out"
+log_info() { :; }
+assert_eq "migrate_import does so too" "REACH_CONSENT='false' REACH_WATCH_HOURS='0' " \
+    "$(grep '^REACH_' "$SETTINGS_FILE" | tr '\n' ' ')"
+assert_eq "both name the command once" "1 1" \
+    "$(grep -c 'reach watch on 3' "$TEST_TMPDIR/restore.out") $(grep -c 'reach watch on 3' "$TEST_TMPDIR/import.out")"
+assert_eq "migrate_import leaves the reach results behind" no "$([ -e "$STATS_DIR/.reach_state" ] && echo yes || echo no)"
 assert_eq "migrate_import restores .web-import.json" "$orig_import_json" "$(cat "${CONFIG_DIR}/.web-import.json")"
 assert_eq "migrate_import restores config.toml" "$orig_config_toml" "$(cat "${CONFIG_DIR}/config.toml")"
 
