@@ -56,6 +56,7 @@ cat > "$BIN/ssh" <<'FAKE'
 cmd="${*: -1}"
 cmd="${cmd//$MASTER/$SLAVE}"
 cmd="${cmd//\/usr\/local\/bin\/mtproxymax/false}"
+cmd="${cmd//docker inspect/container_state}"
 cmd="${cmd//docker/false}"
 exec bash -c "$cmd"
 FAKE
@@ -85,6 +86,8 @@ done
 FAKE
 printf '#!/bin/bash\nexit 0\n' > "$BIN/flock"
 printf '#!/bin/bash\nshift\nexec "$@"\n' > "$BIN/sudo"
+# The proxy of the slave runs
+printf '#!/bin/bash\necho true\n' > "$BIN/container_state"
 # The mtproxymax command of the slave
 cat > "$INSTALL_DIR/mtproxymax" <<'FAKE'
 #!/bin/bash

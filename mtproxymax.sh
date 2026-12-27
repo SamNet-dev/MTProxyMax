@@ -9994,8 +9994,12 @@ run_calendar() {
     case "${action,,}" in
         status|"")
             echo -e "\n  ── 📅 ${BOLD}Dynamic Calendar Quota Scheduling (Weekend / Holidays)${NC} ──\n"
-            local wp="false" hb="false"
-            [ -f "$cal_file" ] && { source "$cal_file" 2>/dev/null || true; }
+            local wp="false" hb="false" _k _v
+            # Read as text, like _in_free_window does: the file can come from another server
+            [ ! -f "$cal_file" ] || while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+                _v="${_v//[^a-z]/}"
+                case "$_k" in wp) wp="$_v" ;; hb) hb="$_v" ;; esac
+            done < "$cal_file"
             
             local wp_st="${YELLOW}DISABLED${NC}"; [ "$wp" = "true" ] && wp_st="${GREEN}ENABLED (Free Weekend Data: Fri 00:00 - Sun 23:59)${NC}"
             local hb_st="${YELLOW}DISABLED${NC}"; [ "$hb" = "true" ] && hb_st="${GREEN}ENABLED (Free data all day on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec)${NC}"
@@ -10736,7 +10740,7 @@ run_backup_send_tg() {
     local _tg_cfg; _tg_cfg=$(_mktemp) || return 1
     printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$TELEGRAM_BOT_TOKEN" > "$_tg_cfg"
     local res
-    res=$(curl -s --max-time 60 -K "$_tg_cfg" -F "chat_id=${TELEGRAM_CHAT_ID}" -F "document=@${target_file}" -F "caption=📦 MTProxyMax Server Backup (${SCRIPT_NAME} v${VERSION})" || true)
+    res=$(curl -s --max-time 60 -K "$_tg_cfg" --form-string "chat_id=${TELEGRAM_CHAT_ID}" -F "document=@${target_file}" --form-string "caption=📦 MTProxyMax Server Backup (${SCRIPT_NAME} v${VERSION})" || true)
     rm -f "$_tg_cfg"
     if echo "$res" | grep -c '"ok":true' >/dev/null; then
         log_success "Backup archive successfully dispatched to Telegram chat!"
@@ -13069,11 +13073,13 @@ _listening_sockets() {
 # Does process $1 hold one of the sockets listening on port $2? When its open files
 # cannot be read (rootless Docker, some LXC hosts), anything listening counts.
 _pid_listens_on() {
-    local _pid="$1" _port="$2" _socks _held
+    local _pid="$1" _port="$2" _socks _held _readable=true
     _socks=$(_listening_sockets "$_port")
     [ -n "$_socks" ] || { _port_listening "$_port"; return; }
-    _held=$(ls -l "/proc/${_pid}/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p') || true
-    [ -n "$_held" ] || return 0
+    _held=$(ls -l "/proc/${_pid}/fd" 2>/dev/null) || _readable=false
+    _held=$(printf '%s\n' "$_held" | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p')
+    # Readable, but without a socket: a process that has just started
+    [ -n "$_held" ] || { [ "$_readable" = false ]; return; }
     printf '%s\n---\n%s\n' "$_socks" "$_held" | awk '
         $0 == "---" { held = 1; next }
         !held { want[$0] = 1; next }
@@ -13175,6 +13181,8 @@ _check_proxy_port() {
     fi
     [ ! -f "$INSTANCES_FILE" ] || load_instances
     for _i in "${!INSTANCE_PORTS[@]}"; do
+        # The main proxy serves this port already, see _drop_shadowed_instance
+        [ "${INSTANCE_PORTS[$_i]}" != "${PROXY_PORT:-443}" ] || continue
         if [ "$_p" = "${INSTANCE_PORTS[$_i]}" ] || [ "$_p" = "${INSTANCE_METRICS_PORTS[$_i]}" ]; then
             log_error "Port ${_p} is used by the extra instance on port ${INSTANCE_PORTS[$_i]}"; return 1
         fi
@@ -13226,6 +13234,7 @@ _check_bind_address() {
 run_proxy_container() {
     # restart_proxy_container has done this already, while the old engine still ran
     if [ "${1:-}" = --prepared ]; then shift; else _prepare_proxy_start "$@" || return 1; fi
+    _drop_shadowed_instance
 
     # Remove existing container
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -13485,13 +13494,28 @@ _remove_unlisted_instances() {
     done
 }
 
+# A slave gets the extra instances of its master, but has its own main port. When that is
+# the port of an instance, the main proxy serves the same users there and the instance is
+# left out. Used before the main proxy starts, so that the instance does not hold the port.
+_drop_shadowed_instance() {
+    local _name="mtproxymax-${PROXY_PORT:-443}"
+    grep -c "^${PROXY_PORT:-443}|" "$INSTANCES_FILE" >/dev/null 2>&1 && docker inspect "$_name" >/dev/null 2>&1 || return 0
+    if _instance_container_running "$_name"; then _flush_before_change; fi
+    docker rm -f "$_name" >/dev/null 2>&1 || true
+}
+
 _start_all_instances() {
     _remove_unlisted_instances || true
     [ -f "$INSTANCES_FILE" ] || return 0
+    _drop_shadowed_instance
     load_instances 2>/dev/null
     local i _failed=0
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
+        if [ "${INSTANCE_PORTS[$i]}" = "${PROXY_PORT:-443}" ]; then
+            log_warn "The extra instance '${INSTANCE_LABELS[$i]}' has the port of the main proxy, ${INSTANCE_PORTS[$i]}. The main proxy serves its users there, so the instance is not started. To run both, change the port of the main proxy: mtproxymax port <port>"
+            continue
+        fi
         # Up already. One that crash-loops is made again, with a fresh config.
         case "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$i]}" "${INSTANCE_PORTS[$i]}")" in
             running | starting) continue ;;
@@ -13561,7 +13585,7 @@ start_proxy_container() {
 # is still starting after 25 seconds, 3 when nothing was stopped because it could not work
 restart_proxy_container() {
     # The old engine keeps serving until everything that can fail has worked
-    if ! _prepare_proxy_start "$@" ||
+    if ! _prepare_proxy_start "$@" || ! _drop_shadowed_instance ||
        { [ "$(_primary_ports)" = "$PROXY_PORT" ] && ! _check_proxy_port "$PROXY_PORT"; }; then
         log_error "The proxy was not restarted"
         return 3
@@ -14951,7 +14975,8 @@ voucher_redeem() {
     [ -z "$target" ] && { log_error "Usage: voucher redeem <code> [label]"; return 1; }
     load_vouchers
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
-    exec 8>"${VOUCHERS_FILE}.lock" || { log_error "Cannot lock voucher database"; return 1; }
+    # The bot tells the customer what "stays valid", "does not exist" and "is already" mean
+    { exec 8>"${VOUCHERS_FILE}.lock"; } 2>/dev/null || { log_error "Cannot lock the voucher database. The voucher was not used and stays valid"; return 1; }
     if ! _lock_fd 8 60; then
         exec 8>&-
         log_error "Voucher database is busy; try again"
@@ -14960,7 +14985,7 @@ voucher_redeem() {
 
     if ! _repair_used_vouchers; then
         exec 8>&-
-        log_error "Could not write ${VOUCHERS_FILE}; the voucher was not used"
+        log_error "Could not write ${VOUCHERS_FILE}. The voucher was not used and stays valid"
         return 1
     fi
     local line; line=$(_get_row "$VOUCHERS_FILE" "$target")
@@ -15028,7 +15053,7 @@ voucher_redeem() {
         # instant it was redeemed instead of after its stated duration.
         exp_iso=$(_utc_now_plus "$((days * 86400))" '+%Y-%m-%dT%H:%M:%SZ') || {
             exec 8>&-
-            log_error "Could not calculate voucher expiry"
+            log_error "Could not calculate voucher expiry. The voucher was not used and stays valid"
             return 1
         }
     fi
@@ -15045,14 +15070,14 @@ voucher_redeem() {
     else
         if ! secret_add "$label" "" "true" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${exp_iso}" "Voucher ${target}" >/dev/null 2>&1; then
             exec 8>&-
-            log_error "Could not create secret '${label}'; voucher was not consumed"
+            log_error "Could not create secret '${label}'. Voucher '${target}' was not used and stays valid"
             return 1
         fi
         if ! reload_proxy_config >/dev/null 2>&1; then
             # Without this the next try would find the account and count it as a renewal
             secret_remove "$label" "true" "true" >/dev/null 2>&1 || true
             exec 8>&-
-            log_error "Could not create secret '${label}'; voucher was not consumed"
+            log_error "Could not create secret '${label}'. Voucher '${target}' was not used and stays valid"
             return 1
         fi
         local result_msg="Redeemed voucher '${target}' — created secret '${label}'"
@@ -15276,17 +15301,45 @@ _web_server_kill() {
 _web_server_wait() {
     local _pid _end=$((SECONDS + 10))
     while [ "$SECONDS" -lt "$_end" ]; do
-        if _pid=$(_web_server_pid "$1" "$2") && _port_listening "$3" && _pid_listens_on "$_pid" "$3"; then return 0; fi
+        # Asked again at the end: it can have died in between, on a port that was not free
+        if _pid=$(_web_server_pid "$1" "$2") && _port_listening "$3" && _pid_listens_on "$_pid" "$3" &&
+           _web_server_pid "$1" "$2" >/dev/null; then return 0; fi
         sleep 0.3 2>/dev/null || sleep 1
     done
     return 1
 }
 
-# Would another program keep our server ($1, $2 as above) from opening port $3?
-_web_port_taken() {
-    local _pid
-    _port_listening "$3" || return 1
-    ! { _pid=$(_web_server_pid "$1" "$2") && _pid_listens_on "$_pid" "$3"; }
+# Can our server ($1, $2 as above) open port $3 on address $4 (empty: all addresses)?
+# Tries it, in the same way as the server. Prints the reason and returns 1 when it cannot.
+_web_bind_check() {
+    local _out _pid
+    _out=$(python3 -I - "$3" "$4" 2>/dev/null <<'PY'
+import errno, socket, sys
+
+try:
+    host = sys.argv[2] or None
+    family = socket.AF_UNSPEC if host is None else socket.AF_INET6 if ":" in host else socket.AF_INET
+    found = socket.getaddrinfo(host, int(sys.argv[1]), family, socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    family, kind, proto, _, address = found[0]
+    with socket.socket(family, kind, proto) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(address)
+        server.listen(1)
+except OSError as error:
+    busy = error.errno == errno.EADDRINUSE
+    print("busy" if busy else "address" if isinstance(error, socket.gaierror) or error.errno == errno.EADDRNOTAVAIL else "other")
+PY
+    ) || return 0
+    case "$_out" in
+    busy)
+        # Held by the server that this one replaces
+        if _pid=$(_web_server_pid "$1" "$2") && _pid_listens_on "$_pid" "$3"; then return 0; fi
+        log_error "Port ${3} is already in use by another program."
+        return 1 ;;
+    address)
+        log_error "${4} is not an address of this server."
+        return 1 ;;
+    esac
 }
 
 portal_is_running() {
@@ -15762,10 +15815,7 @@ portal_serve() {
         log_error "python3 required to run built-in portal server."
         return 1
     fi
-    if [ -z "$bind" ] && _web_port_taken "$PORTAL_PID_FILE" "http.server" "$port"; then
-        log_error "Port ${port} is already in use by another program."
-        return 1
-    fi
+    _web_bind_check "$PORTAL_PID_FILE" "http.server" "$port" "$bind" || return 1
     local old_port="${PORTAL_PORT:-8080}" old_bind="${PORTAL_BIND:-}" was_running=false
     ! portal_is_running || was_running=true
     # The server and the page updates go together
@@ -16512,10 +16562,7 @@ webui_start() {
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { log_error "Invalid WebUI port: ${port}"; return 1; }
     [[ "$bind" =~ ^[A-Za-z0-9.:_-]+$ ]] || { log_error "Invalid WebUI address: ${bind}"; return 1; }
     command -v python3 >/dev/null 2>&1 || { log_error "python3 is required to run the Admin Web UI."; return 1; }
-    if [ "$bind" = "127.0.0.1" ] && _web_port_taken "$WEBUI_PID_FILE" "webui_server.py" "$port"; then
-        log_error "Port ${port} is already in use by another program."
-        return 1
-    fi
+    _web_bind_check "$WEBUI_PID_FILE" "webui_server.py" "$port" "$bind" || return 1
 
     # The service reads these
     WEBUI_PORT="$port"
@@ -16587,9 +16634,10 @@ show_webui_menu() {
                 echo -en "  ${BOLD}Enter new Admin WebUI port (e.g. 8440):${NC} "
                 local wp; read -r wp
                 if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -ge 1 ] && [ "$wp" -le 65535 ]; then
-                    WEBUI_PORT="$wp"; save_settings; log_success "Admin WebUI port set to $wp"
                     if webui_is_running; then
                         webui_start --port "$wp" --bind "${WEBUI_BIND:-127.0.0.1}" || true
+                    else
+                        WEBUI_PORT="$wp"; ! save_settings || log_success "Admin WebUI port set to $wp"
                     fi
                 else
                     log_error "Invalid port"
@@ -17208,6 +17256,10 @@ backup_cloud_toggle() {
         target="${TELEGRAM_CHAT_ID:-}"
         [ -z "$target" ] && { log_error "Usage: mtproxymax backup-cloud <telegram|rclone> <target_chat_id_or_s3_path>"; return 1; }
     }
+    if [ "$mode" = telegram ] && ! [[ "$target" =~ ^(-?[1-9][0-9]*|@[A-Za-z][A-Za-z0-9_]{3,31})$ ]]; then
+        log_error "'${target}' is not a chat. Use its number (for a channel or group: -100...) or its @name"
+        return 1
+    fi
     CLOUD_BACKUP_ENABLED="true"
     CLOUD_BACKUP_MODE="$mode"
     CLOUD_BACKUP_TARGET="$target"
@@ -17292,7 +17344,7 @@ _backup_cloud_upload() {
             local _curl_cfg; _curl_cfg=$(_mktemp) || return 1
             printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" > "$_curl_cfg"
             local _res
-            _res=$(curl -s --max-time 120 -K "$_curl_cfg" -F "chat_id=${chat}" -F "document=@${latest_tar}" -F "caption=${caption}" -F "parse_mode=HTML" 2>/dev/null || true)
+            _res=$(curl -s --max-time 120 -K "$_curl_cfg" --form-string "chat_id=${chat}" -F "document=@${latest_tar}" --form-string "caption=${caption}" --form-string "parse_mode=HTML" 2>/dev/null || true)
             rm -f "$_curl_cfg"
             if printf '%s' "$_res" | grep -c '"ok":true' >/dev/null; then
                 log_success "Backup tarball uploaded to Telegram Admin Chat (${chat}) successfully!"
@@ -17659,7 +17711,7 @@ telegram_send_photo_file() {
     local _resp rc=1
     _resp=$(curl -s --max-time 30 -X POST \
         -K "$_cfg" \
-        -F "chat_id=${chat_id}" \
+        --form-string "chat_id=${chat_id}" \
         -F "photo=@${file}" \
         --form-string "caption=${caption}" \
         --form-string "parse_mode=Markdown" \
@@ -18056,10 +18108,11 @@ get_cached_ip() {
 # In the place of a link while get_cached_ip has no answer
 _noip="\n\n⚠️ The address of this server is not known, so there is no link. Set it on the server with \`mtproxymax ip <address>\`."
 
-# The last message of a failed manager command, for a reply
+# The last error of a failed manager command, for a reply. Hints can follow it.
 _tg_reason() {
     local _l
-    _l=$(printf '%s\n' "$1" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//' | grep -v '^ *$' | tail -n 1)
+    _l=$(printf '%s\n' "$1" | sed 's/\x1b\[[0-9;]*m//g' | grep -v '^ *$')
+    _l=$({ printf '%s\n' "$_l" | grep -F '[✗]' || printf '%s\n' "$_l"; } | tail -n 1 | sed 's/^ *\[[^]]*\] *//')
     _esc "${_l:-check the server}"
 }
 
@@ -18100,15 +18153,16 @@ webhook_send() {
 }
 
 # Event alert: to the admin chat and the webhooks. Returns 1 when Telegram did not accept
-# it, so the caller can try again later; the webhooks get it only once.
+# it. A caller that tries again later gives the event a name in $2, so that the webhooks
+# get it only once. Without a name every call is a new event.
 declare -A _TG_ALERT_PENDING=()
 tg_send() {
-    local _rc=0
+    local _rc=0 _event="${2:-}"
     # Webhooks also work without Telegram
     [ "${TELEGRAM_ENABLED:-false}" != "true" ] || \
         _tg_send_pieces "$TELEGRAM_CHAT_ID" "$(_tg_header)" "$(printf '%b' "$1")" >/dev/null || _rc=1
-    [ -n "${_TG_ALERT_PENDING["$1"]:-}" ] || webhook_send "$1" 2>/dev/null || true
-    if [ "$_rc" -eq 0 ]; then _TG_ALERT_PENDING["$1"]=""; else _TG_ALERT_PENDING["$1"]=1; fi
+    [ -n "$_event" ] && [ -n "${_TG_ALERT_PENDING["$_event"]:-}" ] || webhook_send "$1" 2>/dev/null || true
+    [ -z "$_event" ] || _TG_ALERT_PENDING["$_event"]="${_rc#0}"
     return "$_rc"
 }
 
@@ -18164,7 +18218,7 @@ _tg_send_photo_file() {
     local response
     response=$(curl -s --max-time 30 -X POST \
         -K <(printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$TELEGRAM_BOT_TOKEN") \
-        -F "chat_id=${chat}" \
+        --form-string "chat_id=${chat}" \
         -F "photo=@${file}" \
         --form-string "caption=${label} ${caption}" \
         "${format[@]}" 2>/dev/null) || return 1
@@ -19106,6 +19160,11 @@ _tg_parse_updates_awk() {
     ' <<< "$1"
 }
 
+# The number of the next update. Kept here as well, because the file cannot be written
+# while the disk is full, and Telegram would then deliver the same messages again and again.
+_TG_OFFSET=0
+_TG_OFFSET_BOT=""
+
 # Read one batch of records and dispatch. Process substitution, deliberately not
 # a pipe: a pipeline would run the dispatchers in a subshell and silently
 # discard every global they set.
@@ -19123,7 +19182,8 @@ _consume_updates() {
         _pay="${_pay//$'\x1e'/$'\n'}"
         # Advance per consumed record, not per batch: a parser failure midway
         # then redelivers the unconsumed tail instead of losing it.
-        printf '%s\n' "$(( _uid + 1 ))" > "$OFFSET_FILE"
+        _TG_OFFSET=$(( _uid + 1 ))
+        { printf '%s\n' "$_TG_OFFSET" > "${OFFSET_FILE}.tmp" && mv -f "${OFFSET_FILE}.tmp" "$OFFSET_FILE"; } 2>/dev/null || true
         # Who wrote it. In a group an unknown sender (0) has no rights.
         _TG_FROM="${_from:-0}"
         [[ "$_cid" == -* ]] && _tg_load_group_admins "$_cid"
@@ -19144,6 +19204,10 @@ process_commands() {
     fi
     local offset=$(cat "$OFFSET_FILE" 2>/dev/null || echo "0")
     [[ "$offset" =~ ^[0-9]+$ ]] || offset="0"
+    # Another bot counts from another number
+    [ "$_TG_OFFSET_BOT" = "${TELEGRAM_BOT_TOKEN%%:*}" ] || _TG_OFFSET=0
+    _TG_OFFSET_BOT="${TELEGRAM_BOT_TOKEN%%:*}"
+    [ "$offset" -ge "$_TG_OFFSET" ] || offset="$_TG_OFFSET"
     local updates
     updates=$(curl -s --max-time 30 \
         -K <(printf 'url = "https://api.telegram.org/bot%s/getUpdates?offset=%s&timeout=25"\n' "$TELEGRAM_BOT_TOKEN" "$offset") \
@@ -19318,11 +19382,15 @@ _process_cmd() {
                 tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             elif [[ "$vout" == *"stays valid"* || "$vout" == *"replication slave"* ]]; then
-                tg_send_to "$chat_id" "❌ This voucher was not used and stays valid, but your account cannot be renewed right now. Please contact the administrator: /support <message>"
+                tg_send_to "$chat_id" "❌ This voucher was not used and stays valid, but the server cannot set up your account right now. Please contact the administrator: /support <message>"
             elif [[ "$vout" == *"is busy"* ]]; then
                 tg_send_to "$chat_id" "⏳ The server is busy. Your voucher was not used, please try again in a minute."
-            else
+            elif [[ "$vout" == *"Account was updated"* ]]; then
+                tg_send_to "$chat_id" "⚠️ Your account *${vlabel}* is updated, but the server could not mark the voucher as used. Please tell the administrator: /support <message>"
+            elif [[ "$vout" == *"does not exist"* || "$vout" == *"is already"* ]]; then
                 tg_send_to "$chat_id" "❌ Failed to redeem voucher '$(_esc "$vcode")' — invalid, expired, or already redeemed."
+            else
+                tg_send_to "$chat_id" "❌ The server could not finish this. Keep your voucher and send it again in a few minutes. If that does not help, contact the administrator: /support <message>"
             fi
             return
             ;;
@@ -19391,8 +19459,9 @@ _process_cmd() {
                     # previous version read the list back and did `tail -n +3`,
                     # which silently showed the wrong rows.
                     local _before; _before=$(_tg_voucher_count)
-                    if ! "${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" &>/dev/null; then
-                        tg_send_to "$chat_id" "❌ No vouchers were created. Usage: /mp\\_voucher create <count 1-100> <quota, e.g. 5G or 0> <days>"
+                    local _err
+                    if ! _err=$("${INSTALL_DIR}/mtproxymax" voucher create "$cnt" "${qta:-10G}" "${dys:-30}" 2>&1 >/dev/null); then
+                        tg_send_to "$chat_id" "❌ No vouchers were created: $(_tg_reason "$_err")\n\nUsage: /mp\\_voucher create <count 1-100> <quota, e.g. 5G or 0> <days>"
                         return
                     fi
                     local vbody; vbody=$(_tg_voucher_lines "$_before")
@@ -19512,11 +19581,11 @@ _process_cmd() {
                 tg_send_to "$chat_id" "${hdr}❌ Cannot remove the last secret"
                 return
             fi
-            "${INSTALL_DIR}/mtproxymax" secret remove "$label" &>/dev/null
-            if [ $? -eq 0 ]; then
+            local _err
+            if _err=$("${INSTALL_DIR}/mtproxymax" secret remove "$label" 2>&1 >/dev/null); then
                 tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* revoked/removed"
             else
-                tg_send_to "$chat_id" "${hdr}❌ Failed to remove secret '$(_esc "$label")'"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to remove secret '$(_esc "$label")': $(_tg_reason "$_err")"
             fi
             ;;
         /mp_rotate|/mp_rotate\ *)
@@ -19897,8 +19966,9 @@ _tg_pending_run() {
                 tg_send_to "$chat" "❌ Invalid label — letters, digits, '\\_' and '-' only, max 32 characters."
                 return 1
             fi
-            if ! "${INSTALL_DIR}/mtproxymax" secret add "$value" &>/dev/null; then
-                tg_send_to "$chat" "❌ Could not add *${value}* — it may already exist."
+            local _err
+            if ! _err=$("${INSTALL_DIR}/mtproxymax" secret add "$value" 2>&1 >/dev/null); then
+                tg_send_to "$chat" "❌ Could not add *${value}*: $(_tg_reason "$_err")"
                 return 1
             fi
             tg_send_to "$chat" "✅ Secret *${value}* created.$(_tg_new_secret_link "$value")"
@@ -20234,8 +20304,11 @@ _cb_edit_markup() {
     tg_edit_markup "$_CB_CHAT" "$_CB_MID" "$kb"
 }
 
+# The metrics of the engine, followed by those of the extra instances: add up what you read
 _tg_metrics_raw() {
-    curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null
+    local _m
+    _m=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null)
+    [ -z "$_m" ] || { printf '%s\n' "$_m"; _instance_metrics; }
 }
 
 # Per-user live metrics in ONE awk pass: "label|conns|ips" per line. Forking
@@ -21215,12 +21288,12 @@ _cb_render_engine() {
     else
         _msg+=$(printf '%s' "$_m" | awk '
             function v(n,   i) { return (n in m) ? m[n] : 0 }
-            /^telemt_uptime_seconds /        { m["up"]=$NF }
-            /^telemt_connections_total /     { m["tot"]=$NF }
-            /^telemt_connections_bad_total / { m["bad"]=$NF }
+            /^telemt_uptime_seconds /        { if (!("up" in m)) m["up"]=$NF }
+            /^telemt_connections_total /     { m["tot"]+=$NF }
+            /^telemt_connections_bad_total / { m["bad"]+=$NF }
             /^telemt_user_connections_current\{/ { m["cur"]+=$NF }
-            /^telemt_upstream_connect_success_total / { m["oks"]=$NF }
-            /^telemt_upstream_connect_fail_total /    { m["fai"]=$NF }
+            /^telemt_upstream_connect_success_total / { m["oks"]+=$NF }
+            /^telemt_upstream_connect_fail_total /    { m["fai"]+=$NF }
             END {
                 bad = (v("tot") > 0) ? (v("bad") * 100.0 / v("tot")) : 0
                 att = v("oks") + v("fai")
@@ -22295,7 +22368,8 @@ while true; do
             # it. A sent alert is remembered as "<label>:<step>:<expiry date>" until the
             # date changes or the secret is removed.
             _expiry_file="${INSTALL_DIR}/relay_stats/.expiry_alerts_sent"
-            _expiry_sent="" _expiry_ok=true
+            # Kept in memory too: on a full disk the file cannot be written
+            _expiry_known="${_expiry_sent:-}" _expiry_sent="" _expiry_ok=true
             [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
                 [ -z "$label" ] && continue
@@ -22309,7 +22383,8 @@ while true; do
                 else continue; fi
                 _key="${label}:${_step}:${_ex}"
                 # Long over (for example before the bot was set up): no news
-                if [ "$_left" -ge -172800 ] && ! grep -qxF -- "$_key" "$_expiry_file" 2>/dev/null; then
+                if [ "$_left" -ge -172800 ] && ! grep -qxF -- "$_key" "$_expiry_file" 2>/dev/null &&
+                   [[ $'\n'"$_expiry_known" != *$'\n'"$_key"$'\n'* ]]; then
                     case "$_step" in
                         expired) _text="🔴 *Secret Expired*\n\nSecret *${label}* expired on ${_ex}" ;;
                         1d) _text="⚠️ *Expiry Warning*\n\nSecret *${label}* expires in *less than 24 hours* (${_ex})" ;;
@@ -22317,7 +22392,7 @@ while true; do
                     esac
                     # After one failure the rest waits for the next round, or many alerts
                     # would hold up the loop for as long as Telegram is unreachable
-                    [ "$_expiry_ok" = true ] && tg_send "$_text" || { _expiry_ok=false; continue; }
+                    [ "$_expiry_ok" = true ] && tg_send "$_text" "$_key" || { _expiry_ok=false; continue; }
                 fi
                 _expiry_sent+="${_key}"$'\n'
             done < "$SECRETS_FILE"
@@ -23042,7 +23117,13 @@ if [ \"\$role\" != master ] && [ ! -e .replicated_files ] && [ -e settings.conf 
         : > .replicated_files || { echo mtproxymax-backup=failed; exit 0; }
 fi
 echo \"mtproxymax-had=\$(cat .replicated_files 2>/dev/null | tr '\n' ' ')\"
-echo \"mtproxymax-up=\$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null)\"" 2>&1)
+up() { docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null | grep -v '^\$'; }
+u=\$(up)
+# A restart that is going on takes the container away for a moment
+if [ \"\$u\" != true ] && [ '${last}' != stopped ]; then sleep 5; u=\$(up); fi
+# No container. A login that may not ask Docker says nothing.
+if [ -z \"\$u\" ] && { [ \"\$(id -u)\" = 0 ] || docker ps -q >/dev/null 2>&1; }; then u=false; fi
+echo \"mtproxymax-up=\$u\"" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         log_sync "ERROR [${label}/${host}]: SSH login failed: $(first_error "$output")"
@@ -23050,7 +23131,13 @@ echo \"mtproxymax-up=\$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev
     fi
     role=$(printf '%s\n' "$output" | sed -n 's/^mtproxymax-role=//p' | tail -n 1)
     had=" $(printf '%s\n' "$output" | sed -n 's/^mtproxymax-had=//p' | tail -n 1) "
-    if [ "$last" = stopped ] && ! printf '%s\n' "$output" | grep -c '^mtproxymax-up=true' >/dev/null; then SYNC_STATUS=stopped; fi
+    local down=false
+    if [ "$last" = stopped ]; then
+        printf '%s\n' "$output" | grep -c '^mtproxymax-up=true' >/dev/null || SYNC_STATUS=stopped
+    elif [ "${REPLICATION_RESTART_ON_CHANGE}" = "true" ] && printf '%s\n' "$output" | grep -c '^mtproxymax-up=false' >/dev/null; then
+        # Down, and nobody told us that this is wanted: the slave starts it, or says why not
+        down=true
+    fi
     if [ "$role" = master ]; then
         log_sync "ERROR [${label}/${host}]: this server is a master now. Nothing was copied, so that its users are kept. Remove it here (mtproxymax replication remove ${label}) or make it a slave again (there: mtproxymax replication setup)"
         return 1
@@ -23094,20 +23181,29 @@ echo \"mtproxymax-up=\$(docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev
     fi
 
     # itemize-changes: '<' prefix means file was sent to remote
-    if [ "$last" = "error" ] || [ -n "$gone" ] || echo "$output" | grep -cE '^[<>]' >/dev/null; then
-        log_sync "CHANGE [${label}/${host}]: Files synced"
+    if [ "$last" = "error" ] || [ "$down" = true ] || [ -n "$gone" ] || echo "$output" | grep -cE '^[<>]' >/dev/null; then
+        if [ "$down" = true ]; then
+            log_sync "DOWN [${label}/${host}]: The proxy on that server does not run"
+        else
+            log_sync "CHANGE [${label}/${host}]: Files synced"
+        fi
         if [ "${REPLICATION_RESTART_ON_CHANGE}" = "true" ]; then
             local changed_files r_out r_rc remote_cmd
             changed_files=$(echo "$output" | awk '/^[<>]/ {print $2}' | tr '\n' ' ')
             [ "$last" != "error" ] || changed_files="$present"
             # The slave runs the script that was just copied. An exclude can keep an older
-            # one there, which only knows how to restart.
+            # one there, which only knows how to restart. When this connection breaks, the
+            # loop at the end still takes the output, so that a restart is not cut in half.
             remote_cmd="m='${INSTALL_DIR}/mtproxymax'
-if ! grep -c '^replication_apply()' \"\$m\" >/dev/null 2>&1; then \"\$m\" restart || /usr/local/bin/mtproxymax restart || docker restart mtproxymax
+{ if ! grep -c '^replication_apply()' \"\$m\" >/dev/null 2>&1; then \"\$m\" restart || /usr/local/bin/mtproxymax restart || docker restart mtproxymax
 elif [ \"\$(id -u)\" = 0 ]; then \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'
-else sudo -n \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'; fi"
+else sudo -n \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'; fi
+echo \"mtproxymax-rc=\$?\"; } 2>&1 | { trap '' PIPE HUP; while IFS= read -r l; do printf '%s\\n' \"\$l\" 2>/dev/null || :; done; }"
             r_out=$("${ssh_cmd[@]}" "$remote_cmd" 2>&1)
             r_rc=$?
+            f=$(printf '%s\n' "$r_out" | sed -n 's/^mtproxymax-rc=\([0-9]*\)$/\1/p' | tail -n 1)
+            [ "$r_rc" -ne 0 ] || r_rc="${f:-0}"
+            r_out=$(printf '%s\n' "$r_out" | grep -v '^mtproxymax-rc=')
             if [ "${r_rc:--1}" -eq 0 ] && echo "$r_out" | grep -c 'was stopped by hand' >/dev/null; then
                 SYNC_STATUS=stopped
                 log_sync "APPLY [${label}/${host}]: The new files are there, but the proxy on that server was stopped by hand and stays stopped"
@@ -24514,6 +24610,7 @@ instance_list() {
             local st; st=$(draw_status "$(proxy_state "$cname" "$port")")
             echo -e "  ${BOLD}${label}:${NC} port ${port} (container: ${cname})"
             echo -e "    Status: ${st} | Metrics: ${INSTANCE_METRICS_PORTS[$i]}"
+            [ "$port" != "$PROXY_PORT" ] || echo -e "    ${DIM}Not started: the primary proxy serves this port. To run both: mtproxymax port <port>${NC}"
         done
     fi
     echo ""
@@ -25887,6 +25984,8 @@ cli_main() {
             fi
             [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal >/dev/null 2>&1 || true
             if _failover_enabled; then failover_check >/dev/null 2>&1 || true; fi
+            # The Web UI takes the address for its links from the file that this keeps fresh
+            [ "${WEBUI_ENABLED:-false}" != "true" ] || _server_address >/dev/null 2>&1 || true
             ;;
 
         auto-rotate)
