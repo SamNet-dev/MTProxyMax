@@ -43,6 +43,9 @@ assert_exit() {
     fi
 }
 
+# Not what happens to listen on the machine that runs the tests
+_port_listening() { return 1; }
+
 echo "Instance metrics port allocation tests (Issue #135)"
 
 # Test 1: Fresh install with default primary metrics port (9090).
