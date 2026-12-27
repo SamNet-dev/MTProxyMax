@@ -5971,8 +5971,8 @@ profile_load() {
     _safety_backup profile "$_force" || return 1
     [ -f "${dir}/MANAGED_FILES" ] ||
         log_info "This profile is from an older version: files added since then (upstreams, bans, ...) stay as they are. Save it again to change that."
-    _install_state_files "$dir" || return 1
-    _activate_restored_state || return 1
+    _prepare_for_state "$dir"
+    _uninterrupted _switch_to_state "$dir" || return 1
 
     log_success "Profile '${name}' loaded and applied"
 }
@@ -6574,6 +6574,24 @@ _drop_missing_bind_addresses() {
     log_warn "This server does not have the bind address ${_missing}. The proxy listens on all addresses instead. Choose one with: mtproxymax bind <ipv4> [ipv6]"
 }
 
+# Everything slow that the save in folder $1 needs, before anything is replaced
+_prepare_for_state() {
+    local _new="$1/${SETTINGS_FILE##*/}"
+    [ -f "$_new" ] || return 0
+    ( SETTINGS_FILE="$_new"; load_settings && _fetch_missing_geo_lists ) || true
+    # The restart says what is wrong with it
+    ! is_proxy_running || _ensure_engine_image || true
+}
+
+# Install the save in folder $1 and make the proxy serve with it. $2: a function for the
+# other files of the save. Run it with _uninterrupted: cut off between the two, the settings
+# and links would name a port that the engine does not serve.
+_switch_to_state() {
+    _install_state_files "$1" || return 1
+    [ -z "${2:-}" ] || "$2" "$1" || return 1
+    _activate_restored_state
+}
+
 # Make the system follow the managed files that were just replaced: engine, extra
 # instances, bans and geo-blocking. Returns 1, with a message, when the proxy does not
 # serve with them.
@@ -6595,7 +6613,6 @@ _activate_restored_state() {
     # engine starts: until then, or when the restart is refused, the old engine needs its rules.
     _ipt_delete_by_comment 'mtproxymax-ban' || true
     apply_firewall_rules bans_reapply 2>/dev/null || true
-    _fetch_missing_geo_lists
     if is_proxy_running; then
         restart_proxy_container || _ok=false
     elif generate_telemt_config; then
@@ -6951,7 +6968,7 @@ _restore_archived_web() (
     if [ -f "$tmp/archive/$(basename "$SETTINGS_FILE")" ]; then
         ( SETTINGS_FILE="$tmp/archive/$(basename "$SETTINGS_FILE")"; load_settings && _fetch_missing_geo_lists ) || true
     fi
-    _apply_web_archive "$tmp/archive" "$mode" || return 1
+    _uninterrupted _apply_web_archive "$tmp/archive" "$mode" || return 1
     apply_firewall_rules bans_reapply || true
     if [ "$mode" = migrate ]; then
         # A proxy that is stopped did not load them. In a restore the old engine still runs,
@@ -6963,10 +6980,34 @@ _restore_archived_web() (
     [ "$mode" != restore ] || log_info "Run 'mtproxymax restart' to apply changes"
 )
 
+# Profiles, statistics and v1.4 directories from the unpacked bundle in folder $1
+_import_folders() {
+    local _dir _target
+    for _target in "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
+        _dir="${1}/$(basename "$_target")"
+        [ -d "$_dir" ] || continue
+        rm -rf "$_target" && cp -r "$_dir" "$_target" || log_warn "Could not import the folder $(basename "$_target")"
+    done
+    [ ! -f "${1}/connection.log" ] || cp "${1}/connection.log" "${INSTALL_DIR}/connection.log" ||
+        log_warn "Could not import connection.log"
+    [ ! -d "$STATS_DIR" ] || echo "flush" >> "${STATS_DIR}/.traffic_reset_pending" || true
+}
+
+# The settings can say that the portal and the Web UI are on. On a new server nothing has
+# started them yet, and that is left to the admin, because they open ports.
+_hint_web_services() {
+    if [ "${PORTAL_ENABLED:-false}" = true ] && ! portal_is_running; then
+        log_info "The portal is not running on this server. To start it: mtproxymax portal serve"
+    fi
+    if [ "${WEBUI_ENABLED:-false}" = true ] && ! webui_is_running; then
+        log_info "The Web UI is not running on this server, and gets a new token here. To start it: mtproxymax webui start"
+    fi
+}
+
 migrate_import() {
     check_root
     local file="$1"
-    local _force=false _dir _target
+    local _force=false
     [ "${2:-}" != "--force" ] || _force=true
     [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz> [--force]"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
@@ -6976,6 +7017,7 @@ migrate_import() {
     if [ "$web_rc" -eq 0 ]; then
         load_settings || return 1
         _host_tuning on
+        _hint_web_services
     fi
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
@@ -6991,26 +7033,17 @@ migrate_import() {
     _keep_archive_data "$tmp" || { rm -rf "$tmp"; return 1; }
 
     # Backup current state before overwriting
-    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")" ||
-       ! _install_state_files "$tmp"; then
+    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")"; then
         rm -rf "$tmp"
         return 1
     fi
-    # Restore profiles and v1.4 directories if present
-    for _target in "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
-        _dir="${tmp}/$(basename "$_target")"
-        [ -d "$_dir" ] || continue
-        rm -rf "$_target" && cp -r "$_dir" "$_target" || log_warn "Could not import the folder $(basename "$_target")"
-    done
-    [ ! -f "${tmp}/connection.log" ] || cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" ||
-        log_warn "Could not import connection.log"
-    [ ! -d "$STATS_DIR" ] || echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
-
+    _prepare_for_state "$tmp"
+    _uninterrupted _switch_to_state "$tmp" _import_folders || { rm -rf "$tmp"; return 1; }
     rm -rf "$tmp"
-    _activate_restored_state || return 1
     # The settings say which kernel tuning is on; the files for it are not in the archive
     _host_tuning on
     log_success "Imported ${_RESTORED_COUNT} file(s) from ${file}"
+    _hint_web_services
 }
 
 # ── Encrypted backups (openssl AES-256) ──
@@ -9658,6 +9691,13 @@ run_diag_dump() {
     log_success "Diagnostic archive created at: ${CYAN}${tar_path}${NC}"
 }
 
+_restore_snapshot_folders() {
+    local _dir
+    for _dir in profiles ssl; do
+        [ ! -d "$1/${_dir}" ] || cp -a "$1/${_dir}" "$INSTALL_DIR/" || log_warn "Could not restore the ${_dir} folder"
+    done
+}
+
 run_snapshot() {
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
@@ -9714,23 +9754,18 @@ run_snapshot() {
                 return 1
             fi
             log_info "Restoring configuration from ${target}..."
-            local _force=false _stage _dir
+            local _force=false _stage
             [ "${3:-}" != "--force" ] || _force=true
             _stage=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
             if ! tar -xzf "$target" -C "$_stage" 2>/dev/null; then
                 rm -rf "$_stage"; log_error "Failed to extract snapshot"; return 1
             fi
-            if ! _safety_backup snapshot "$_force" || ! _install_state_files "$_stage"; then
-                rm -rf "$_stage"; return 1
-            fi
+            _safety_backup snapshot "$_force" || { rm -rf "$_stage"; return 1; }
             [ -f "${_stage}/MANAGED_FILES" ] ||
                 log_info "This snapshot is from an older version: files added since then (upstreams, bans, ...) stay as they are."
-            for _dir in profiles ssl; do
-                [ ! -d "${_stage}/${_dir}" ] || cp -a "${_stage}/${_dir}" "$INSTALL_DIR/" ||
-                    log_warn "Could not restore the ${_dir} folder"
-            done
+            _prepare_for_state "$_stage"
+            _uninterrupted _switch_to_state "$_stage" _restore_snapshot_folders || { rm -rf "$_stage"; return 1; }
             rm -rf "$_stage"
-            _activate_restored_state || return 1
             log_success "Snapshot '${name}' restored"
             ;;
         *)
@@ -11996,6 +12031,12 @@ run_clone_link() {
     echo ""
 }
 
+_save_bundle_settings() {
+    save_settings --replace || return 1
+    log_success "Settings of the bundle are saved"
+    _host_tuning on
+}
+
 run_bootstrap() {
     check_root
     local bundle_b64="$*" tmp f k _fresh=false _old_domain _old_token _names
@@ -12049,18 +12090,15 @@ run_bootstrap() {
 
     _safety_backup bootstrap || return 1
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" && chmod 700 "$INSTALL_DIR" "$CONFIG_DIR" || return 1
-    _install_state_files "${tmp}/files" && save_settings --replace || return 1
-    rm -rf "$tmp"
-    log_success "Settings of the bundle are saved"
-    _host_tuning on
-
+    _fetch_missing_geo_lists
     if [ "$_fresh" = true ]; then
+        _install_state_files "${tmp}/files" && _save_bundle_settings || return 1
+        rm -rf "$tmp"
         load_upstreams
-        _fetch_missing_geo_lists
         _install_program_files && _finish_install || return 1
         show_install_summary
     else
-        _activate_restored_state || return 1
+        _uninterrupted _switch_to_state "${tmp}/files" _save_bundle_settings || return 1
         log_success "This server now has the settings of the bundle. Its users were kept."
         [ "$PROXY_DOMAIN" = "$_old_domain" ] ||
             log_warn "The FakeTLS domain changed to ${PROXY_DOMAIN}, so users need new links: mtproxymax secret link"

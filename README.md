@@ -1573,7 +1573,7 @@ mtproxymax migrate export [file]        # Export all state to a tarball
 mtproxymax migrate import <file> [--force] # Import a tarball (safety backup first)
 ```
 
-The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept.
+The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled.
 
 </details>
 
