@@ -8574,10 +8574,10 @@ run_auto_sni() {
             printf "  %-24s %-16s %-16s %-15s\n" "COVER DOMAIN" "TLS HANDSHAKE" "TOTAL LATENCY" "STATUS"
             echo "  ──────────────────────────────────────────────────────────────────────────────────"
             
-            local domains=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com" "www.digitalocean.com")
             local best_dom="" best_time=999999
             
-            for dom in "${domains[@]}"; do
+            local dom
+            for dom in "${_AUTO_SNI_DOMAINS[@]}"; do
                 local out
                 out=$(curl -s -o /dev/null -w "%{time_connect} %{time_appconnect}\n" --max-time 4 "https://${dom}" 2>/dev/null) || out=""
                 if [ -z "$out" ] || [ "$out" = "0.000000 0.000000" ]; then
@@ -8602,9 +8602,9 @@ run_auto_sni() {
             check_root
             load_settings
             log_info "Finding optimal lowest-latency TLS cover domain..."
-            local domains=("cloudflare.com" "dl.google.com" "www.microsoft.com" "www.apple.com" "aws.amazon.com" "www.fastly.com")
-            local best_dom="cloudflare.com" best_time=999999
-            for dom in "${domains[@]}"; do
+            local best_dom="" best_time=999999 dom _cur="${PROXY_DOMAIN// /}" _pool _d
+            local -a _parts=()
+            for dom in "${_AUTO_SNI_DOMAINS[@]}"; do
                 local out; out=$(curl -s -o /dev/null -w "%{time_appconnect}\n" --max-time 4 "https://${dom}" 2>/dev/null) || out=""
                 if [ -n "$out" ] && [ "$out" != "0.000000" ]; then
                     local ta=$(echo "$out" | awk '{printf "%.0f", $1*1000}')
@@ -8613,9 +8613,25 @@ run_auto_sni() {
                     fi
                 fi
             done
+            if [ -z "$best_dom" ]; then
+                log_error "None of the test sites answered (is outgoing port 443 blocked?). The domain was not changed."
+                return 1
+            fi
+            if [ "$best_dom" = "${_cur%%,*}" ]; then
+                log_success "${best_dom} is already the cover domain and the fastest one (${best_time}ms)"
+                return 0
+            fi
+            # The engine refuses links with a domain that is not in the list
+            _pool="$best_dom"
+            IFS=',' read -ra _parts <<< "$_cur"
+            for _d in "${_parts[@]}"; do
+                [ -z "$_d" ] || [ "$_d" = "$best_dom" ] || _pool+=",${_d}"
+            done
+            log_info "New links will show ${best_dom}. Links that you gave out keep working: ${_cur:-none} stays accepted."
             confirm_settings_restart "cover domain ${best_dom}" || return 0
             engine_settings_begin
-            PROXY_DOMAIN="$best_dom"
+            PROXY_DOMAIN="$_pool"
+            sync_domain_cert_len "true" "false" || true
             apply_engine_settings "Applied optimal cover domain: ${CYAN}${best_dom}${NC} (${best_time}ms)." || return 1
             ;;
         status)
@@ -10668,20 +10684,9 @@ run_cover_shield() {
             check_root
             [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
             engine_settings_begin
-            if [ -n "$target" ]; then
-                [[ "$target" =~ ^https?:// ]] || target="https://${target}"
-                COVER_FALLBACK_TARGET="$target"
-                local _ct="${target#*://}"; _ct="${_ct%%/*}"
-                if [[ "$_ct" == *":"* ]]; then
-                    MASKING_HOST="${_ct%%:*}"
-                    MASKING_PORT="${_ct#*:}"
-                else
-                    MASKING_HOST="$_ct"
-                    MASKING_PORT="443"
-                fi
-            fi
+            _use_cover_target "${target:-${COVER_FALLBACK_TARGET:-https://cloudflare.com}}" || return 1
             log_info "Activating Reverse-Proxy Cover Shield (Active Probe Defense)..."
-            log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET:-https://cloudflare.com}"
+            log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET}"
             UNKNOWN_SNI_ACTION="mask"
             COVER_SHIELD_ENABLED="true"
             apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})" || return 1
@@ -10690,24 +10695,20 @@ run_cover_shield() {
             check_root
             engine_settings_begin
             COVER_SHIELD_ENABLED="false"
-            apply_engine_settings "Reverse-Proxy Cover Shield disabled." || return 1
+            if [ -n "${COVER_PREV_MASK:-}" ]; then
+                IFS='|' read -r MASKING_HOST MASKING_PORT UNKNOWN_SNI_ACTION <<< "$COVER_PREV_MASK"
+                COVER_PREV_MASK=""
+            elif [ -n "${MASKING_HOST:-}" ]; then
+                # Turned on by an older version, which did not note the earlier site
+                log_info "Probes still go to ${MASKING_HOST}. To use the cover domain again: mtproxymax mask-backend default"
+            fi
+            apply_engine_settings "Reverse-Proxy Cover Shield disabled. Probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}." || return 1
             ;;
         target|set-target)
             check_root
             [ -z "$target" ] && { log_error "Usage: mtproxymax cover-shield target <https://domain.com>"; return 1; }
-            target="${target//\'/}" # strip single quotes for safe settings persistence
-            target="${target// /}"  # strip whitespace
-            [[ "$target" =~ ^https?:// ]] || target="https://${target}"
             engine_settings_begin
-            COVER_FALLBACK_TARGET="$target"
-            local _ct="${target#*://}"; _ct="${_ct%%/*}"
-            if [[ "$_ct" == *":"* ]]; then
-                MASKING_HOST="${_ct%%:*}"
-                MASKING_PORT="${_ct#*:}"
-            else
-                MASKING_HOST="$_ct"
-                MASKING_PORT="443"
-            fi
+            _use_cover_target "$target" || return 1
             apply_engine_settings "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}" || return 1
             ;;
         status|"")
@@ -10719,7 +10720,7 @@ run_cover_shield() {
             fi
             echo -e "     Listen Port:   ${CYAN}${PROXY_PORT:-443}${NC}"
             echo -e "     Fallback Site: ${CYAN}${COVER_FALLBACK_TARGET:-https://cloudflare.com}${NC}"
-            echo -e "     Behavior:      ${CYAN}Forwards HTTP GET & invalid TLS handshakes to fallback site instead of resetting socket${NC}"
+            _show_probe_answer
             echo -e "  Usage: mtproxymax cover-shield [on|off|status|target <url>]\n"
             ;;
         *)
