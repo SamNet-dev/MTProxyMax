@@ -5407,7 +5407,7 @@ backup_create_encrypted() {
     if [ "$_rc" -eq 0 ]; then
         chmod 600 "$enc"
         log_success "Encrypted backup saved: ${enc}"
-        backup_cloud_push "$enc" 2>/dev/null || true
+        backup_cloud_push "$enc" || log_warn "The backup is only on this server: the off-site copy failed"
         log_info "Keep your password safe — backup cannot be decrypted without it."
     else
         log_error "Encryption failed"
@@ -14405,6 +14405,14 @@ backup_cloud_toggle() {
         log_success "Automated Cloud/Telegram Off-Site Backups disabled."
         return 0
     fi
+    case "$mode" in
+        telegram) ;;
+        rclone|s3)
+            [ -n "$target" ] || { log_error "Usage: mtproxymax backup-cloud ${mode} <target path, e.g. myremote:backups or s3://bucket/path>"; return 1; }
+            command -v rclone &>/dev/null || { [ "$mode" = s3 ] && { command -v aws || command -v s3cmd; } &>/dev/null; } ||
+                log_warn "No program for this upload is installed yet (rclone$([ "$mode" = rclone ] || echo ', aws or s3cmd'))" ;;
+        *) log_error "Unknown mode '${mode}'. Use telegram, rclone, s3 or off"; return 1 ;;
+    esac
     [ -z "$target" ] && {
         load_tg_settings
         target="${TELEGRAM_CHAT_ID:-}"
@@ -14415,16 +14423,63 @@ backup_cloud_toggle() {
     CLOUD_BACKUP_TARGET="$target"
     save_cloud_backup_config
     log_success "Cloud/Telegram Off-Site Backups enabled (${mode} -> ${target})."
+    log_info "The background service sends a new backup once a day. Test it now: mtproxymax backup-cloud push"
 }
 
+# Result of the last upload: "epoch|ok or failed|message"
+_CLOUD_RESULT_FILE="${INSTALL_DIR}/.cloud_backup_last"
+
+# Usage: backup_cloud_push [file]
+# With a file: used after every backup, does nothing while cloud backups are off.
+# Without one: make a new backup and send it.
 backup_cloud_push() {
     load_cloud_backup_config
-    [ "${CLOUD_BACKUP_ENABLED}" = "true" ] || return 0
-    local latest_tar="${1:-}"
-    if [ -z "$latest_tar" ] || [ ! -f "$latest_tar" ]; then
-        latest_tar=$(ls -t "${BACKUP_DIR:-${INSTALL_DIR}/backups}"/mtproxymax-*.tar.gz* 2>/dev/null | head -1)
+    local file="${1:-}" _CLOUD_MESSAGE="" now
+    if [ "${CLOUD_BACKUP_ENABLED}" != "true" ]; then
+        [ -z "$file" ] || return 0
+        log_error "Cloud backups are disabled. Enable them: mtproxymax backup-cloud telegram <chat_id>"
+        return 1
     fi
-    [ -z "$latest_tar" ] || [ ! -f "$latest_tar" ] && { log_error "No backup tarball found to offload."; return 1; }
+    if [ -z "$file" ]; then
+        file=$(_CLOUD_PUSH_LATER=true create_backup | tail -1) || file=""
+        [ -f "$file" ] || _cloud_failed "The backup could not be created" || file=""
+    fi
+    now=$(date +%s)
+    if [ -n "$file" ] && _backup_cloud_upload "$file"; then
+        { echo "$now" > "${INSTALL_DIR}/.last_cloud_backup_epoch"; } 2>/dev/null || true
+        { printf '%s|ok|%s\n' "$now" "${file##*/}" > "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
+        return 0
+    fi
+    { printf '%s|failed|%s\n' "$now" "${_CLOUD_MESSAGE//[|$'\n\r']/ }" > "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
+    return 1
+}
+
+_cloud_failed() {
+    _CLOUD_MESSAGE="$1"
+    log_error "$1"
+    return 1
+}
+
+# The daily off-site copy, called by the maintenance sweep. A failed one is tried again
+# every hour, with the same backup.
+_backup_cloud_daily() {
+    local now last=0 tried=0 state="" file=""
+    now=$(date +%s)
+    { read -r last < "${INSTALL_DIR}/.last_cloud_backup_epoch"; } 2>/dev/null || true
+    { IFS='|' read -r tried state _ < "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [[ "$tried" =~ ^[0-9]+$ ]] || tried=0
+    [ $((now - last)) -ge 86400 ] || return 0
+    if [ "$state" = failed ]; then
+        [ $((now - tried)) -ge 3600 ] || return 0
+        file=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'mtproxymax-[0-9]*.tar.gz' -mmin -1440 2>/dev/null | sort | tail -1) || file=""
+    fi
+    backup_cloud_push "$file"
+}
+
+_backup_cloud_upload() {
+    local latest_tar="$1" _err=""
+    [ -f "$latest_tar" ] || { _cloud_failed "File not found: ${latest_tar}"; return 1; }
 
     log_info "Offloading backup archive ${latest_tar} via ${CLOUD_BACKUP_MODE}..."
     if [ "$CLOUD_BACKUP_MODE" = "telegram" ]; then
@@ -14435,7 +14490,7 @@ backup_cloud_push() {
             local fsize
             fsize=$(stat -c%s "$latest_tar" 2>/dev/null || stat -f%z "$latest_tar" 2>/dev/null || echo 0)
             if [ "${fsize:-0}" -gt 49283072 ]; then # 47 MB limit
-                log_error "Backup tarball size ($(format_bytes "$fsize")) exceeds Telegram Bot API 50MB limit. Use rclone/S3 mode instead."
+                _cloud_failed "Backup tarball size ($(format_bytes "$fsize")) exceeds Telegram Bot API 50MB limit. Use rclone/S3 mode instead."
                 return 1
             fi
             local _host_esc; _host_esc=$(_html_escape "$(hostname 2>/dev/null || echo unknown)")
@@ -14449,30 +14504,32 @@ backup_cloud_push() {
                 log_success "Backup tarball uploaded to Telegram Admin Chat (${chat}) successfully!"
                 return 0
             else
-                log_error "Failed to push backup to Telegram API."
+                _err=$(printf '%s' "$_res" | grep -oE '"description": *"[^"]*' | head -1 | cut -d'"' -f4 || true)
+                _cloud_failed "Failed to push backup to Telegram API: ${_err:-no answer}"
                 return 1
             fi
         else
-            log_error "Telegram bot token or chat ID missing."
+            _cloud_failed "Telegram bot token or chat ID missing."
             return 1
         fi
     elif [ "$CLOUD_BACKUP_MODE" = "rclone" ] || [ "$CLOUD_BACKUP_MODE" = "s3" ]; then
-        if command -v rclone &>/dev/null && rclone copy "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>/dev/null; then
+        if command -v rclone &>/dev/null && _err=$(rclone copy "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>&1); then
             log_success "Backup offloaded to ${CLOUD_BACKUP_TARGET} via rclone!"
             return 0
         fi
-        if command -v aws &>/dev/null && [ "$CLOUD_BACKUP_MODE" = "s3" ] && aws s3 cp "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>/dev/null; then
+        if command -v aws &>/dev/null && [ "$CLOUD_BACKUP_MODE" = "s3" ] && _err=$(aws s3 cp "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>&1); then
             log_success "Backup offloaded to ${CLOUD_BACKUP_TARGET} via AWS S3 CLI!"
             return 0
         fi
-        if command -v s3cmd &>/dev/null && [ "$CLOUD_BACKUP_MODE" = "s3" ] && s3cmd put "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>/dev/null; then
+        if command -v s3cmd &>/dev/null && [ "$CLOUD_BACKUP_MODE" = "s3" ] && _err=$(s3cmd put "$latest_tar" "${CLOUD_BACKUP_TARGET}" 2>&1); then
             log_success "Backup offloaded to ${CLOUD_BACKUP_TARGET} via s3cmd!"
             return 0
         fi
-        log_error "Offload via '${CLOUD_BACKUP_MODE}' failed across all available tools (rclone/aws/s3cmd) or target '${CLOUD_BACKUP_TARGET}' is unreachable."
+        _err="${_err%$'\n'}"
+        _cloud_failed "Upload to '${CLOUD_BACKUP_TARGET}' failed: ${_err:-no program for it is installed (rclone, for s3 also aws or s3cmd)}"
         return 1
     fi
-    return 1
+    _cloud_failed "Unknown cloud backup mode '${CLOUD_BACKUP_MODE}'"
 }
 
 backup_cloud_status() {
@@ -14481,7 +14538,14 @@ backup_cloud_status() {
     if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
         echo -e "    Status:     ${GREEN}🟢 ENABLED${NC}"
         echo -e "    Mode:       ${BOLD}${CLOUD_BACKUP_MODE}${NC}"
-        echo -e "    Target:     ${CLOUD_BACKUP_TARGET}\n"
+        echo -e "    Target:     ${CLOUD_BACKUP_TARGET}"
+        echo -e "    Schedule:   once a day by the background service, and after every backup"
+        local at state text
+        if { IFS='|' read -r at state text < "$_CLOUD_RESULT_FILE"; } 2>/dev/null; then
+            if [ "$state" = ok ]; then state="${GREEN}OK${NC}"; else state="${RED}FAILED${NC}"; fi
+            echo -e "    Last:       $(_utc_from_epoch "$at" '+%Y-%m-%d %H:%M UTC') ${state} ${text}"
+        fi
+        echo ""
     else
         echo -e "    Status:     ${YELLOW}🔴 DISABLED${NC}"
         echo -e "    To enable:  ${GREEN}mtproxymax backup-cloud telegram <your_chat_id>${NC}\n"
@@ -21095,7 +21159,8 @@ create_backup() (
         backup_file="${BACKUP_DIR}/mtproxymax-${ts}-${seq}.tar.gz"
     done
     log_success "Backup created: ${backup_file}"
-    backup_cloud_push "$backup_file" 2>/dev/null || true
+    [ "${_CLOUD_PUSH_LATER:-}" = true ] || backup_cloud_push "$backup_file" ||
+        log_warn "The backup is only on this server: the off-site copy failed"
     echo "$backup_file"
 )
 
@@ -22294,15 +22359,8 @@ cli_main() {
             secret_disable_expired >/dev/null 2>&1 || true
             sync_domain_cert_len "false" "true" 2>/dev/null || true
             load_cloud_backup_config 2>/dev/null || true
-            if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
-                local _cb_last=0 _cb_now
-                _cb_now=$(date +%s)
-                [ -f "${INSTALL_DIR}/.last_cloud_backup_epoch" ] && _cb_last=$(cat "${INSTALL_DIR}/.last_cloud_backup_epoch" 2>/dev/null || echo 0)
-                if [ $((_cb_now - _cb_last)) -ge 86400 ]; then
-                    create_backup >/dev/null 2>&1 || true
-                    echo "$_cb_now" > "${INSTALL_DIR}/.last_cloud_backup_epoch" 2>/dev/null || true
-                fi
-            fi
+            [ "${CLOUD_BACKUP_ENABLED:-false}" != "true" ] || _backup_cloud_daily >/dev/null 2>&1 || true
+            [ "${DDNS_ENABLED:-false}" != "true" ] || run_ddns run >/dev/null 2>&1 || true
             [ "${BACKUP_RETENTION_DAYS:-30}" -gt 0 ] 2>/dev/null && backup_autoclean "${BACKUP_RETENTION_DAYS}" >/dev/null 2>&1
             if [ -f "$CONNECTION_LOG" ] && [ "$(wc -c < "$CONNECTION_LOG" 2>/dev/null || echo 0)" -gt 52428800 ]; then
                 tail -n 50000 "$CONNECTION_LOG" > "${CONNECTION_LOG}.tmp" 2>/dev/null && mv "${CONNECTION_LOG}.tmp" "$CONNECTION_LOG" 2>/dev/null || true
