@@ -13166,6 +13166,8 @@ portal_serve() {
         log_error "Port ${port} is already in use by another program."
         return 1
     fi
+    local old_port="${PORTAL_PORT:-8080}" old_bind="${PORTAL_BIND:-}" was_running=false
+    ! portal_is_running || was_running=true
     # The server and the page updates go together
     [ "${PORTAL_ENABLED:-false}" = "true" ] || log_info "The portal was disabled and is enabled now"
     PORTAL_ENABLED="true"
@@ -13185,6 +13187,10 @@ portal_serve() {
     else
         portal_stop >/dev/null 2>&1 || true
         log_error "Portal failed to bind port ${port} (port in use, or not an address of this server)."
+        PORTAL_PORT="$old_port"
+        PORTAL_BIND="$old_bind"
+        save_settings || return 1
+        [ "$was_running" = false ] || { _web_service_start portal "Self-Service Portal" && log_info "Went back to port ${old_port}"; } || true
         return 1
     fi
 }
@@ -13879,7 +13885,8 @@ _webui_run() {
 
 webui_start() {
     local port="${WEBUI_PORT:-8440}" bind="${WEBUI_BIND:-127.0.0.1}"
-    local old_port="$port" old_bind="$bind" old_enabled="${WEBUI_ENABLED:-false}"
+    local old_port="$port" old_bind="$bind" old_enabled="${WEBUI_ENABLED:-false}" was_running=false
+    ! webui_is_running || was_running=true
     while [ $# -gt 0 ]; do
         case "$1" in
             --port | --bind)
@@ -13922,7 +13929,8 @@ webui_start() {
         WEBUI_PORT="$old_port"
         WEBUI_BIND="$old_bind"
         WEBUI_ENABLED="$old_enabled"
-        save_settings || true
+        save_settings || return 1
+        [ "$was_running" = false ] || { _web_service_start webui "Admin Web UI" && log_info "Went back to ${old_bind}:${old_port}"; } || true
         return 1
     fi
 }
@@ -14491,7 +14499,11 @@ _backup_cloud_daily() {
     [ $((now - last)) -ge 86400 ] || return 0
     if [ "$state" = failed ]; then
         [ $((now - tried)) -ge 3600 ] || return 0
-        file=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'mtproxymax-[0-9]*.tar.gz' -mmin -1440 2>/dev/null | sort | tail -1) || file=""
+        local f
+        for f in "$BACKUP_DIR"/mtproxymax-[0-9]*.tar.gz; do
+            if [ -z "$file" ] || [ "$f" -nt "$file" ]; then file="$f"; fi
+        done
+        [ -n "$(find "$file" -mmin -1440 2>/dev/null)" ] || file=""
     fi
     backup_cloud_push "$file"
 }
@@ -25431,7 +25443,7 @@ def run(action, config_path, *args):
                    "To keep that port open, add this to config.toml first:\n\n"
                    '[[server.listeners]]\nip = "0.0.0.0"\n\n'
                    "For an endpoint from 'web prepare', use 'mtproxymax web apply <folder>', which does that for you.")
-        if action == "import" and args[2:] == ["native-open"]:
+        if action == "import" and "native-open" in args[2:]:
             raise ConfigError(f"Not imported: port {port} is open now and would close at the next restart.\n{problem}")
         print(f"WARNING: {problem}", file=sys.stderr)
     if action == "preview":
