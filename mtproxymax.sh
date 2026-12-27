@@ -47,6 +47,7 @@ DOCKER_IMAGE_BASE="mtproxymax-telemt"
 TELEMT_MIN_VERSION="3.5.17"
 TELEMT_COMMIT="66708d2"  # Pinned: v3.5.17 (66708d2) — API capabilities/schema discovery, dry-run validation, scoped DNS overrides (#970)
 GITHUB_REPO="SamNet-dev/MTProxyMax"
+_SCRIPT_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/main/mtproxymax.sh"
 REGISTRY_IMAGE="ghcr.io/samnet-dev/mtproxymax-telemt"
 
 # Bash version check
@@ -631,13 +632,17 @@ check_root() {
 # Detect OS
 detect_os() {
     if [ -f /etc/os-release ]; then
+        local ID="" ID_LIKE="" VERSION _like
         . /etc/os-release
-        case "$ID" in
-            ubuntu|debian|pop|linuxmint|kali) echo "debian" ;;
-            centos|rhel|fedora|rocky|alma|oracle) echo "rhel" ;;
-            alpine) echo "alpine" ;;
-            *) echo "unknown" ;;
-        esac
+        # The distribution itself first, then the ones it says it is derived from
+        for _like in $ID $ID_LIKE; do
+            case "$_like" in
+                ubuntu|debian|raspbian|pop|linuxmint|kali) echo "debian"; return 0 ;;
+                centos|rhel|fedora|rocky|almalinux|alma|ol|oracle) echo "rhel"; return 0 ;;
+                alpine) echo "alpine"; return 0 ;;
+            esac
+        done
+        echo "unknown"
     elif [ -f /etc/debian_version ]; then
         echo "debian"
     elif [ -f /etc/redhat-release ]; then
@@ -788,13 +793,14 @@ declare -A _VALID_EXPIRIES=()
 validate_domain() {
     local d="$1"
     [ -z "$d" ] && return 1
-    local part
+    local part parts label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
     IFS=',' read -ra parts <<< "$d"
+    [ "${#parts[@]}" -gt 0 ] && [[ "$d" != *, ]] || return 1
     for part in "${parts[@]}"; do
-        part="${part// /}"
-        if ! [[ "$part" =~ ^[a-zA-Z0-9.-]+$ ]] || ! [[ "$part" =~ \. ]]; then
-            return 1
-        fi
+        # Spaces are fine around a comma, not inside a name
+        part="${part#"${part%%[! ]*}"}"
+        part="${part%"${part##*[! ]}"}"
+        [ "${#part}" -le 253 ] && [[ "$part" =~ ^${label}(\.${label})+$ ]] || return 1
     done
     return 0
 }
@@ -1571,7 +1577,8 @@ install_docker() {
         rhel)
             # Determine Docker repo URL: Fedora has its own repo, others use CentOS
             local _distro_id _repo_url="https://download.docker.com/linux/centos/docker-ce.repo"
-            [ -f /etc/os-release ] && . /etc/os-release && _distro_id="$ID"
+            # In a subshell: the file also sets VERSION, which is this script's own version
+            [ -f /etc/os-release ] && _distro_id=$(. /etc/os-release && echo "$ID")
             [ "$_distro_id" = "fedora" ] && _repo_url="https://download.docker.com/linux/fedora/docker-ce.repo"
 
             if command -v dnf &>/dev/null; then
@@ -4654,12 +4661,19 @@ profile_save() {
     [ -z "$name" ] && { log_error "Usage: mtproxymax profile save <name>"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Profile name must be alphanumeric"; return 1; }
 
-    local dir="${PROFILES_DIR}/${name}"
-    mkdir -p "$dir"
+    local dir="${PROFILES_DIR}/${name}" tmp f
+    mkdir -p "$PROFILES_DIR" && tmp=$(mktemp -d "${PROFILES_DIR}/.new.XXXXXX") || {
+        log_error "Cannot write to ${PROFILES_DIR}"; return 1; }
     for f in "${MIGRATION_FILES[@]}"; do
-        [ -f "$f" ] && cp "$f" "${dir}/$(basename "$f")" 2>/dev/null || true
+        [ -f "$f" ] || continue
+        cp "$f" "$tmp/" && cmp -s "$f" "${tmp}/$(basename "$f")" || {
+            rm -rf "$tmp"; log_error "Could not copy $(basename "$f") (is the disk full?). The profile was not saved."; return 1; }
     done
-    echo "$(date +%s)" > "${dir}/.timestamp"
+    # A new folder, so that nothing of an earlier save with this name is left in it
+    if ! _write_managed_list "$tmp" "${MIGRATION_FILES[@]}" || ! date +%s > "${tmp}/.timestamp" ||
+       ! rm -rf "$dir" || ! mv "$tmp" "$dir"; then
+        rm -rf "$tmp"; log_error "Could not save the profile"; return 1
+    fi
     log_success "Profile '${name}' saved"
 }
 
@@ -4671,21 +4685,13 @@ profile_load() {
     local dir="${PROFILES_DIR}/${name}"
     [ -d "$dir" ] || { log_error "Profile '${name}' not found"; return 1; }
 
-    local f b
-    for f in "${MIGRATION_FILES[@]}"; do
-        b=$(basename "$f")
-        [ -f "${dir}/${b}" ] && { cp "${dir}/${b}" "$f" && chmod 600 "$f"; } 2>/dev/null || true
-    done
-
-    load_settings
-    load_secrets
-    load_upstreams 2>/dev/null || true
-
-    if is_proxy_running; then
-        restart_proxy_container
-    else
-        reload_proxy_config
-    fi
+    local _force=false
+    [ "${2:-}" != "--force" ] || _force=true
+    _safety_backup profile "$_force" || return 1
+    [ -f "${dir}/MANAGED_FILES" ] ||
+        log_info "This profile is from an older version: files added since then (upstreams, bans, ...) stay as they are. Save it again to change that."
+    _install_state_files "$dir" || return 1
+    _activate_restored_state || return 1
 
     log_success "Profile '${name}' loaded and applied"
 }
@@ -4974,6 +4980,144 @@ secret_logs() {
 # ── Server migration: export/import ──
 MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
 
+# Not configuration but records that cannot be made again. Loading a save from before they
+# existed never deletes them.
+_KEPT_RECORDS=" vouchers.conf admins.conf secrets_archive.conf "
+
+# Note in folder $1 which files (the other arguments) a save covers. One that is listed but
+# not in the save did not exist at that time, so loading the save removes it again.
+_write_managed_list() {
+    local _dir="$1" _f
+    shift
+    for _f in "$@"; do printf '%s\n' "${_f##*/}"; done > "${_dir}/MANAGED_FILES"
+}
+
+# Did file $2 not exist when the save in folder $1 was made?
+_absent_when_saved() {
+    [ ! -e "$1/$2" ] && [[ "$_KEPT_RECORDS" != *" $2 "* ]] &&
+        grep -Fxc -- "$2" "$1/MANAGED_FILES" >/dev/null 2>&1
+}
+
+# Put the managed files of a save (folder $1) into place. Everything is copied first, so a
+# full disk stops here with nothing changed; then the files are swapped. Sets
+# _RESTORED_COUNT. Returns 1 when the old files are still there.
+_install_state_files() {
+    local _dir="$1" _f _b _tmp _i _lock _rc=0
+    local -a _tmps=() _targets=()
+    _RESTORED_COUNT=0
+    for _f in "${MIGRATION_FILES[@]}"; do
+        _b="${_f##*/}"
+        [ -f "${_dir}/${_b}" ] || continue
+        _tmp=$(_mktemp "$(dirname "$_f")") || { _rc=1; break; }
+        _tmps+=("$_tmp") _targets+=("$_f")
+        cat "${_dir}/${_b}" 2>/dev/null > "$_tmp" && cmp -s "${_dir}/${_b}" "$_tmp" || { _rc=1; break; }
+    done
+    if [ "$_rc" -ne 0 ]; then
+        rm -f "${_tmps[@]}"
+        log_error "Could not copy the files (is the disk full?). Nothing was changed."
+        return 1
+    fi
+    _take_file_lock "${INSTALL_DIR}/.secrets.lock" || {
+        rm -f "${_tmps[@]}"
+        log_error "The user list is in use by another command. Nothing was changed. Try again."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    for _i in "${!_tmps[@]}"; do
+        mv -f "${_tmps[$_i]}" "${_targets[$_i]}" && _RESTORED_COUNT=$((_RESTORED_COUNT + 1)) || _rc=1
+    done
+    for _f in "${MIGRATION_FILES[@]}"; do
+        [ -f "$_f" ] && _absent_when_saved "$_dir" "${_f##*/}" || continue
+        rm -f "$_f" || _rc=1
+    done
+    _release_file_lock "$_lock"
+    [ "$_rc" -eq 0 ] || log_error "Some files could not be replaced${_SAFETY_BACKUP:+. The earlier state is in ${_SAFETY_BACKUP}}"
+    return "$_rc"
+}
+
+# Save the current state before something replaces it. $1: a word for the file name. $2:
+# true or false for a command with --force, "keep" when nothing will be deleted. Sets
+# _SAFETY_BACKUP, empty when there was nothing to save. Returns 1 when it did not work;
+# the caller must stop then.
+_SAFETY_BACKUP=""
+_safety_backup() {
+    local _file _base _n=0
+    _SAFETY_BACKUP=""
+    [ -f "$SETTINGS_FILE" ] || [ -f "$SECRETS_FILE" ] || return 0
+    _base="${BACKUP_DIR}/mtproxymax-before-${1}-$(date +%Y%m%d-%H%M%S)"
+    _file="${_base}.tar.gz"
+    while [ -e "$_file" ]; do _n=$((_n + 1)); _file="${_base}-${_n}.tar.gz"; done
+    if migrate_export "$_file" >/dev/null && [ -s "$_file" ]; then
+        _SAFETY_BACKUP="$_file"
+        log_info "Current state backed up to: ${_file}"
+        return 0
+    fi
+    case "${2:-}" in
+        true) log_warn "Could not back up the current state. Going on without a backup because of --force."; return 0 ;;
+        keep) log_warn "Could not back up the current state. Going on, because users and settings are not touched."; return 0 ;;
+    esac
+    log_error "Could not back up the current state in ${BACKUP_DIR}, so nothing was changed"
+    [ -z "${2:-}" ] || log_info "Solve that and try again, or add --force to go on without a backup."
+    return 1
+}
+
+# A settings.conf from another server must not change the place of this one in the
+# replication. $1: the file that is about to be installed.
+_keep_local_replication() {
+    [ -f "$1" ] || return 0
+    local _text
+    _text=$(grep -v '^REPLICATION_' "$1"; grep '^REPLICATION_' "$SETTINGS_FILE" 2>/dev/null || true)
+    _replace_file_checked "$1" "${_text}"$'\n' || { log_error "Could not prepare the settings"; return 1; }
+}
+
+# The country IP lists are not part of a save or a bundle, so a new server has none
+_fetch_missing_geo_lists() {
+    local _code
+    local -a _codes=()
+    IFS=',' read -ra _codes <<< "$BLOCKLIST_COUNTRIES"
+    for _code in "${_codes[@]}"; do
+        [ -n "$_code" ] && [ ! -f "${GEOBLOCK_CACHE_DIR}/${_code}.zone" ] || continue
+        _ensure_ipset && _download_country_cidrs "$_code" ||
+            log_warn "Geo-blocking for ${_code^^} is set but not active: its IP list could not be loaded"
+    done
+}
+
+# Make the system follow the managed files that were just replaced: engine, extra
+# instances, bans and geo-blocking. Returns 1, with a message, when the proxy does not
+# serve with them.
+_activate_restored_state() {
+    local _name _ok=true
+    load_settings || return 1
+    load_secrets
+    load_upstreams
+    load_instances
+    # Containers of instances that the restored state does not have
+    while IFS= read -r _name; do
+        [ -n "$_name" ] || continue
+        [[ " ${INSTANCE_PORTS[*]} " != *" ${_name##*-} "* ]] || continue
+        docker rm -f "$_name" >/dev/null 2>&1 || true
+        rm -f "${CONFIG_DIR}/config-${_name##*-}.toml"
+    done <<< "$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}-[0-9]+\$" || true)"
+    # Starting only adds rules, so the old ones have to go first
+    _ipt_delete_by_comment 'mtproxymax-ban' || true
+    geoblock_remove_all
+    _fetch_missing_geo_lists
+    if is_proxy_running; then
+        restart_proxy_container || _ok=false
+    elif generate_telemt_config; then
+        bans_reapply 2>/dev/null || true
+        geoblock_reapply_all || true
+        apply_firewall_rules 2>/dev/null || true
+        log_info "The proxy is not running; this applies when it starts"
+    else
+        _ok=false
+    fi
+    [ "$_ok" = false ] || return 0
+    log_error "The files are in place, but the proxy does not work with them"
+    [ -z "$_SAFETY_BACKUP" ] || log_info "To go back: mtproxymax migrate import ${_SAFETY_BACKUP}"
+    return 1
+}
+
 _stage_archive_credentials() (
     local stage="$1" state="${CONFIG_DIR}/.web-import.json"
     local config="${CONFIG_DIR}/config.toml" secrets="${stage}/$(basename "$SECRETS_FILE")"
@@ -5023,6 +5167,7 @@ _stage_archive_files() {
         [ "$file" != "$SECRETS_FILE" ] && [ -e "$file" ] || continue
         cp -pR "$file" "$stage/" || return 1
     done
+    _write_managed_list "$stage" "${MIGRATION_FILES[@]}"
 }
 
 migrate_export() (
@@ -5160,6 +5305,7 @@ _apply_web_archive() (
     local _WEB_RESTORE_LOCK_HELD=true
     local merge_dirs=false was_running=false activating=false failed=false recovered=true
     [ "$mode" != restore ] || merge_dirs=true
+    [ "$mode" != migrate ] || _keep_local_replication "$stage/$(basename "$SETTINGS_FILE")" || return 1
     mkdir -p -- "$CONFIG_DIR" "$BACKUP_DIR" || return 1
     _take_file_lock "${INSTALL_DIR}/.secrets.lock" || { log_error "The user list is in use by another command. Try again."; return 1; }
     exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
@@ -5170,8 +5316,9 @@ _apply_web_archive() (
         if [ "$target" = "$SECRETS_FILE" ]; then
             continue
         fi
-        [ -e "$source" ] || continue
-        [ -f "$source" ] || { log_error "Expected a file in the WEB archive."; return 1; }
+        # A target without a source is removed below, and comes back with a rollback
+        [ -e "$source" ] || { [ -e "$target" ] && _absent_when_saved "$stage" "$(basename "$target")"; } || continue
+        [ -f "$source" ] || [ ! -e "$source" ] || { log_error "Expected a file in the WEB archive."; return 1; }
         targets+=("$target")
         sources+=("$source")
     done
@@ -5296,7 +5443,9 @@ _restore_archived_web() (
 migrate_import() {
     check_root
     local file="$1"
-    [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz>"; return 1; }
+    local _force=false _dir _target
+    [ "${2:-}" != "--force" ] || _force=true
+    [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz> [--force]"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
 
     local web_rc=0
@@ -5308,12 +5457,6 @@ migrate_import() {
         return 1
     fi
 
-    # Backup current state before overwriting
-    local backup_before="${BACKUP_DIR}/pre-migrate-$(date +%s).tar.gz"
-    mkdir -p "$BACKUP_DIR"
-    migrate_export "$backup_before" 2>/dev/null || true
-    log_info "Current state backed up to: ${backup_before}"
-
     local tmp; tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
     chmod 700 "$tmp"
     _TEMP_FILES+=("$tmp")
@@ -5324,30 +5467,27 @@ migrate_import() {
         return 1
     fi
 
-    # Copy each file back (but not replication.conf to preserve role)
-    local restored=0 f base
-    for f in "${MIGRATION_FILES[@]}"; do
-        base=$(basename "$f")
-        [ -f "${tmp}/${base}" ] && { cp "${tmp}/${base}" "$f" && chmod 600 "$f" && restored=$((restored + 1)); }
-    done
+    # Backup current state before overwriting
+    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")" ||
+       ! _install_state_files "$tmp"; then
+        rm -rf "$tmp"
+        return 1
+    fi
     # Restore profiles and v1.4 directories if present
-    [ -d "${tmp}/profiles" ] && { rm -rf "${INSTALL_DIR}/profiles"; cp -r "${tmp}/profiles" "${INSTALL_DIR}/"; }
-    [ -d "${tmp}/ssl" ] && { rm -rf "$SSL_DIR"; cp -r "${tmp}/ssl" "$SSL_DIR" 2>/dev/null; }
-    [ -d "${tmp}/fleet_data" ] && { rm -rf "$FLEET_DATA_DIR"; cp -r "${tmp}/fleet_data" "$FLEET_DATA_DIR" 2>/dev/null; }
-    [ -d "${tmp}/relay_stats" ] && { rm -rf "$STATS_DIR"; cp -r "${tmp}/relay_stats" "$STATS_DIR" 2>/dev/null; }
-    [ -f "${tmp}/connection.log" ] && cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" 2>/dev/null
-    [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
+    for _target in "${INSTALL_DIR}/profiles" "$SSL_DIR" "$FLEET_DATA_DIR" "$STATS_DIR"; do
+        _dir="${tmp}/$(basename "$_target")"
+        [ -d "$_dir" ] || continue
+        rm -rf "$_target" && cp -r "$_dir" "$_target" || log_warn "Could not import the folder $(basename "$_target")"
+    done
+    [ ! -f "${tmp}/connection.log" ] || cp "${tmp}/connection.log" "${INSTALL_DIR}/connection.log" ||
+        log_warn "Could not import connection.log"
+    [ ! -d "$STATS_DIR" ] || echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
 
     rm -rf "$tmp"
-    load_settings
-    load_secrets
-    load_upstreams 2>/dev/null || true
-    log_success "Imported ${restored} file(s) from ${file}"
-    if is_proxy_running; then
-        restart_proxy_container
-    else
-        reload_proxy_config
-    fi
+    _activate_restored_state || return 1
+    # The settings say which kernel tuning is on; the files for it are not in the archive
+    _host_tuning on
+    log_success "Imported ${_RESTORED_COUNT} file(s) from ${file}"
 }
 
 # ── Encrypted backups (openssl AES-256) ──
@@ -5412,7 +5552,7 @@ backup_restore_encrypted() {
     unset pw MTPMXPW
     if [ "$_rc" -eq 0 ]; then
         local import_rc=0
-        migrate_import "$plain" || import_rc=$?
+        migrate_import "$plain" "${2:-}" || import_rc=$?
         rm -f "$plain"
         return "$import_rc"
     else
@@ -6447,6 +6587,9 @@ _apply_firewall_rules_locked() {
         [ -n "$_ip" ] && _all_ports+=("$_ip")
     done
 
+    # By tag, so that the rules of an earlier port or a removed instance go as well. The
+    # loops below find the rules of old versions, which had no tag.
+    _ipt_delete_by_comment 'mtproxymax_(shield|mss|antidpi)' || true
     if command -v iptables >/dev/null 2>&1; then
         for _p in "${_all_ports[@]}"; do
             while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name mtproxy_syn_in --hashlimit-mode srcip --hashlimit-above 25/sec --hashlimit-burst 60 -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
@@ -7528,6 +7671,8 @@ run_diag_dump() {
 run_snapshot() {
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
+    local -a _managed=(settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf
+        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf)
     mkdir -p "$snap_dir" 2>/dev/null && chmod 700 "$snap_dir" 2>/dev/null || true
     
     case "$action" in
@@ -7537,7 +7682,8 @@ run_snapshot() {
             [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid snapshot name (use a-z, 0-9, _, -)"; return 1; }
             local target="${snap_dir}/${name}.tar.gz"
             local -a _snap_files=()
-            for _f in settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf ssl.conf cloud_backup.conf; do
+            local _f _list
+            for _f in "${_managed[@]}"; do
                 [ -f "${INSTALL_DIR}/${_f}" ] && _snap_files+=("$_f")
             done
             [ -d "${INSTALL_DIR}/profiles" ] && _snap_files+=("profiles")
@@ -7546,7 +7692,14 @@ run_snapshot() {
                 log_error "No configuration files found to snapshot."
                 return 1
             fi
-            (umask 077 && tar -czf "$target" -C "$INSTALL_DIR" "${_snap_files[@]}" 2>/dev/null) && chmod 600 "$target" || { log_error "Failed to create snapshot"; return 1; }
+            _list=$(mktemp -d) || return 1
+            _TEMP_FILES+=("$_list")
+            _write_managed_list "$_list" "${_managed[@]}" &&
+                (cd "$INSTALL_DIR" && cp -pR "${_snap_files[@]}" "$_list/") &&
+                (umask 077 && tar -czf "${target}.new" -C "$_list" . 2>/dev/null) &&
+                chmod 600 "${target}.new" && mv -f "${target}.new" "$target" || {
+                    rm -rf "$_list" "${target}.new"; log_error "Failed to create snapshot"; return 1; }
+            rm -rf "$_list"
             log_success "Config snapshot created: ${CYAN}${target}${NC}"
             ;;
         list|"")
@@ -7571,12 +7724,24 @@ run_snapshot() {
                 return 1
             fi
             log_info "Restoring configuration from ${target}..."
-            tar -xzf "$target" -C "$INSTALL_DIR" 2>/dev/null || { log_error "Failed to extract snapshot"; return 1; }
-            load_settings
-            load_secrets
-            load_upstreams 2>/dev/null || true
-            log_success "Snapshot restored successfully. Reloading proxy..."
-            reload_proxy_config
+            local _force=false _stage _dir
+            [ "${3:-}" != "--force" ] || _force=true
+            _stage=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
+            if ! tar -xzf "$target" -C "$_stage" 2>/dev/null; then
+                rm -rf "$_stage"; log_error "Failed to extract snapshot"; return 1
+            fi
+            if ! _safety_backup snapshot "$_force" || ! _install_state_files "$_stage"; then
+                rm -rf "$_stage"; return 1
+            fi
+            [ -f "${_stage}/MANAGED_FILES" ] ||
+                log_info "This snapshot is from an older version: files added since then (upstreams, bans, ...) stay as they are."
+            for _dir in profiles ssl; do
+                [ ! -d "${_stage}/${_dir}" ] || cp -a "${_stage}/${_dir}" "$INSTALL_DIR/" ||
+                    log_warn "Could not restore the ${_dir} folder"
+            done
+            rm -rf "$_stage"
+            _activate_restored_state || return 1
+            log_success "Snapshot '${name}' restored"
             ;;
         *)
             log_error "Usage: mtproxymax snapshot [create <name>|restore <name>|list]"
@@ -9178,49 +9343,144 @@ run_cert_check() {
     echo -e "  └────────────────────────────────────────────────────────┘\n"
 }
 
+# Settings that belong to one server. A clone never takes them over.
+_CLONE_SKIP_KEYS=" CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 REPLICATION_ENABLED REPLICATION_ROLE
+ REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER REPLICATION_DELETE_EXTRA
+ REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG
+ TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND "
+# Settings that give access to an account
+_CLONE_SECRET_KEYS=" TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DDNS_CF_TOKEN DDNS_CF_ZONE_ID DDNS_RECORD_NAME "
+
 run_clone_link() {
+    local _with_passwords=false
+    case "${1:-}" in
+        "") ;;
+        --with-passwords) _with_passwords=true ;;
+        *) log_error "Usage: mtproxymax clone-link [--with-passwords]"; return 1 ;;
+    esac
     check_root
     load_settings
+    load_upstreams
     echo -e "\n  📋 ${BOLD}One-Line VPS Server Cloner & Replication Bundle${NC}\n"
     log_info "Bundling settings, upstreams, tuning profiles, and ad-tags..."
-    local files=()
-    for f in settings.conf upstreams.conf tunings.conf templates.conf; do
-        [ -f "${INSTALL_DIR}/$f" ] && files+=("$f")
+    local tmp k i f bundle_b64 _ups="" _left_out=""
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    _TEMP_FILES+=("$tmp")
+
+    {
+        for k in "${_SETTINGS_KEYS[@]}"; do
+            [[ "${_CLONE_SKIP_KEYS//$'\n'/ }" != *" $k "* ]] || continue
+            [ "$_with_passwords" = true ] || [[ "$_CLONE_SECRET_KEYS" != *" $k "* ]] || continue
+            printf "%s='%s'\n" "$k" "${!k-}"
+        done
+    } > "${tmp}/settings.conf"
+    for i in "${!UPSTREAM_NAMES[@]}"; do
+        if [ "$_with_passwords" = false ] && [ -n "${UPSTREAM_USERS[$i]}${UPSTREAM_PASSES[$i]}" ]; then
+            _left_out+="${_left_out:+, }${UPSTREAM_NAMES[$i]}"
+            continue
+        fi
+        # Without the network interface: it is the name or address of one on this server
+        _ups+="${UPSTREAM_NAMES[$i]}|${UPSTREAM_TYPES[$i]}|${UPSTREAM_ADDRS[$i]}|${UPSTREAM_USERS[$i]}|${UPSTREAM_PASSES[$i]}|${UPSTREAM_WEIGHTS[$i]}||${UPSTREAM_ENABLED[$i]}"$'\n'
     done
-    if [ ${#files[@]} -eq 0 ]; then
-        log_error "No configuration files found in ${INSTALL_DIR}."
-        return 1
-    fi
-    local bundle_b64
-    bundle_b64=$(tar czf - -C "$INSTALL_DIR" "${files[@]}" 2>/dev/null | base64 | tr -d '\r\n')
+    [ -z "$_ups" ] || printf '%s' "$_ups" > "${tmp}/upstreams.conf"
+    for f in tunings.conf templates.conf; do
+        [ ! -f "${INSTALL_DIR}/$f" ] || cp "${INSTALL_DIR}/$f" "$tmp/" || { rm -rf "$tmp"; return 1; }
+    done
+
+    bundle_b64=$(tar czf - -C "$tmp" . 2>/dev/null | base64 | tr -d '\r\n')
+    rm -rf "$tmp"
     if [ -z "$bundle_b64" ]; then
         log_error "Failed to encode configuration bundle."
         return 1
     fi
-    echo -e "  Copy and run this exact line on any fresh target Linux VPS to instantly mirror settings:"
-    echo -e "  ${CYAN}${BOLD}mtproxymax bootstrap ${bundle_b64}${NC}\n"
+    echo -e "  Run this line ${BOLD}as root${NC} on the new server. It installs MTProxyMax with the same settings:"
+    echo -e "  ${CYAN}${BOLD}f=\$(mktemp) && curl -fsSL ${_SCRIPT_URL} -o \"\$f\" && bash \"\$f\" bootstrap ${bundle_b64}${NC}\n"
+    echo -e "  ${DIM}Where MTProxyMax is installed already: mtproxymax bootstrap <the text after 'bootstrap'>${NC}"
+    echo -e "  ${DIM}Not included: users (the new server gets its own; to move users: mtproxymax migrate export),${NC}"
+    echo -e "  ${DIM}the server address, bans, replication, and the Telegram bot, DDNS, portal and WebUI switches.${NC}"
+    if [ "$_with_passwords" = true ]; then
+        echo ""
+        log_warn "THIS LINE CONTAINS YOUR PASSWORDS: bot token, Cloudflare token and upstream logins, if you use them."
+        log_warn "Base64 is not encryption: whoever sees the line can read them. Do not post or e-mail it."
+        log_warn "It also stays in the shell history of the new server. Delete it there after use: history -c"
+    else
+        [ -z "$_left_out" ] || log_warn "Left out because they have a login: upstream ${_left_out}. Add them on the new server."
+        echo -e "  ${DIM}Passwords and tokens are left out. To include them: mtproxymax clone-link --with-passwords${NC}"
+    fi
+    echo ""
 }
 
 run_bootstrap() {
     check_root
-    local bundle_b64="$*"
+    local bundle_b64="$*" tmp f k _fresh=false _old_domain _old_token _names
     bundle_b64=$(echo "$bundle_b64" | tr -d ' \r\n')
     if [ -z "$bundle_b64" ]; then
         log_error "Usage: mtproxymax bootstrap <base64_payload>"
         return 1
     fi
     echo -e "\n  📦 ${BOLD}Bootstrapping Server Configuration from Bundle...${NC}"
-    mkdir -p "$INSTALL_DIR"
-    if (echo "$bundle_b64" | base64 -d 2>/dev/null || echo "$bundle_b64" | base64 --decode 2>/dev/null || echo "$bundle_b64" | base64 -D 2>/dev/null) | tar xzf - -C "$INSTALL_DIR" 2>/dev/null; then
-        log_success "Configuration files extracted successfully!"
-        if is_proxy_running; then
-            log_info "Reloading proxy engine configuration..."
-            reload_proxy_config
-        fi
-    else
+    tmp=$(mktemp -d) || { log_error "Cannot create temp dir"; return 1; }
+    _TEMP_FILES+=("$tmp")
+    if ! (echo "$bundle_b64" | base64 -d 2>/dev/null || echo "$bundle_b64" | base64 --decode 2>/dev/null || echo "$bundle_b64" | base64 -D 2>/dev/null) > "${tmp}/bundle" ||
+       ! _names=$(tar tzf "${tmp}/bundle" 2>/dev/null) || [ -z "$_names" ]; then
         log_error "Invalid or corrupted Base64 bootstrap payload."
         return 1
     fi
+    while IFS= read -r f; do
+        case "${f#./}" in "" | settings.conf | upstreams.conf | tunings.conf | templates.conf) ;;
+            *) log_error "This is not a clone-link bundle"; return 1 ;;
+        esac
+    done <<< "$_names"
+    mkdir "${tmp}/files" && tar xzf "${tmp}/bundle" -C "${tmp}/files" 2>/dev/null &&
+        [ -z "$(find "${tmp}/files" ! -type f ! -type d)" ] || { log_error "Invalid or corrupted Base64 bootstrap payload."; return 1; }
+
+    [ -f "${INSTALL_DIR}/mtproxymax" ] && [ -f "$SETTINGS_FILE" ] || _fresh=true
+    if [ "$_fresh" = true ]; then
+        log_info "MTProxyMax is not installed here yet, installing it..."
+        check_dependencies
+        install_docker || return 1
+        wait_for_docker || return 1
+    fi
+
+    # The settings of the bundle on top of what this server has
+    load_settings
+    load_secrets
+    _old_domain="$PROXY_DOMAIN" _old_token="${TELEGRAM_BOT_TOKEN}${DDNS_CF_TOKEN}"
+    if [ -f "${tmp}/files/settings.conf" ]; then
+        SETTINGS_FILE="${tmp}/files/settings.conf" _read_settings_file || return 1
+        for k in "${!_SETTINGS_FILE_NOW[@]}"; do
+            [[ "${_CLONE_SKIP_KEYS//$'\n'/ }" != *" $k "* ]] || continue
+            [ -z "$_old_token" ] || [[ "$_CLONE_SECRET_KEYS" != *" $k "* ]] || continue
+            printf -v "$k" '%s' "${_SETTINGS_FILE_NOW[$k]}"
+        done
+        _normalise_settings
+        rm -f "${tmp}/files/settings.conf"
+    fi
+    _check_proxy_port "$PROXY_PORT" || {
+        log_error "The bundle needs port ${PROXY_PORT}. Nothing was changed. Free the port and run the line again."
+        return 1
+    }
+
+    _safety_backup bootstrap || return 1
+    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" && chmod 700 "$INSTALL_DIR" "$CONFIG_DIR" || return 1
+    _install_state_files "${tmp}/files" && save_settings --replace || return 1
+    rm -rf "$tmp"
+    log_success "Settings of the bundle are saved"
+    _host_tuning on
+
+    if [ "$_fresh" = true ]; then
+        load_upstreams
+        _fetch_missing_geo_lists
+        _install_program_files && _finish_install || return 1
+        show_install_summary
+    else
+        _activate_restored_state || return 1
+        log_success "This server now has the settings of the bundle. Its users were kept."
+        [ "$PROXY_DOMAIN" = "$_old_domain" ] ||
+            log_warn "The FakeTLS domain changed to ${PROXY_DOMAIN}, so users need new links: mtproxymax secret link"
+    fi
+    [ -z "$TELEGRAM_BOT_TOKEN" ] || [ "$TELEGRAM_ENABLED" = true ] ||
+        log_info "The Telegram bot is off here. One bot token works on one server only; set it up with: mtproxymax telegram setup"
 }
 
 run_heal() {
@@ -9246,7 +9506,10 @@ run_heal() {
     sysctl -w net.ipv4.tcp_fin_timeout=15 >/dev/null 2>&1 || true
 
     log_info "Expanding Netfilter conntrack table headroom..."
-    if [ -f /proc/sys/net/netfilter/nf_conntrack_max ]; then
+    local ct_max
+    ct_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null) || ct_max=""
+    # Only ever raise it: a busy server can have a higher limit already
+    if [[ "$ct_max" =~ ^[0-9]+$ ]] && [ "$ct_max" -lt 262144 ]; then
         sysctl -w net.netfilter.nf_conntrack_max=262144 >/dev/null 2>&1 || true
     fi
 
@@ -9275,7 +9538,9 @@ run_heal() {
         # Transient Docker daemon hiccups (e.g. right after drop_caches) can cause a probe
         # to miss. Verify with a second probe after a brief pause before declaring it down.
         sleep 1
-        if ! is_proxy_running; then
+        if [ -f /tmp/.mtproxymax_stopped ]; then
+            log_info "The proxy was stopped on purpose and stays off. To start it: mtproxymax start"
+        elif ! is_proxy_running; then
             log_warn "Proxy container is not running — attempting recovery start..."
             start_proxy_container 2>/dev/null || true
         fi
@@ -9289,8 +9554,14 @@ run_auto_heal() {
         on|enable)
             check_root
             AUTO_HEAL_ENABLED="true"
-            save_settings
-            log_success "Background RAM & Socket Auto-Healer enabled (runs via periodic maintenance sweep)."
+            save_settings || return 1
+            # The background service runs the sweep; without it nothing would ever heal
+            if telegram_service_running || ensure_background_service; then
+                log_success "Background RAM & Socket Auto-Healer enabled (runs every 5 minutes)."
+            else
+                log_warn "Auto-heal is switched on, but the background service that runs it is not running."
+                log_info "Run 'mtproxymax sweep' from cron every 5 minutes, or 'mtproxymax heal' by hand."
+            fi
             ;;
         off|disable)
             check_root
@@ -9301,7 +9572,11 @@ run_auto_heal() {
         status|"")
             echo -e "\n  🏥 ${BOLD}Emergency RAM & Socket Auto-Healer:${NC}"
             if [ "${AUTO_HEAL_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:    ${GREEN}ENABLED${NC}"
+                if telegram_service_running; then
+                    echo -e "     Status:    ${GREEN}ENABLED${NC} (every 5 minutes)"
+                else
+                    echo -e "     Status:    ${YELLOW}ENABLED, but the background service is not running${NC}"
+                fi
             else
                 echo -e "     Status:    ${YELLOW}DISABLED${NC}"
             fi
@@ -11779,7 +12054,8 @@ geoblock_remove_all() {
 
     # Destroy all mtpmax_ ipsets
     if command -v ipset &>/dev/null; then
-        ipset list -n 2>/dev/null | grep "^${GEOBLOCK_IPSET_PREFIX}" | \
+        # No match is the normal case and must not end the caller (errexit, pipefail)
+        { ipset list -n 2>/dev/null | grep "^${GEOBLOCK_IPSET_PREFIX}" || true; } | \
             while IFS= read -r setname; do
                 ipset destroy "$setname" 2>/dev/null || true
             done
@@ -11962,6 +12238,11 @@ _UPDATE_BADGE="/tmp/.mtproxymax_update_available"
 
 # Background SHA check — non-blocking, ~40 bytes over the wire
 check_update_sha_bg() {
+    # "Update notice" in the settings menu. The setting never installed anything by itself.
+    if [ "${AUTO_UPDATE_ENABLED:-true}" != true ]; then
+        rm -f "$_UPDATE_BADGE" 2>/dev/null
+        return 0
+    fi
     {
         local _remote_sha
         _remote_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
@@ -11990,164 +12271,176 @@ check_update_sha_bg() {
     } &
 }
 
-self_update() {
-    # Prevent concurrent updates
-    if command -v flock &>/dev/null; then
-        local _lfd
-        exec {_lfd}>/tmp/.mtproxymax_update.lock
-        if ! flock -n "$_lfd" 2>/dev/null; then
-            log_warn "Another update check is already in progress."
-            exec {_lfd}>&- 2>/dev/null
-            return 1
-        fi
-        # Ensure lock FD is released when function returns
-        trap "exec ${_lfd}>&- 2>/dev/null" RETURN
+# Remember the newest commit, so that the update notice stays away until the next one
+_store_update_sha() {
+    local _sha
+    _sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+        "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
+        -H "Accept: application/vnd.github.sha" 2>/dev/null) || return 0
+    [[ "$_sha" =~ ^[a-f0-9]{40} ]] && echo "${_sha:0:40}" > "$_UPDATE_SHA_FILE" 2>/dev/null || true
+}
+
+# Is $1 a complete MTProxyMax script that works here? Prints the reason when it is not.
+# Sets _NEW_SCRIPT_VERSION.
+_check_new_script() {
+    local _file="$1" _size _out
+    _NEW_SCRIPT_VERSION=""
+    if ! grep -c '^GITHUB_REPO="SamNet-dev/MTProxyMax"$' "$_file" >/dev/null 2>&1; then
+        log_error "Downloaded file doesn't look like MTProxyMax — aborting"; return 1
     fi
+    # The last line proves that nothing is missing: a file cut off between two functions
+    # has a valid syntax, but no command in it does anything.
+    _size=$(wc -c < "$_file") || _size=0
+    if [ "$_size" -lt 100000 ] || [ "$(tail -n 1 "$_file")" != "# END OF MTPROXYMAX" ]; then
+        log_error "The download is incomplete (${_size} bytes) — aborting. Try again later."; return 1
+    fi
+    if ! bash -n "$_file" 2>/dev/null; then
+        log_error "Downloaded script has syntax errors — aborting"; return 1
+    fi
+    _NEW_SCRIPT_VERSION=$(sed -n 's/^VERSION="\([0-9][A-Za-z0-9._-]*\)"$/\1/p' "$_file" | head -n 1)
+    _out=$(bash "$_file" version </dev/null 2>/dev/null) || _out=""
+    if [ -z "$_NEW_SCRIPT_VERSION" ] || [[ "$_out" != *"v${_NEW_SCRIPT_VERSION}"* ]]; then
+        log_error "The downloaded script does not run on this server — aborting"; return 1
+    fi
+}
 
-    local _script_updated=false
-    local _url="https://raw.githubusercontent.com/${GITHUB_REPO}/main/mtproxymax.sh"
+# Usage: self_update [--yes|--check]. --yes installs without asking, for the bot and
+# scripts. --check only tells whether there is something new.
+self_update() {
+    local _lock _rc=0
+    # Prevent concurrent updates
+    _take_file_lock "${INSTALL_DIR}/.update.lock" 1 || {
+        log_warn "Another update check is already in progress."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    _self_update_locked "$@" || _rc=$?
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
 
+_self_update_locked() {
+    local _tmp _confirm="" _backup
     echo ""
     log_info "Checking for script updates..."
 
-    local _tmp
-    _tmp=$(_mktemp) || return 1
-
-    if curl -fsSL --max-time 60 --max-filesize 5242880 -o "$_tmp" "$_url" 2>/dev/null; then
-        # Validate: bash syntax + sanity check
-        if ! bash -n "$_tmp" 2>/dev/null; then
-            log_error "Downloaded script has syntax errors — aborting"
-            rm -f "$_tmp"; return 1
-        fi
-        if ! grep -q "GITHUB_REPO=\"SamNet-dev/MTProxyMax\"" "$_tmp" 2>/dev/null; then
-            log_error "Downloaded file doesn't look like MTProxyMax — aborting"
-            rm -f "$_tmp"; return 1
-        fi
-        local _dl_size
-        _dl_size=$(wc -c < "$_tmp")
-        if [ "$_dl_size" -lt 10000 ]; then
-            log_error "Downloaded file too small (${_dl_size} bytes) — possible truncated download"
-            rm -f "$_tmp"; return 1
-        fi
-
-        local _new_ver
-        _new_ver=$(grep -m1 '^VERSION="' "$_tmp" | cut -d'"' -f2)
-
-        # Compare SHA256 — if identical, already up to date
-        local _local_hash _remote_hash
-        _local_hash=$(sha256sum "${INSTALL_DIR}/mtproxymax" 2>/dev/null | cut -d' ' -f1)
-        _remote_hash=$(sha256sum "$_tmp" | cut -d' ' -f1)
-
-        if [ "$_local_hash" = "$_remote_hash" ]; then
-            log_success "Script is already up to date (v${_new_ver:-${VERSION}})"
-            rm -f "$_tmp" "$_UPDATE_BADGE"
-            # Update stored SHA so background check doesn't re-trigger the badge
-            local _new_sha
-            _new_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
-                "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
-                -H "Accept: application/vnd.github.sha" 2>/dev/null) || true
-            [ -n "$_new_sha" ] && [ ${#_new_sha} -ge 40 ] && echo "${_new_sha:0:40}" > "$_UPDATE_SHA_FILE" 2>/dev/null || true
-            # Detect stale in-memory version (file on disk is newer than running process)
-            if [ -n "$_new_ver" ] && [ "$_new_ver" != "$VERSION" ]; then
-                log_warn "Running v${VERSION} in memory but disk has v${_new_ver} — restart required"
-                _SCRIPT_NEEDS_REEXEC=true
-            fi
-        else
-            log_info "Update found: v${_new_ver:-?} (installed: v${VERSION})"
-            echo -en "  ${BOLD}Update now? [y/N]:${NC} "
-            local _confirm; read -r _confirm
-            if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
-                log_info "Skipped"
-                rm -f "$_tmp"
-            else
-                mkdir -p "$BACKUP_DIR"
-                cp "${INSTALL_DIR}/mtproxymax" \
-                   "${BACKUP_DIR}/mtproxymax.v${VERSION}.$(date +%s)" 2>/dev/null || true
-                chmod +x "$_tmp"
-                mv "$_tmp" "${INSTALL_DIR}/mtproxymax"
-                log_success "Script updated to v${_new_ver:-?}"
-                _script_updated=true
-                _SCRIPT_NEEDS_REEXEC=true
-                rm -f "$_UPDATE_BADGE"
-
-                # Save new commit SHA as baseline
-                local _new_sha
-                _new_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 \
-                    "https://api.github.com/repos/${GITHUB_REPO}/commits/main" \
-                    -H "Accept: application/vnd.github.sha" 2>/dev/null) || true
-                if [ -n "$_new_sha" ] && [ ${#_new_sha} -ge 40 ]; then
-                    _new_sha="${_new_sha:0:40}"
-                    case "$_new_sha" in
-                        *[!a-f0-9]*) : ;;
-                        *) echo "$_new_sha" > "$_UPDATE_SHA_FILE" 2>/dev/null || true ;;
-                    esac
-                fi
-            fi
-        fi
-    else
-        log_error "Download failed — check your internet connection"
+    # In the install folder, so that it can be swapped in with one rename
+    _tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot write to ${INSTALL_DIR}"; return 1; }
+    if ! curl -fsSL --max-time 60 --max-filesize 5242880 -o "$_tmp" "$_SCRIPT_URL" 2>/dev/null; then
         rm -f "$_tmp"
+        log_error "Download failed — check your internet connection"
         return 1
     fi
 
-    # This process still runs the old code, so the new script finishes the update
-    if [ "$_script_updated" = true ]; then
-        "${INSTALL_DIR}/mtproxymax" post-update </dev/null >/dev/null 2>&1 || true
-        if telegram_service_running; then
-            log_success "Background service updated"
-        else
-            log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
+    if cmp -s "$_tmp" "${INSTALL_DIR}/mtproxymax"; then
+        rm -f "$_tmp" "$_UPDATE_BADGE"
+        _NEW_SCRIPT_VERSION=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "${INSTALL_DIR}/mtproxymax" | head -n 1)
+        log_success "Script is already up to date (v${_NEW_SCRIPT_VERSION:-${VERSION}})"
+        _store_update_sha
+        # Detect stale in-memory version (file on disk is newer than running process)
+        if [ -n "$_NEW_SCRIPT_VERSION" ] && [ "$_NEW_SCRIPT_VERSION" != "$VERSION" ]; then
+            log_warn "Running v${VERSION} in memory but disk has v${_NEW_SCRIPT_VERSION} — restart required"
+            _SCRIPT_NEEDS_REEXEC=true
         fi
-    elif ensure_background_service; then
-        log_success "Background service restarted"
+        [ "${1:-}" != --check ] || return 0
+        "${INSTALL_DIR}/mtproxymax" post-update --engine </dev/null
+        return
     fi
 
-    # Always regenerate and restart Replication sync service if active
-    if [ "$_script_updated" != true ] && [ "${REPLICATION_ENABLED:-}" = "true" ]; then
-        replication_generate_sync_script
-        if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/mtproxymax-sync.service ]; then
-            log_info "Restarting replication sync service..."
-            systemctl restart mtproxymax-sync.service 2>/dev/null || true
-        elif command -v rc-service &>/dev/null && [ -f /etc/init.d/mtproxymax-sync ]; then
-            log_info "Restarting replication sync service (OpenRC)..."
-            rc-service mtproxymax-sync restart 2>/dev/null || true
+    _check_new_script "$_tmp" || { rm -f "$_tmp"; return 1; }
+    log_info "Update found: v${_NEW_SCRIPT_VERSION} (installed: v${VERSION})"
+    _version_gte "$_NEW_SCRIPT_VERSION" "$VERSION" ||
+        log_warn "The published version is older than the installed one"
+    [ "${1:-}" != --check ] || { rm -f "$_tmp"; return 0; }
+    if [ "${1:-}" != --yes ]; then
+        echo -en "  ${BOLD}Update now? [y/N]:${NC} "
+        read -r _confirm || true
+        if [ "$_confirm" != "y" ] && [ "$_confirm" != "Y" ]; then
+            log_info "Skipped"
+            rm -f "$_tmp"
+            return 0
         fi
     fi
 
-    # Telemt engine update — pull image matching the script's pinned version
-    echo ""
-    local _expected_ver="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
-    local _current_ver
-    _current_ver=$(get_telemt_version)
-    if [ "$_current_ver" = "$_expected_ver" ]; then
-        log_success "Telemt engine is up to date (v${_current_ver})"
-    elif _version_gte "$_current_ver" "$_expected_ver"; then
-        log_success "Telemt engine is up to date (v${_current_ver})"
+    _backup="${BACKUP_DIR}/mtproxymax.v${VERSION}.$(date +%s)"
+    if ! mkdir -p "$BACKUP_DIR" || ! cp "${INSTALL_DIR}/mtproxymax" "$_backup" ||
+       ! cmp -s "${INSTALL_DIR}/mtproxymax" "$_backup" ||
+       ! chmod 755 "$_tmp" || ! mv -f "$_tmp" "${INSTALL_DIR}/mtproxymax"; then
+        rm -f "$_tmp"
+        log_error "Could not replace the script (is the disk full?). The installed version was not changed."
+        return 1
+    fi
+    log_success "Script updated to v${_NEW_SCRIPT_VERSION}"
+    log_info "The previous version is in ${_backup}"
+    _SCRIPT_NEEDS_REEXEC=true
+    rm -f "$_UPDATE_BADGE"
+    _store_update_sha
+
+    # This process still runs the old code. The new script does the rest: bot and sync
+    # scripts, services and the engine version that it needs.
+    "${INSTALL_DIR}/mtproxymax" post-update --engine </dev/null
+}
+
+# Second half of an update, run by the script that is now installed
+_finish_update() {
+    if telegram_service_running || ensure_background_service; then
+        log_success "Background service is running"
     else
-        log_info "Engine update: v${_current_ver} -> v${_expected_ver}"
-        if ! build_telemt_image true; then
-            log_error "Failed to obtain telemt engine v${_expected_ver}; keeping existing proxy running"
+        log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
+    fi
+    _update_engine
+}
+
+# Is the engine another one than this script needs? A newer release than the pinned one
+# was chosen on purpose and stays. The commit counts: one release can be pinned again
+# with a later commit.
+_engine_update_due() {
+    local _now _want="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"
+    _now=$(get_telemt_version)
+    [ "$_now" != "$_want" ] || return 1
+    [ "${_now%%-*}" = "$TELEMT_MIN_VERSION" ] || ! _version_gte "$_now" "$_want"
+}
+
+# Get the engine version this script needs and move the running proxy to it. When the
+# proxy does not work with the new engine, the old one comes back.
+_update_engine() {
+    local _old _new="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}" _rc=0 _img
+    _old=$(get_telemt_version)
+    echo ""
+    if ! _engine_update_due; then
+        log_success "Telemt engine is up to date (v${_old})"
+        return 0
+    fi
+    log_info "Engine update: v${_old} -> v${_new}"
+    if ! build_telemt_image true; then
+        log_error "Failed to obtain telemt engine v${_new}; keeping existing proxy running"
+        return 1
+    fi
+    if is_proxy_running; then
+        load_secrets
+        restart_proxy_container || _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            if [ "$_rc" -eq 2 ] || ! docker image inspect "${DOCKER_IMAGE_BASE}:${_old}" >/dev/null 2>&1; then
+                log_error "The proxy has a problem with engine v${_new}. Check: mtproxymax status"
+                return 1
+            fi
+            log_warn "The proxy does not work with engine v${_new}; going back to v${_old}"
+            echo "$_old" > "${INSTALL_DIR}/.telemt_version"
+            if [ "$_rc" -eq 3 ] || restart_proxy_container; then
+                log_error "The engine was not updated. The proxy runs with v${_old}."
+            else
+                log_error "The proxy does not start with v${_old} either. Check: docker logs ${CONTAINER_NAME}"
+            fi
             return 1
         fi
-        if is_proxy_running; then
-            load_secrets
-            restart_proxy_container
-        fi
-        # Clean up old engine images (keep only the current version + latest)
-        local _old_img
-        while IFS= read -r _old_img; do
-            [ -z "$_old_img" ] && continue
-            [[ "$_old_img" == *":${_expected_ver}" ]] && continue
-            [[ "$_old_img" == *":latest" ]] && continue
-            docker rmi "$_old_img" 2>/dev/null && log_info "Removed old image: ${_old_img}"
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" || true)"
-        # Also clean registry-prefixed copies
-        while IFS= read -r _old_img; do
-            [ -z "$_old_img" ] && continue
-            [[ "$_old_img" == *":${_expected_ver}" ]] && continue
-            docker rmi "$_old_img" 2>/dev/null || true
-        done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${REGISTRY_IMAGE}:" || true)"
+        log_success "The proxy runs with engine v${_new}"
     fi
+    # Clean up old engine images (keep only the current version + latest)
+    while IFS= read -r _img; do
+        case "$_img" in "" | *":${_new}" | "${DOCKER_IMAGE_BASE}:latest") continue ;; esac
+        ! docker rmi "$_img" >/dev/null 2>&1 || log_info "Removed old image: ${_img}"
+    done <<< "$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^(${DOCKER_IMAGE_BASE}|${REGISTRY_IMAGE}):" || true)"
+    return 0
 }
 
 # ── Section 13c: Commercial Voucher & Gift Code Engine ──────
@@ -19738,6 +20031,60 @@ replication_promote() {
 
 # ── Section 15: Installation Wizard ──────────────────────────
 
+# Copy this script to its place, and make the command
+_install_program_files() {
+    local _src="${BASH_SOURCE[0]}" _dst="${INSTALL_DIR}/mtproxymax" _tmp
+    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR" && chmod 700 "$CONFIG_DIR" "$INSTALL_DIR" || return 1
+    if [ ! "$_src" -ef "$_dst" ]; then
+        [ -f "$_src" ] || {
+            log_error "The script must be a file to install it. Run: curl -fsSL ${_SCRIPT_URL} -o mtproxymax.sh && bash mtproxymax.sh install"
+            return 1
+        }
+        # Swapped in one step: the background service can be running the old one
+        _tmp=$(_mktemp "$INSTALL_DIR") && cat "$_src" > "$_tmp" && cmp -s "$_src" "$_tmp" &&
+            chmod 755 "$_tmp" && mv -f "$_tmp" "$_dst" || {
+                rm -f "$_tmp"; log_error "Could not write ${_dst} (is the disk full?)"; return 1; }
+    fi
+    chmod +x "$_dst"
+    ln -sf "$_dst" /usr/local/bin/mtproxymax
+}
+
+# Last steps of every installation: engine, autostart and background service. Returns 1,
+# with an explanation, when the proxy does not serve.
+_finish_install() {
+    local _rc=0
+    echo ""
+    draw_header "STARTING PROXY"
+    echo ""
+    if is_proxy_running; then
+        restart_proxy_container || _rc=$?
+    else
+        run_proxy_container || _rc=$?
+    fi
+
+    setup_autostart || true
+    ensure_background_service ||
+        log_warn "The background service is not running: quotas, expiry dates and traffic counting do not work"
+    [ "$_rc" -ne 0 ] || return 0
+
+    echo ""
+    if [ "$_rc" -eq 2 ]; then
+        log_warn "INSTALLED, but the proxy has not opened port ${PROXY_PORT} yet, so nobody can connect"
+        echo -e "  ${DIM}Check again in a minute:      mtproxymax status${NC}"
+    elif [ "$_rc" -eq 3 ]; then
+        log_warn "INSTALLED, but the proxy was not restarted: it keeps running as before. The message above says why."
+        echo -e "  ${DIM}When that is solved:          mtproxymax restart${NC}"
+    else
+        log_error "INSTALLATION NOT COMPLETE: the proxy does not run, so there are no links yet"
+        echo -e "  ${DIM}The message above says why. The program and your settings are in ${INSTALL_DIR}.${NC}"
+        echo -e "  ${DIM}Use another port:             mtproxymax port <number>${NC}"
+        echo -e "  ${DIM}Then start the proxy:         mtproxymax start${NC}"
+    fi
+    echo -e "  ${DIM}Show the links when it runs:  mtproxymax secret link${NC}"
+    echo ""
+    return 1
+}
+
 run_installer() {
     set +eo pipefail
     show_banner
@@ -19747,6 +20094,8 @@ run_installer() {
     echo ""
 
     check_root "$@"
+
+    local _existing=""
 
     # Check if already installed
     if [ -f "${INSTALL_DIR}/mtproxymax" ]; then
@@ -19767,6 +20116,33 @@ run_installer() {
         esac
     fi
 
+    # Users and settings can also be left from an installation that did not finish
+    if [ -f "$SETTINGS_FILE" ] || [ -f "$SECRETS_FILE" ]; then
+        local _users
+        _users=$(grep -Evc '^[[:space:]]*(#|$)' "$SECRETS_FILE" 2>/dev/null) || _users=0
+        echo ""
+        echo -e "  ${BOLD}This server already has ${_users} user(s) and saved settings.${NC}"
+        echo ""
+        echo -e "  ${DIM}[1]${NC} Keep users and settings ${DIM}(recommended, all links keep working)${NC}"
+        echo -e "  ${DIM}[2]${NC} Delete everything and set up from scratch"
+        echo -e "  ${DIM}[0]${NC} Exit"
+        case "$(read_choice "Choice" "1")" in
+            1) _existing=keep; _safety_backup reinstall keep ;;
+            2)
+                echo ""
+                echo -e "  ${RED}${BOLD}All ${_users} user(s), their keys and limits, and all settings will be deleted.${NC}"
+                echo -e "  ${RED}Every link you gave out stops working.${NC}"
+                echo -en "  ${BOLD}Type 'delete' to confirm:${NC} "
+                local _confirm=""
+                read -r _confirm
+                [ "$_confirm" = delete ] || { log_info "Cancelled. Nothing was changed."; return 0; }
+                _existing=wipe
+                _safety_backup reinstall || exit 1
+                ;;
+            *) exit 0 ;;
+        esac
+    fi
+
     draw_header "INSTALLATION"
     echo ""
 
@@ -19777,22 +20153,31 @@ run_installer() {
     install_docker || exit 1
     wait_for_docker || exit 1
 
+    if [ "$_existing" = keep ]; then
+        load_settings && load_secrets || exit 1
+        _install_program_files || exit 1
+        _finish_install || exit 1
+        show_install_summary
+        _installer_open_menu
+        return
+    fi
+
     echo ""
     draw_header "PROXY CONFIGURATION"
     echo ""
 
     # Port
     echo -e "  ${BOLD}Proxy port${NC} ${DIM}(default: 443)${NC}"
-    echo -en "  ${DIM}Enter port [443]:${NC} "
-    local port_input
-    read -r port_input
-    if [ -n "$port_input" ]; then
-        if validate_port "$port_input"; then
-            PROXY_PORT="$port_input"
-        else
-            log_warn "Invalid port, using default (443)"
-        fi
-    fi
+    local port_input _eof=false
+    while :; do
+        echo -en "  ${DIM}Enter port [443]:${NC} "
+        read -r port_input || _eof=true
+        port_input="${port_input:-443}"
+        _check_proxy_port "$port_input" && break
+        [ "$_eof" = false ] || { log_error "Installation stopped: no free port was given"; exit 1; }
+        echo -e "  ${DIM}Choose another port, or stop that program and enter the port again.${NC}"
+    done
+    PROXY_PORT="$port_input"
 
     # Custom IP
     echo ""
@@ -19938,6 +20323,11 @@ run_installer() {
     SECRETS_AD_TAGS=("")
 
     # Save everything
+    if [ "$_existing" = wipe ]; then
+        # The engine first: without it the old installation is better than none
+        build_telemt_image || { log_error "Installation stopped. Nothing was deleted."; exit 1; }
+        _wipe_installation
+    fi
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR"
     chmod 700 "$CONFIG_DIR" "$INSTALL_DIR"
     save_settings --replace && save_secrets --replace || {
@@ -19945,34 +20335,8 @@ run_installer() {
         exit 1
     }
 
-    # Copy script to install dir (guard against overwriting itself)
-    local script_source="${BASH_SOURCE[0]}"
-    if [ -f "$script_source" ]; then
-        local _src_real _dst_real
-        _src_real=$(readlink -f "$script_source" 2>/dev/null || echo "$script_source")
-        _dst_real=$(readlink -f "${INSTALL_DIR}/mtproxymax" 2>/dev/null || echo "${INSTALL_DIR}/mtproxymax")
-        if [ "$_src_real" != "$_dst_real" ]; then
-            cp "$script_source" "${INSTALL_DIR}/mtproxymax"
-        fi
-        chmod +x "${INSTALL_DIR}/mtproxymax"
-    fi
-
-    # Create symlink
-    ln -sf "${INSTALL_DIR}/mtproxymax" /usr/local/bin/mtproxymax
-
-    # Start proxy
-    echo ""
-    draw_header "STARTING PROXY"
-    echo ""
-    run_proxy_container || {
-        log_error "Failed to start proxy"
-        echo -e "  ${DIM}Check: docker logs mtproxymax${NC}"
-    }
-
-    # Setup autostart
-    setup_autostart || true
-    ensure_background_service ||
-        log_warn "The background service is not running: quotas, expiry dates and traffic counting do not work"
+    _install_program_files || exit 1
+    _finish_install || exit 1
 
     # Telegram setup offer
     echo ""
@@ -19986,8 +20350,11 @@ run_installer() {
 
     # Summary
     show_install_summary
+    _installer_open_menu
+}
 
-    # Transition to main menu
+# Transition to main menu
+_installer_open_menu() {
     echo ""
     echo -en "  ${DIM}Press any key to open the management menu...${NC}"
     read -rsn1 || true
@@ -20032,7 +20399,8 @@ ExecStart=/usr/local/bin/mtproxymax start
 ExecStop=/usr/local/bin/mtproxymax stop
 
 [Install]
-WantedBy=multi-user.target
+# docker.service as well: stopping Docker stops this unit, starting Docker has to bring it back
+WantedBy=multi-user.target docker.service
 AUTOSTART_EOF
 
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -20164,6 +20532,70 @@ show_install_summary() {
 
 # ── Section 16: Uninstall ───────────────────────────────────
 
+# Names of the primary container and of the extra instances, running or not
+_proxy_containers() {
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}(-[0-9]+)?$" || true
+}
+
+_remove_containers() {
+    local _cname
+    while IFS= read -r _cname; do
+        [ -z "$_cname" ] && continue
+        docker stop "$_cname" >/dev/null 2>&1 || true
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+    done <<< "$(_proxy_containers)"
+}
+
+# Kernel tuning features: the setting that is true while one is on, and its command
+_HOST_TUNING=(TCP_BOOST_ENABLED:run_tcp_boost BBR_ECN_ENABLED:run_bbr TCP_CLEAN_ENABLED:run_tcp_clean
+    SOCKET_BOOST_ENABLED:run_socket_boost TCP_FASTPATH_ENABLED:run_tcp_fastpath
+    RAM_TUNE_ENABLED:run_ram_tune CPU_TUNE_ENABLED:run_cpu_tune)
+
+# Run "on" or "off" ($1) for every tuning feature that the settings say is on
+_host_tuning() {
+    local _entry _flag
+    for _entry in "${_HOST_TUNING[@]}"; do
+        _flag="${_entry%%:*}"
+        [ "${!_flag:-false}" = true ] || continue
+        ("${_entry#*:}" "$1") >/dev/null 2>&1 || true
+    done
+}
+
+# Take away everything outside INSTALL_DIR that changes how this server treats traffic
+_remove_host_state() {
+    # First the features that remember what the server had before
+    _host_tuning off
+    [ ! -f /etc/fail2ban/jail.d/mtproxymax-ssh.conf ] || (run_ssh_shield off) >/dev/null 2>&1 || true
+    # Switching one firewall feature off can apply the others again, so the full clean-up
+    # comes after it
+    (scanner_shield_off) >/dev/null 2>&1 || true
+    geoblock_remove_all
+    traffic_tracking_teardown
+    speed_limit_clear >/dev/null 2>&1 || true
+    _firewall_remove_all 2>/dev/null || true
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet mtproxymax_scanners 2>/dev/null || true
+        nft delete table inet mtproxymax_geo 2>/dev/null || true
+    fi
+    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* /etc/mtproxymax/cpu-tune.sh 2>/dev/null || true
+    rmdir /etc/mtproxymax 2>/dev/null || true
+}
+
+# A reinstall from scratch: remove users, settings and everything they caused. Backups,
+# saved profiles and snapshots stay.
+_wipe_installation() {
+    log_info "Removing the old users and settings..."
+    telegram_stop_service
+    remove_replication_service >/dev/null 2>&1 || true
+    portal_stop >/dev/null 2>&1 || true
+    webui_stop >/dev/null 2>&1 || true
+    _remove_containers
+    # In a subshell: this process holds the new settings already
+    (load_settings; _remove_host_state)
+    rm -f "${MIGRATION_FILES[@]}" "$REPLICATION_FILE" "$MAINTENANCE_FILE" "$CONNECTION_LOG"
+    rm -rf "$CONFIG_DIR" "$STATS_DIR"
+}
+
 uninstall() {
     clear_screen
     echo ""
@@ -20188,11 +20620,18 @@ uninstall() {
     local export_choice
     read -r export_choice
     if [ "$export_choice" = "y" ] || [ "$export_choice" = "Y" ]; then
-        local export_file="${HOME}/mtproxymax-secrets-backup.txt"
-        cp "$SECRETS_FILE" "$export_file" 2>/dev/null
-        chmod 600 "$export_file" 2>/dev/null
-        log_success "Secrets exported to ${export_file}"
+        local export_file="${HOME:-/root}/mtproxymax-secrets-backup.txt"
+        if (umask 077; cat "$SECRETS_FILE" > "$export_file") 2>/dev/null &&
+           cmp -s "$SECRETS_FILE" "$export_file" && chmod 600 "$export_file"; then
+            log_success "Secrets exported to ${export_file}"
+        else
+            log_error "Could not export the secrets to ${export_file}. Nothing was removed."
+            return 1
+        fi
     fi
+
+    # From here on every step is tried, also when an earlier one finds nothing to remove
+    set +eo pipefail
 
     echo ""
     log_info "Removing services..."
@@ -20203,39 +20642,30 @@ uninstall() {
     webui_stop 2>/dev/null || true
 
     log_info "Removing geo-blocking, firewall, and kernel rules..."
-    geoblock_remove_all
-    rm -f /etc/sysctl.d/99-mtproxymax-*.conf /etc/cron.d/mtproxymax* 2>/dev/null || true
-
-    log_info "Removing traffic tracking..."
-    traffic_tracking_teardown
-
-    log_info "Removing QoS bandwidth shaping and scanner shields..."
-    speed_limit_clear 2>/dev/null || true
-    scanner_shield_off 2>/dev/null || true
-    syn_shield_off 2>/dev/null || true
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet mtproxymax_scanners 2>/dev/null || true
-        nft delete table inet mtproxymax_geo 2>/dev/null || true
-    fi
+    _remove_host_state
 
     log_info "Removing containers..."
-    local _cname
-    while IFS= read -r _cname; do
-        [ -z "$_cname" ] && continue
-        docker stop "$_cname" 2>/dev/null || true
-        docker rm -f "$_cname" 2>/dev/null || true
-    done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^${CONTAINER_NAME}(-[0-9]+)?$" || true)
+    _remove_containers
 
     log_info "Removing Docker image..."
-    docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep "^${DOCKER_IMAGE_BASE}:" | xargs -r docker rmi 2>/dev/null || true
+    docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^(${DOCKER_IMAGE_BASE}|${REGISTRY_IMAGE}):" | xargs -r docker rmi 2>/dev/null || true
     # Clean up dangling build cache from Rust compilation
     docker builder prune -f 2>/dev/null || true
 
     log_info "Removing files..."
     [ -n "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ] && rm -rf "$INSTALL_DIR"
-    rm -f /usr/local/bin/mtproxymax /var/log/mtproxymax*.log 2>/dev/null || true
+    rm -f /usr/local/bin/mtproxymax /etc/bash_completion.d/mtproxymax /var/log/mtproxymax*.log /var/log/mtproxymax*.err 2>/dev/null || true
+    rm -f "$_UPDATE_BADGE" /tmp/.mtproxymax_stopped /tmp/.mtproxymax_update.lock 2>/dev/null || true
 
     echo ""
+    if command -v docker >/dev/null 2>&1 && ! docker ps >/dev/null 2>&1; then
+        log_error "Docker does not answer, so the container '${CONTAINER_NAME}' and its image may still be there"
+        return 1
+    fi
+    if [ -e "$INSTALL_DIR" ] || [ -n "$(_proxy_containers)" ]; then
+        log_error "Not everything could be removed. Look at ${INSTALL_DIR} and 'docker ps -a'."
+        return 1
+    fi
     log_success "MTProxyMax has been fully uninstalled"
     echo ""
 }
@@ -20405,13 +20835,7 @@ instance_remove() {
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
     save_instances || return 1
-    # Delete firewall rules for the removed instance port explicitly before reapplying active ports
-    if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
-        iptables -D INPUT -p tcp --dport "$port" -m connlimit --connlimit-above 50 -j DROP -m comment --comment "mtproxymax_shield" 2>/dev/null || true
-        if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
-            iptables -t mangle -D POSTROUTING -p tcp --sport "$port" --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300 -m comment --comment "mtproxymax_mss" 2>/dev/null || true
-        fi
-    fi
+    # Also removes the shield and MSS rules of the port that is gone
     apply_firewall_rules 2>/dev/null || true
 
     log_success "Instance on port ${port} removed"
@@ -20483,7 +20907,9 @@ create_backup() (
 
 restore_backup() {
     local backup_file="$1"
-    [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file>"; return 1; }
+    local _force=false _mf
+    [ "${2:-}" != "--force" ] || _force=true
+    [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file> [--force]"; return 1; }
     [ ! -f "$backup_file" ] && { log_error "File not found: ${backup_file}"; return 1; }
 
     # Validate backup paths and required metadata
@@ -20513,10 +20939,6 @@ restore_backup() {
     _restore_archived_web "$backup_file" restore || web_rc=$?
     [ "$web_rc" -eq 2 ] || return "$web_rc"
 
-    # Create backup of current state first
-    log_info "Backing up current state..."
-    create_backup &>/dev/null || true
-
     # Extract safely into staging directory first
     local rtmp; rtmp=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
     chmod 700 "$rtmp"
@@ -20531,13 +20953,22 @@ restore_backup() {
         return 1
     fi
 
-    cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null || cp -r "${rtmp}/"* "$INSTALL_DIR/" 2>/dev/null || true
+    if ! _safety_backup restore "$_force" || ! _install_state_files "$rtmp"; then
+        rm -rf "$rtmp"
+        return 1
+    fi
+    for _mf in "${MIGRATION_FILES[@]}"; do rm -f "${rtmp}/${_mf##*/}"; done
+    rm -f "${rtmp}/MANAGED_FILES" "${rtmp}/MIGRATE_VERSION"
+    if ! cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null && ! cp -r "${rtmp}/." "$INSTALL_DIR/"; then
+        rm -rf "$rtmp"
+        log_error "Users and settings are restored, but some other files (statistics, certificates) are not"
+        return 1
+    fi
     rm -rf "$rtmp"
-    local mf
-    for mf in "${MIGRATION_FILES[@]}"; do
-        [ -f "$mf" ] && chmod 600 "$mf" 2>/dev/null || true
-    done
     [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
+    # A restart adds the restored bans, but does not know which ones are gone
+    _ipt_delete_by_comment 'mtproxymax-ban' || true
+    bans_reapply || true
 
     log_success "Backup restored from: ${backup_file}"
     log_info "Run 'mtproxymax restart' to apply changes"
@@ -20653,7 +21084,7 @@ show_cli_help() {
     echo -e "    ${GREEN}unban${NC} <ip|cidr>         Remove ban"
     echo -e "    ${GREEN}bans${NC}                    List banned IPs"
     echo -e "    ${GREEN}migrate export${NC} [file]   Export all state to a tarball"
-    echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball"
+    echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball (backs up first)"
     echo -e "    ${GREEN}changelog${NC}               Show release notes since installed version"
     echo -e "    ${GREEN}backup --encrypt${NC}        Create AES-256 encrypted backup"
     echo -e "    ${GREEN}backup autoclean${NC} [days] Delete backups older than N days (default: BACKUP_RETENTION_DAYS)"
@@ -20778,8 +21209,8 @@ show_cli_help() {
     echo -e "    ${GREEN}honeypot${NC} [on|off|status]  Enable active probe decoy redirection & protection"
     echo -e "    ${GREEN}leak-scan${NC} [thresh]        Detect multi-IP subscription sharing anomalies"
     echo -e "    ${GREEN}cert-check${NC} [domain]       Inspect cover domain SSL/TLS certificate health"
-    echo -e "    ${GREEN}clone-link${NC}                Export one-line Base64 server replication bundle"
-    echo -e "    ${GREEN}bootstrap${NC} <base64>        Deploy cloned config bundle on a fresh node"
+    echo -e "    ${GREEN}clone-link${NC} [--with-passwords] One line that installs a new server with these settings"
+    echo -e "    ${GREEN}bootstrap${NC} <base64>        Take over the settings of a clone-link line"
     echo -e "    ${GREEN}heal${NC}                      Run emergency RAM & dead socket cleanup immediately"
     echo -e "    ${GREEN}auto-heal${NC} [on|off|status] Enable background automated RAM/socket self-healer"
     echo -e "    ${GREEN}tcp-fastpath${NC} [on|off]     TCP window scaling, SACK & path MTU probing optimizer"
@@ -20815,7 +21246,7 @@ show_cli_help() {
     echo -e "  ${BOLD}System:${NC}"
     echo -e "    ${GREEN}install${NC}                 Run installation wizard"
     echo -e "    ${GREEN}menu${NC}                    Open interactive menu"
-    echo -e "    ${GREEN}update${NC}                  Check for updates"
+    echo -e "    ${GREEN}update${NC} [--yes|--check]  Update script and engine (--yes: without asking)"
     echo -e "    ${GREEN}uninstall${NC}               Remove MTProxyMax"
     echo -e "    ${GREEN}version${NC}                 Show version"
     echo -e "    ${GREEN}help${NC}                    Show this help"
@@ -21082,6 +21513,9 @@ show_status() {
     if [ "$state" != stopped ] && _engine_restart_pending; then
         echo -e "  ${YELLOW}Some engine settings wait for a restart:${NC} mtproxymax restart"
     fi
+    if _engine_update_due; then
+        echo -e "  ${YELLOW}Engine update to v${TELEMT_MIN_VERSION}-${TELEMT_COMMIT} is waiting:${NC} mtproxymax update"
+    fi
     echo ""
 }
 
@@ -21093,7 +21527,8 @@ cli_main() {
         # No args = menu or installer (disable errexit for interactive TUI)
         "")
             set +eo pipefail
-            if [ -f "$SETTINGS_FILE" ]; then
+            # Settings alone are not an installation yet (interrupted, or an old bootstrap)
+            if [ -f "$SETTINGS_FILE" ] && [ -f "${INSTALL_DIR}/mtproxymax" ]; then
                 load_settings
                 load_secrets
                 check_update_sha_bg   # non-blocking background SHA check
@@ -21650,7 +22085,7 @@ cli_main() {
             load_secrets
             case "${1:-}" in
                 export) migrate_export "$2" ;;
-                import) migrate_import "$2" ;;
+                import) migrate_import "$2" "$3" ;;
                 *) log_error "Usage: mtproxymax migrate export [file] | import <file>"; return 1 ;;
             esac
             ;;
@@ -21659,7 +22094,13 @@ cli_main() {
             show_changelog
             ;;
 
-        post-update) ;; # main has run _post_update_migrate
+        post-update)
+            # Internal, called by self_update. main has run _post_update_migrate.
+            [ "${1:-}" = --engine ] || return 0
+            check_root
+            load_settings
+            _finish_update
+            ;;
 
         sweep)
             # Internal periodic maintenance tasks — called by bot loop and/or cron
@@ -22041,11 +22482,11 @@ cli_main() {
             ;;
 
         clone-link)
-            run_clone_link
+            run_clone_link "$@"
             ;;
 
         bootstrap)
-            run_bootstrap "$1"
+            run_bootstrap "$@"
             ;;
 
         heal)
@@ -22374,7 +22815,7 @@ cli_main() {
             shift 2>/dev/null || true
             case "$subcmd" in
                 save)   check_root; profile_save "$1" ;;
-                load)   check_root; profile_load "$1" ;;
+                load)   check_root; profile_load "$1" "$2" ;;
                 list)   profile_list ;;
                 delete) check_root; profile_delete "$1" ;;
                 *)      log_error "Usage: mtproxymax profile save|load|list|delete <name>"; return 1 ;;
@@ -22437,7 +22878,7 @@ cli_main() {
             load_secrets
             case "${1:-}" in
                 --encrypt|encrypt) backup_create_encrypted ;;
-                restore-encrypted) backup_restore_encrypted "$2" ;;
+                restore-encrypted) backup_restore_encrypted "$2" "$3" ;;
                 autoclean)         backup_autoclean "${2:-${BACKUP_RETENTION_DAYS:-30}}" ;;
                 send-tg)           run_backup_send_tg "$2" ;;
                 *) create_backup ;;
@@ -22448,9 +22889,9 @@ cli_main() {
             check_root
             load_settings
             if [ "${1:-}" = "--encrypted" ] && [ -n "${2:-}" ]; then
-                backup_restore_encrypted "$2"
+                backup_restore_encrypted "$2" "$3"
             else
-                restore_backup "$1"
+                restore_backup "$1" "$2"
             fi
             ;;
 
@@ -22665,7 +23106,7 @@ cli_main() {
         update)
             check_root
             load_settings
-            self_update
+            self_update "$@"
             ;;
 
         rebuild)
@@ -25256,7 +25697,7 @@ show_settings_menu() {
         echo -e "  ${BOLD}Memory:${NC}      ${PROXY_MEMORY:-unlimited}"
         echo -e "  ${BOLD}Masking:${NC}     ${MASKING_ENABLED}$([ "$MASKING_ENABLED" = "true" ] && echo " → ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}")"
         echo -e "  ${BOLD}Ad-tag:${NC}      ${AD_TAG:-${DIM}not set${NC}}"
-        echo -e "  ${BOLD}Auto-update:${NC} ${AUTO_UPDATE_ENABLED}"
+        echo -e "  ${BOLD}Update notice:${NC} $([ "$AUTO_UPDATE_ENABLED" = "true" ] && echo "on" || echo "off") ${DIM}(updates are installed only by 'mtproxymax update')${NC}"
         echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})")"
         echo -e "  ${BOLD}Engine:${NC}      telemt v$(get_telemt_version)"
         echo ""
@@ -25268,7 +25709,7 @@ show_settings_menu() {
         echo -e "  ${DIM}[m]${NC} Set mask backend (host:port for non-proxy traffic)"
         echo -e "  ${DIM}[b]${NC} Set mask relay byte cap"
         echo -e "  ${DIM}[6]${NC} Set ad-tag"
-        echo -e "  ${DIM}[7]${NC} Toggle auto-update"
+        echo -e "  ${DIM}[7]${NC} Toggle update notice in the menu"
         echo -e "  ${DIM}[8]${NC} Toggle PROXY protocol"
         echo -e "  ${DIM}[9]${NC} Engine Management"
         echo -e "  ${DIM}[v]${NC} View engine config"
@@ -25441,13 +25882,12 @@ show_settings_menu() {
             7)
                 local _new_auto_update
                 [ "$AUTO_UPDATE_ENABLED" = "true" ] && _new_auto_update="false" || _new_auto_update="true"
-                if ! confirm_settings_change "auto-update=${_new_auto_update}"; then
+                if ! confirm_settings_change "update notice=${_new_auto_update}"; then
                     press_any_key
                     continue
                 fi
                 AUTO_UPDATE_ENABLED="$_new_auto_update"
-                save_settings
-                log_success "Auto-update: ${AUTO_UPDATE_ENABLED}"
+                save_settings && log_success "Update notice: ${AUTO_UPDATE_ENABLED}"
                 press_any_key
                 ;;
             8)
@@ -25693,7 +26133,7 @@ show_engine_menu() {
         local _current; _current=$(get_telemt_version)
         if [ "$_current" = "$_expected" ]; then
             echo -e "  ${GREEN}${SYM_OK} Engine is up to date${NC}"
-        elif _version_gte "$_current" "$_expected"; then
+        elif ! _engine_update_due; then
             echo -e "  ${GREEN}${SYM_OK} Engine is up to date (ahead of pinned)${NC}"
         else
             echo -e "  ${YELLOW}Update available: v${_current} -> v${_expected}${NC}"
@@ -26036,29 +26476,28 @@ show_info_geoblock() {
 
 show_info_autoupdate() {
     clear_screen
-    draw_header "AUTO-UPDATE"
+    draw_header "UPDATES"
     echo ""
-    echo -e "  ${BOLD}How Auto-Update works:${NC}"
-    echo -e "  MTProxyMax checks GitHub for new releases and can update"
-    echo -e "  itself with a single command."
+    echo -e "  ${BOLD}How updates work:${NC}"
+    echo -e "  The menu shows a notice when there is something new on GitHub."
+    echo -e "  Nothing is installed by itself: you start the update."
     echo ""
     echo -e "  ${BOLD}Update process:${NC}"
-    echo -e "  1. Query GitHub API for the latest release version"
-    echo -e "  2. Compare with your installed version"
-    echo -e "  3. If newer, prompt for confirmation"
+    echo -e "  1. Download the current version from GitHub"
+    echo -e "  2. Check that it is complete and runs on this server"
+    echo -e "  3. If it differs from the installed one, ask for confirmation"
     echo -e "  4. Backup current script to ${DIM}/opt/mtproxymax/backups/${NC}"
-    echo -e "  5. Download and validate new version"
-    echo -e "  6. Atomic replace (mv, not copy)"
-    echo -e "  7. Regenerate Telegram service if active"
+    echo -e "  5. Atomic replace (mv, not copy)"
+    echo -e "  6. Renew the background service and the Telegram bot"
+    echo -e "  7. Move the proxy to the engine version it needs, or back if that fails"
     echo ""
     echo -e "  ${BOLD}Commands:${NC}"
-    echo -e "  ${GREEN}mtproxymax update${NC}   Check and apply updates"
+    echo -e "  ${GREEN}mtproxymax update${NC}   Check and apply updates (--yes: without asking)"
     echo ""
     echo -e "  ${BOLD}Safety:${NC}"
     echo -e "  ${GREEN}${SYM_CHECK}${NC} Always backs up before updating"
-    echo -e "  ${GREEN}${SYM_CHECK}${NC} Validates downloaded script (checks #!/bin/bash header)"
+    echo -e "  ${GREEN}${SYM_CHECK}${NC} Refuses an incomplete or broken download"
     echo -e "  ${GREEN}${SYM_CHECK}${NC} Rollback possible from ${DIM}backups/${NC} directory"
-    echo -e "  ${GREEN}${SYM_CHECK}${NC} Telegram notification when update is available"
     echo ""
     press_any_key
 }
@@ -26303,7 +26742,7 @@ show_info_menu() {
         echo -e "  ${BRIGHT_CYAN}[5]${NC}  Telegram Bot Integration"
         echo -e "  ${BRIGHT_CYAN}[6]${NC}  QR Code Sharing"
         echo -e "  ${BRIGHT_CYAN}[7]${NC}  Geo-Blocking"
-        echo -e "  ${BRIGHT_CYAN}[8]${NC}  Auto-Update"
+        echo -e "  ${BRIGHT_CYAN}[8]${NC}  Updates"
         echo -e "  ${BRIGHT_CYAN}[9]${NC}  Health Monitoring"
         echo ""
         echo -e "  ${BRIGHT_CYAN}[a]${NC}  Per-User Limits"
@@ -26533,7 +26972,7 @@ show_about() {
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Proxy chaining (SOCKS5/SOCKS4 upstream routing)" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Per-user connection, IP, bandwidth & expiry limits" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Per-user traffic analytics (Prometheus)" "$w"
-        draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Auto-update with backup & rollback" "$w"
+        draw_box_line "  ${GREEN}${SYM_CHECK}${NC} One-command update with backup & rollback" "$w"
         draw_box_line "  ${GREEN}${SYM_CHECK}${NC} Health monitoring & auto-recovery" "$w"
         draw_box_empty "$w"
         draw_box_sep "$w"
@@ -26871,6 +27310,10 @@ _post_update_migrate() {
     (
         load_settings || exit 1
         [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
+        # Units of old versions did not come back after Docker was stopped and started
+        if systemctl is-enabled --quiet mtproxymax.service; then
+            systemctl add-wants docker.service mtproxymax.service || true
+        fi
         # Full disk: try again at the next command
         telegram_generate_service_script || exit 1
         # First, so that a restart which stops this process cannot repeat itself
@@ -26892,3 +27335,6 @@ main() {
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]] && [ "${MTPROXYMAX_SOURCE_ONLY:-false}" != "true" ]; then
     main "$@"
 fi
+
+# self_update accepts a file only with this last line. Nothing may follow it.
+# END OF MTPROXYMAX
