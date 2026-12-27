@@ -1140,7 +1140,8 @@ _normalise_settings() {
     case "${CLIENT_MSS:-}" in tspu) ;; *) CLIENT_MSS="" ;; esac
     [[ "$GEOBLOCK_MODE" == "whitelist" ]] || GEOBLOCK_MODE="blacklist"
     [[ "$UNKNOWN_SNI_ACTION" == "drop" ]] || UNKNOWN_SNI_ACTION="mask"
-    [[ "$TELEGRAM_INTERVAL" =~ ^[0-9]+$ ]] || TELEGRAM_INTERVAL=6
+    _valid_uint_limit "$TELEGRAM_INTERVAL" 100000 && [ "$_VALID_VALUE" != 0 ] || _VALID_VALUE=6
+    TELEGRAM_INTERVAL="$_VALID_VALUE"
     [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
 
     # Replication validation
@@ -14427,44 +14428,46 @@ telegram_send_photo_file() {
 }
 
 
+# Find the chat in which the one-time code of the wizard was written. Only its owner knows
+# the code, so a stranger who writes to the bot at the same moment is never taken.
+# Sets TELEGRAM_CHAT_ID and _TG_FOUND_WHO (name, @username or group title).
+_TG_FOUND_WHO=""
 telegram_get_chat_id() {
-    local token="${TELEGRAM_BOT_TOKEN}"
-    [ -z "$token" ] && return 1
+    local token="${TELEGRAM_BOT_TOKEN}" code="${1:-}"
+    [ -n "$token" ] && [ -n "$code" ] || return 1
 
     # Security: use curl config file to avoid token in process list
     local _cfg
     _cfg=$(_mktemp) || return 1
-    printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$token" > "$_cfg"
-    local response
+    printf 'url = "https://api.telegram.org/bot%s/getUpdates?offset=-100&timeout=3"\n' "$token" > "$_cfg"
+    local response found chat_id name user
     response=$(curl -s --max-time 10 -K "$_cfg" 2>/dev/null) || true
     rm -f "$_cfg"
 
-    local chat_id
-    # Try Python first
-    if command -v python3 &>/dev/null; then
-        chat_id=$(echo "$response" | python3 -c "
-import json,sys
-try:
-    data=json.load(sys.stdin)
-    for r in reversed(data.get('result',[])):
-        msg=r.get('message',r.get('my_chat_member',{}))
-        if 'chat' in msg:
-            print(msg['chat']['id'])
-            break
-except: pass
-" 2>/dev/null)
-    fi
-
-    # Fallback: grep
-    if [ -z "$chat_id" ]; then
-        chat_id=$(echo "$response" | grep -oE '"chat"\s*:\s*\{[^}]*"id"\s*:\s*(-?[0-9]+)' | head -1 | grep -oE -- '-?[0-9]+$')
-    fi
-
-    if [ -n "$chat_id" ]; then
-        TELEGRAM_CHAT_ID="$chat_id"
-        return 0
-    fi
-    return 1
+    # Quotes inside a JSON text are escaped, so a name cannot imitate a field
+    found=$(printf '%s' "$response" | tr -d '\r\n' | awk -v code="$code" '
+        function field(s, k,   p) {
+            if (!match(s, "\"" k "\" *: *")) return ""
+            s = substr(s, RSTART + RLENGTH)
+            if (substr(s, 1, 1) == "\"") { s = substr(s, 2); p = 1
+                while (p <= length(s) && substr(s, p, 1) != "\"") p += (substr(s, p, 1) == "\\") ? 2 : 1
+                return substr(s, 1, p - 1) }
+            match(s, /^-?[0-9]*/); return substr(s, 1, RLENGTH)
+        }
+        { n = split($0, u, "\"update_id\"")
+          for (i = n; i > 1; i--) {
+              if (!index(tolower(u[i]), tolower(code)) || !match(u[i], /"chat" *: *\{/)) continue
+              c = substr(u[i], RSTART)
+              name = field(c, "title"); if (name == "") name = field(c, "first_name")
+              print field(c, "id") "|" field(c, "username") "|" name
+              exit
+          } }')
+    IFS='|' read -r chat_id user name <<< "$found"
+    [[ "$chat_id" =~ ^-?[0-9]+$ ]] || return 1
+    TELEGRAM_CHAT_ID="$chat_id"
+    # \uXXXX is decoded by printf; emoji (two halves) are left out
+    name=$(printf '%b' "$(printf '%s' "$name" | sed 's/\\u[dD][89a-fA-F][0-9a-fA-F][0-9a-fA-F]//g')" 2>/dev/null | tr -d '[:cntrl:]')
+    _TG_FOUND_WHO="${name}${user:+ (@${user})}"
 }
 
 telegram_test_message() {
@@ -14556,19 +14559,43 @@ telegram_setup_wizard() {
     bot_name=$(echo "$response" | grep -oE '"username"\s*:\s*"[^"]*"' | head -1 | cut -d'"' -f4)
     log_success "Bot found: @${bot_name}"
 
+    # Another bot counts its messages from another number
+    [ "$token" = "${TELEGRAM_BOT_TOKEN:-}" ] || rm -f "${STATS_DIR}/tg_offset"
     TELEGRAM_BOT_TOKEN="$token"
 
-    echo ""
-    echo -e "  ${BOLD}Step 2: Get your Chat ID${NC}"
-    echo -e "  ${DIM}Send /start to your bot (@${bot_name}) in Telegram, then press Enter here.${NC}"
-    echo ""
-    echo -en "  ${DIM}Press Enter when you've sent /start...${NC}"
-    read -r
+    # While this mark is fresh, a running bot leaves the messages to the wizard. The first
+    # request ends the one that the bot has open.
+    local _code _try _found=false _mark="${STATS_DIR}/.tg_setup"
+    _code="MTP$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
+    mkdir -p "$STATS_DIR"
+    date +%s > "$_mark"
+    telegram_get_chat_id "$_code" || true
 
-    sleep 2
+    echo ""
+    echo -e "  ${BOLD}Step 2: Connect your chat${NC}"
+    echo -e "  ${DIM}Open this link and tap Start:${NC}  https://t.me/${bot_name}?start=${_code}"
+    echo -e "  ${DIM}Or send this message to @${bot_name}:${NC}  /start ${_code}"
+    echo -e "  ${DIM}To use a group, add the bot to it and send there:${NC}  /start@${bot_name} ${_code}"
+    echo -e "  ${DIM}The code makes sure that nobody else becomes the administrator.${NC}"
+    echo ""
+    echo -en "  ${DIM}Press Enter when you've sent it...${NC}"
+    read -r || true
 
-    if telegram_get_chat_id; then
-        log_success "Chat ID detected: ${TELEGRAM_CHAT_ID}"
+    for _try in 1 2 3 4; do
+        date +%s > "$_mark"
+        if telegram_get_chat_id "$_code"; then _found=true; break; fi
+        sleep 1
+    done
+    rm -f "$_mark"
+
+    if [ "$_found" = true ]; then
+        log_success "Chat found: ${_TG_FOUND_WHO:-without a name}, ID ${TELEGRAM_CHAT_ID}"
+        if [[ "$TELEGRAM_CHAT_ID" == -* ]]; then
+            log_warn "This is a group. Its administrators get full control of the proxy, and every member can read the links and keys that the bot sends there."
+            echo -en "  ${BOLD}Use this group? [y/N]:${NC} "
+            local _yes=""; read -r _yes || true
+            case "$_yes" in y|Y|yes) ;; *) load_settings; log_info "Nothing was changed"; return 1 ;; esac
+        fi
     else
         echo ""
         echo -e "  ${YELLOW}Could not auto-detect Chat ID.${NC}"
@@ -14578,9 +14605,12 @@ telegram_setup_wizard() {
         if [[ "$manual_id" =~ ^-?[0-9]+$ ]]; then
             TELEGRAM_CHAT_ID="$manual_id"
         else
+            load_settings
             log_error "Invalid Chat ID"
             return 1
         fi
+        [[ "$TELEGRAM_CHAT_ID" != -* ]] || \
+            log_warn "This is a group. Its administrators get full control of the proxy, and every member can read the links and keys that the bot sends there."
     fi
 
     echo ""
@@ -14588,7 +14618,11 @@ telegram_setup_wizard() {
     echo -en "  ${DIM}Send status reports every N hours [6]:${NC} "
     local interval
     read -r interval
-    [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -gt 0 ] && TELEGRAM_INTERVAL="$interval"
+    if _valid_uint_limit "$interval" 168 && [ "$_VALID_VALUE" != 0 ]; then
+        TELEGRAM_INTERVAL="$_VALID_VALUE"
+    elif [ -n "$interval" ]; then
+        log_warn "The interval must be 1-168 hours. Keeping ${TELEGRAM_INTERVAL}."
+    fi
 
     echo ""
     echo -e "  ${BOLD}Step 4: Server label${NC}"
@@ -14605,7 +14639,7 @@ telegram_setup_wizard() {
 
     TELEGRAM_ENABLED="true"
     TELEGRAM_ALERTS_ENABLED="true"
-    save_settings
+    save_settings || return 1
 
     echo ""
     log_success "Telegram bot configured!"
@@ -14614,7 +14648,7 @@ telegram_setup_wizard() {
     telegram_sync_commands &>/dev/null &
 
     # Send test message
-    telegram_test_message
+    telegram_test_message || true
 
     # Send proxy links
     telegram_notify_proxy_started &>/dev/null &
@@ -22583,10 +22617,10 @@ cli_main() {
                         echo -e "  ${DIM}Usage: mtproxymax telegram interval <hours>${NC}"
                         return 0
                     fi
-                    if [[ "$_ival" =~ ^[0-9]+$ ]] && [ "$_ival" -ge 1 ] && [ "$_ival" -le 168 ]; then
-                        TELEGRAM_INTERVAL="$_ival"
-                        save_settings
-                        log_success "Report interval set to every ${_ival}h"
+                    if _valid_uint_limit "$_ival" 168 && [ "$_VALID_VALUE" != 0 ]; then
+                        TELEGRAM_INTERVAL="$_VALID_VALUE"
+                        save_settings || return 1
+                        log_success "Report interval set to every ${TELEGRAM_INTERVAL}h"
                     else
                         log_error "Invalid interval — must be 1-168 hours"
                         return 1
@@ -25248,10 +25282,9 @@ show_telegram_menu() {
             7)
                 echo -en "  ${BOLD}Report interval in hours [${TELEGRAM_INTERVAL}]:${NC} "
                 local new_interval; read -r new_interval
-                if [[ "$new_interval" =~ ^[0-9]+$ ]] && [ "$new_interval" -ge 1 ] && [ "$new_interval" -le 168 ]; then
-                    TELEGRAM_INTERVAL="$new_interval"
-                    save_settings
-                    log_success "Report interval set to every ${new_interval}h"
+                if _valid_uint_limit "$new_interval" 168 && [ "$_VALID_VALUE" != 0 ]; then
+                    TELEGRAM_INTERVAL="$_VALID_VALUE"
+                    save_settings && log_success "Report interval set to every ${TELEGRAM_INTERVAL}h" || true
                 elif [ -z "$new_interval" ]; then
                     log_info "Keeping current interval: ${TELEGRAM_INTERVAL}h"
                 else
