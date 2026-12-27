@@ -187,8 +187,9 @@ menu show_secrets_menu 'd\n'; check "Ctrl-D disables no expired user" no "$(call
 menu show_speed_limit_menu '1\nglobal\n8000\n'; check "Ctrl-D sets no speed limit" no "$(called)"
 eval "$disable_expired_real"
 
-left() { [ -e "$BACKUP_DIR/old.tar.gz" ] && echo yes || echo no; }
-touch -t 202001010000 "$BACKUP_DIR/old.tar.gz"
+left() { [ -e "$BACKUP_DIR/mtproxymax-20200101-000000.tar.gz" ] && echo yes || echo no; }
+touch "$BACKUP_DIR"/mtproxymax-20260101-00000{1,2,3}.tar.gz
+touch -t 202001010000 "$BACKUP_DIR/mtproxymax-20200101-000000.tar.gz"
 menu show_about '9\n'; check "Ctrl-D deletes no backup" yes "$(left)"
 menu show_about '9\n\n\n'; check "Enter neither" yes "$(left)"
 menu show_about '9\n\ny\n'; check "a yes does" no "$(left)"
