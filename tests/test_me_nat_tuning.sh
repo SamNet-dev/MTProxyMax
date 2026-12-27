@@ -15,9 +15,16 @@ confirm_settings_restart() { return 0; }
 is_proxy_running() { return 1; }
 log_success() { :; }
 log_error() { :; }
+# `! grep` alone never stops a script that uses set -e, so say it and leave
+assert_no_nat_keys() {
+    if grep -q '^middle_proxy_nat_' "$CONFIG_DIR/config.toml"; then
+        echo 'FAIL: the config has NAT keys that nobody set' >&2
+        exit 1
+    fi
+}
 
 generate_telemt_config
-! grep -q '^middle_proxy_nat_' "$CONFIG_DIR/config.toml"
+assert_no_nat_keys
 
 tune_set middle_proxy_nat_ip 203.0.113.10
 tune_set middle_proxy_nat_probe false
@@ -50,6 +57,6 @@ printf '  PASS  ME NAT persistence survives primary and instance regeneration\n'
 tune_clear middle_proxy_nat_ip
 tune_clear middle_proxy_nat_probe
 generate_telemt_config
-! grep -q '^middle_proxy_nat_' "$CONFIG_DIR/config.toml"
+assert_no_nat_keys
 printf '  PASS  ME NAT settings can be cleared cleanly\n'
 echo 'PASS: ME NAT persistence, primary/instance regeneration, validation and clearing'

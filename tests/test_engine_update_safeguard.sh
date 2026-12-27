@@ -1,55 +1,89 @@
 #!/bin/bash
-# Exercise safe abort during failed telemt image acquisition to prevent service outage.
-set -euo pipefail
-repo="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# An update must not stop a working proxy: the real self_update, with a fake download
+# and a fake engine image.
+set -o pipefail
 
-log_info() { :; }
-log_warn() { :; }
-log_success() { :; }
-log_error() { :; }
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+    echo "SKIP: bash 4+ required (got ${BASH_VERSION:-unknown})" >&2
+    exit 0
+fi
 
-# Mock state
-restarted=0
-restart_proxy_container() { restarted=1; }
-is_proxy_running() { return 0; }
-load_secrets() { :; }
+SCRIPT="${1:-${SCRIPT_UNDER_TEST:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/mtproxymax.sh}}"
+TEST_ROOT=$(mktemp -d) || { echo "SKIP: cannot create temp dir" >&2; exit 0; }
+trap 'rm -rf "$TEST_ROOT"' EXIT
+export INSTALL_DIR="$TEST_ROOT/app" CONFIG_DIR="$TEST_ROOT/app/mtproxy"
+mkdir -p "$CONFIG_DIR"
+cp "$SCRIPT" "$INSTALL_DIR/mtproxymax"
+MTPROXYMAX_SOURCE_ONLY=true source "$INSTALL_DIR/mtproxymax"
+set +e
 
-# Case 1: build_telemt_image fails -> must abort without calling restart_proxy_container
-build_telemt_image() { return 1; }
-
-# Run update logic extracted from update_script()
-run_engine_update() {
-    local _expected_ver="3.5.16-84e5b82"
-    local _current_ver="3.5.14-9d5b896"
-    log_info "Engine update: v${_current_ver} -> v${_expected_ver}"
-    if ! build_telemt_image true; then
-        log_error "Failed to obtain telemt engine v${_expected_ver}; keeping existing proxy running"
-        return 1
-    fi
-    if is_proxy_running; then
-        load_secrets
-        restart_proxy_container
+TESTS_RUN=0
+TESTS_FAILED=0
+check() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    if [ "$2" = "$3" ]; then
+        printf '  PASS  %s\n' "$1"
+    else
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        printf '  FAIL  %s (want=%q got=%q)\n' "$1" "$2" "$3"
     fi
 }
 
-if run_engine_update; then
-    echo "FAIL: expected run_engine_update to fail when build_telemt_image fails" >&2
-    exit 1
-fi
+_UPDATE_BADGE="$TEST_ROOT/badge"
+REMOTE="$TEST_ROOT/remote.sh"
+RESTARTS="$TEST_ROOT/restarts"
+IMAGE_RESULT=0 ENGINE=3.0.0-0000000 RUNNING=true
+check_root() { :; }
+flock() { return 0; }
+# Gives $REMOTE to `curl ... -o <file> <url>`, and no answer to other requests
+curl() {
+    local out=""
+    while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+    [ -n "$out" ] && [ -f "$REMOTE" ] && cp "$REMOTE" "$out"
+}
+docker() { return 0; }
+get_telemt_version() { echo "$ENGINE"; }
+build_telemt_image() { return "$IMAGE_RESULT"; }
+is_proxy_running() { [ "$RUNNING" = true ]; }
+restart_proxy_container() { echo restart >> "$RESTARTS"; }
+ensure_background_service() { return 1; }
+telegram_service_running() { return 0; }
+update() { : > "$RESTARTS"; echo "$1" | self_update >/dev/null 2>&1; }
+restarts() { grep -c . "$RESTARTS"; }
+installed() { cmp -s "$INSTALL_DIR/mtproxymax" "$1" && echo yes || echo no; }
 
-test "$restarted" -eq 0
-printf '  PASS  engine update aborts without restarting proxy on build failure\n'
+echo "Update"
 
-# Case 2: build_telemt_image succeeds -> restarts proxy safely
-build_telemt_image() { return 0; }
-if ! run_engine_update; then
-    echo "FAIL: expected run_engine_update to succeed when build_telemt_image succeeds" >&2
-    exit 1
-fi
+# ── The engine ───────────────────────────────────────────────
+cp "$SCRIPT" "$REMOTE"
+IMAGE_RESULT=1; update n
+check "no engine image: the update is an error" 1 "$?"
+check "no engine image: the running proxy is not touched" 0 "$(restarts)"
+IMAGE_RESULT=0; update n
+check "a new engine image: the update works" 0 "$?"
+check "a new engine image: the proxy restarts once" 1 "$(restarts)"
+RUNNING=false; update n
+check "a stopped proxy stays stopped" 0 "$(restarts)"
+RUNNING=true ENGINE="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"; update n
+check "the same engine: no restart" 0 "$(restarts)"
 
-test "$restarted" -eq 1
-printf '  PASS  engine update restarts proxy cleanly on build success\n'
+# ── The script ───────────────────────────────────────────────
+# A harmless new version, so that its post-update step does nothing on this machine
+{
+    printf '#!/bin/bash\nVERSION="99.0"\nGITHUB_REPO="SamNet-dev/MTProxyMax"\n[ "$1" = post-update ] && echo done > "%s/post-update"\nexit 0\n' "$TEST_ROOT"
+    awk 'BEGIN { for (i = 0; i < 400; i++) print "# filler line to pass the size check" }'
+} > "$REMOTE"
+update n
+check "without a yes the old script stays" yes "$(installed "$SCRIPT")"
+printf 'if\n' >> "$REMOTE"; update y
+check "a broken download is an error" 1 "$?"
+check "a broken download is not installed" yes "$(installed "$SCRIPT")"
+sed '$d' "$REMOTE" > "$REMOTE.ok"; head -5 "$REMOTE.ok" > "$REMOTE"; update y
+check "a cut-off download is not installed" yes "$(installed "$SCRIPT")"
+mv "$REMOTE.ok" "$REMOTE"; update y
+check "with a yes the new script is installed" yes "$(installed "$REMOTE")"
+check "the new script finishes the update" done "$(cat "$TEST_ROOT/post-update" 2>/dev/null)"
+check "the old script is in the backups" yes "$(cmp -s "$BACKUP_DIR"/mtproxymax.v* "$SCRIPT" && echo yes)"
 
-echo "PASS: engine update safely preserves running proxy on build failure"
+printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
+[ "$TESTS_FAILED" -eq 0 ]
