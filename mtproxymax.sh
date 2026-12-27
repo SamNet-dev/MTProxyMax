@@ -6453,6 +6453,9 @@ _apply_firewall_rules_locked() {
         [ -n "$_ip" ] && _all_ports+=("$_ip")
     done
 
+    # By tag, so that the rules of an earlier port or a removed instance go as well. The
+    # loops below find the rules of old versions, which had no tag.
+    _ipt_delete_by_comment 'mtproxymax_(shield|mss)' || true
     if command -v iptables >/dev/null 2>&1; then
         for _p in "${_all_ports[@]}"; do
             while iptables -D INPUT -p tcp --dport "${_p}" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name mtproxy_syn_in --hashlimit-mode srcip --hashlimit-above 25/sec --hashlimit-burst 60 -m comment --comment "mtproxymax_shield" -j DROP 2>/dev/null; do :; done
@@ -20427,13 +20430,7 @@ instance_remove() {
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
     save_instances || return 1
-    # Delete firewall rules for the removed instance port explicitly before reapplying active ports
-    if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
-        iptables -D INPUT -p tcp --dport "$port" -m connlimit --connlimit-above 50 -j DROP -m comment --comment "mtproxymax_shield" 2>/dev/null || true
-        if [ "${STEALTH_MSS_CLAMP:-false}" = "true" ]; then
-            iptables -t mangle -D POSTROUTING -p tcp --sport "$port" --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300 -m comment --comment "mtproxymax_mss" 2>/dev/null || true
-        fi
-    fi
+    # Also removes the shield and MSS rules of the port that is gone
     apply_firewall_rules 2>/dev/null || true
 
     log_success "Instance on port ${port} removed"
