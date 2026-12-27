@@ -185,8 +185,11 @@ LOG_INFO=""
 RESTARTS=0
 PRIMARY_IN_SYNC=true
 INSTANCE_IN_SYNC=false
+: > "$DOCKER_RUN_LOG"
 reload_proxy_config 2>/dev/null
-assert_eq "detached instance config falls back to a restart" 1 "$RESTARTS"
+assert_eq "detached instance config recreates that instance" 1 \
+    "$(grep -c '/etc/telemt/config-8443.toml' "$DOCKER_RUN_LOG")"
+assert_eq "detached instance config leaves the primary running" 0 "$RESTARTS"
 INSTANCE_IN_SYNC=true
 
 # ── 7. A stopped container is never mistaken for an out-of-sync one ─────────

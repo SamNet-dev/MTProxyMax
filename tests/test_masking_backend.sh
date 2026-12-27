@@ -133,8 +133,8 @@ LAST_WARN=""
 cli_main mask-backend 127.0.0.1:443 >/dev/null 2>&1
 assert_contains "loop warning on localhost:PROXY_PORT in mask-backend" "Non-proxy TLS probes may loop" "$LAST_WARN"
 
-LAST_WARN=""
-generate_telemt_config 2>/dev/null
+# Config generation runs in a subshell, so read the warning from its output
+LAST_WARN=$(log_warn() { echo "$*"; }; generate_telemt_config 2>/dev/null)
 assert_contains "loop warning on config generation" "matches proxy listen port" "$LAST_WARN"
 
 # ── 9. Domain change does NOT rotate secrets by default ──────────────────────

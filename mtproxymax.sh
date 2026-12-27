@@ -315,6 +315,8 @@ draw_status() {
             echo -e "${BRIGHT_GREEN}${SYM_OK}${NC} ${GREEN}${label:-RUNNING}${NC}" ;;
         stopped|down|false|disabled|inactive)
             echo -e "${BRIGHT_RED}${SYM_OK}${NC} ${RED}${label:-STOPPED}${NC}" ;;
+        restarting)
+            echo -e "${BRIGHT_RED}${SYM_OK}${NC} ${RED}${label:-CRASH LOOP}${NC}" ;;
         starting|pending|warning)
             echo -e "${BRIGHT_YELLOW}${SYM_OK}${NC} ${YELLOW}${label:-STARTING}${NC}" ;;
         *)
@@ -590,10 +592,10 @@ validate_port() {
 }
 
 # Is anything listening on the given TCP port?
-# Returns 0 when something is listening, 1 otherwise — including when neither ss nor
-# netstat is installed, which is the case on a stock Debian or Fedora (iproute2 is not in
-# the base image) and on Alpine unless busybox-extras was added. Both tools put the local
-# address in column 4 of `-tln` output, so one awk serves either.
+# Returns 0 when something is listening, 1 otherwise. When neither ss nor netstat is
+# installed, which is the case on a stock Debian or Fedora (iproute2 is not in the base
+# image) and on Alpine unless busybox-extras was added, the kernel's table is read. Both
+# tools put the local address in column 4 of `-tln` output, so one awk serves either.
 _port_listening() {
     local _port="${1:?port required}"
     local _out=""
@@ -602,7 +604,8 @@ _port_listening() {
     elif command -v netstat &>/dev/null; then
         _out=$(netstat -tln 2>/dev/null) || _out=""
     else
-        return 1
+        [ -n "$(_listening_sockets "$_port")" ]
+        return
     fi
     printf '%s\n' "$_out" | awk '{print $4}' | grep -cE "[:.]${_port}\$" >/dev/null
 }
@@ -734,6 +737,48 @@ parse_human_bytes() {
     esac
 }
 
+# Check a limit. Sets _VALID_VALUE to the number without leading zeros (TOML rejects
+# those). Returns 1 when it is not a plain number or is larger than $2 (default 1000000).
+_valid_uint_limit() {
+    local _v="${1:-}" _max="${2:-1000000}"
+    _VALID_VALUE=""
+    [[ "$_v" =~ ^[0-9]+$ ]] || return 1
+    _v="${_v#"${_v%%[!0]*}"}"
+    _v="${_v:-0}"
+    # Compare as text: bash arithmetic wraps around on numbers this long.
+    [ "${#_v}" -le "${#_max}" ] || return 1
+    if [ "${#_v}" -eq "${#_max}" ] && [[ "$_v" > "$_max" ]]; then return 1; fi
+    _VALID_VALUE="$_v"
+}
+
+# Check an expiry. Accepts 0, never, YYYY-MM-DD and YYYY-MM-DDTHH:MM:SS with Z or an
+# offset, and only dates that exist: the engine refuses the whole config for one bad date.
+# Sets _VALID_VALUE to 0 or to the full timestamp the engine reads.
+_valid_expiry() {
+    local _v="${1:-}" _y _m _d _last
+    _VALID_VALUE=""
+    case "$_v" in "" | 0 | never) _VALID_VALUE=0; return 0 ;; esac
+    [[ "$_v" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})(T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-]([0-9]{2}):([0-9]{2})))?$ ]] || return 1
+    _y=$((10#${BASH_REMATCH[1]})) _m=$((10#${BASH_REMATCH[2]})) _d=$((10#${BASH_REMATCH[3]}))
+    [ "$_y" -ge 1970 ] && [ "$_m" -ge 1 ] && [ "$_m" -le 12 ] && [ "$_d" -ge 1 ] || return 1
+    if [ -n "${BASH_REMATCH[4]}" ]; then
+        [ "$((10#${BASH_REMATCH[5]}))" -le 23 ] && [ "$((10#${BASH_REMATCH[6]}))" -le 59 ] &&
+            [ "$((10#${BASH_REMATCH[7]}))" -le 59 ] && [ "$((10#${BASH_REMATCH[10]:-0}))" -le 23 ] &&
+            [ "$((10#${BASH_REMATCH[11]:-0}))" -le 59 ] || return 1
+    fi
+    case "$_m" in
+    4 | 6 | 9 | 11) _last=30 ;;
+    2)
+        _last=28
+        if { [ $((_y % 4)) -eq 0 ] && [ $((_y % 100)) -ne 0 ]; } || [ $((_y % 400)) -eq 0 ]; then _last=29; fi
+        ;;
+    *) _last=31 ;;
+    esac
+    [ "$_d" -le "$_last" ] || return 1
+    [[ "$_v" == *T* ]] || _v="${_v}T23:59:59Z"
+    _VALID_VALUE="$_v"
+}
+
 # Validate a domain name or comma-separated domain pool
 validate_domain() {
     local d="$1"
@@ -791,10 +836,11 @@ sync_domain_cert_len() {
                 log_info "Auto-detected TLS cert length for '${PROXY_DOMAIN}': ${detected} bytes (was ${FAKE_CERT_LEN:-2048})"
             fi
             FAKE_CERT_LEN="$detected"
-            save_settings
-            if is_proxy_running; then
-                reload_proxy_config
-            fi
+            # A forced check belongs to a domain change, which saves and restarts itself
+            [ "$force" != "true" ] || return 0
+            save_settings || return 1
+            # Not worth a restart: the engine uses the new length from its next start on
+            generate_telemt_config || true
         fi
     fi
     return 0
@@ -802,33 +848,115 @@ sync_domain_cert_len() {
 
 # ── Section 5: Settings Persistence ──────────────────────────
 
+# Every key kept in settings.conf. A new setting needs its name here and a line in the
+# heredoc of save_settings.
+_SETTINGS_KEYS=(
+    PROXY_PORT PROXY_METRICS_PORT PROXY_DOMAIN PROXY_CONCURRENCY CLIENT_MSS PROXY_CPUS
+    PROXY_MEMORY CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 FAKE_CERT_LEN PROXY_PROTOCOL
+    PROXY_PROTOCOL_TRUSTED_CIDRS AD_TAG GEOBLOCK_MODE BLOCKLIST_COUNTRIES MASKING_ENABLED
+    MASKING_HOST MASKING_PORT MASKING_RELAY_MAX_BYTES UNKNOWN_SNI_ACTION PROXY_SECRET_URL
+    PROXY_CONFIG_V4_URL PROXY_CONFIG_V6_URL TELEGRAM_ENABLED TELEGRAM_BOT_TOKEN
+    TELEGRAM_CHAT_ID TELEGRAM_INTERVAL TELEGRAM_ALERTS_ENABLED TELEGRAM_SERVER_LABEL
+    TELEGRAM_HISTORY_ENABLED TELEGRAM_HISTORY_INTERVAL_MIN TELEGRAM_HISTORY_RETENTION_DAYS
+    TELEGRAM_REPORT_DETAIL AUTO_UPDATE_ENABLED SECRET_AUTO_ROTATE_DAYS BACKUP_RETENTION_DAYS
+    QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP LOCKDOWN_MODE
+    PORT_POOL_PORTS QOS_LIMIT_MBPS HAPPY_HOURS_WINDOW REPLICATION_ENABLED REPLICATION_ROLE
+    REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER
+    REPLICATION_DELETE_EXTRA REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE
+    REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG DDNS_ENABLED DDNS_CF_TOKEN DDNS_CF_ZONE_ID
+    DDNS_RECORD_NAME TCP_BOOST_ENABLED TCP_CLEAN_ENABLED SOCKET_BOOST_ENABLED TLS_PAD_ENABLED
+    HONEYPOT_ENABLED AUTO_HEAL_ENABLED TCP_FASTPATH_ENABLED RAM_TUNE_ENABLED PORT_HOP_RANGES
+    CPU_TUNE_ENABLED SCANNER_SHIELD_ENABLED BBR_ECN_ENABLED ANTI_DPI_SHIELD_ENABLED
+    COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED PORTAL_PORT WEBUI_ENABLED
+    WEBUI_PORT WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME
+)
+# What this process started from: the value in memory after the last load or save, and the
+# text that settings.conf held then. save_settings compares against both.
+declare -A _SETTINGS_BASE=() _SETTINGS_DISK=() _SETTINGS_FILE_NOW=()
+
+_remember_settings() {
+    local k
+    for k in "${_SETTINGS_KEYS[@]}"; do _SETTINGS_BASE["$k"]="${!k-}"; done
+}
+_remember_settings
+
+# Write text to a file, flush it to the disk and read it back. Returns 1 when any of that
+# fails (disk full, read-only), so a caller never moves an incomplete file into place.
+_write_file_checked() {
+    local _file="$1" _text="$2"
+    printf '%s' "$_text" 2>/dev/null > "$_file" || return 1
+    dd if=/dev/null of="$_file" conv=notrunc,fsync 2>/dev/null || true
+    [ "$(cat "$_file" 2>/dev/null; echo x)" = "${_text}x" ]
+}
+
+# Replace file $1 with text $2 in one step. Returns 1, with the old file untouched, when
+# the text could not be written completely.
+_replace_file_checked() {
+    local _tmp
+    _tmp=$(_mktemp "$(dirname "$1")") || return 1
+    if ! _write_file_checked "$_tmp" "$2" || ! chmod 600 "$_tmp" || ! mv -f "$_tmp" "$1"; then
+        rm -f "$_tmp"
+        return 1
+    fi
+}
+
+# Open lock file $1 and lock it, waiting up to $2 seconds (default 15). Sets _LOCK_FD,
+# which the caller copies to a local and passes to _release_file_lock. Never fd 7, 8 or 9.
+_take_file_lock() {
+    _LOCK_FD=""
+    [ -e "$1" ] || (umask 077; : >> "$1") 2>/dev/null || return 1
+    { exec {_LOCK_FD}>>"$1"; } 2>/dev/null || { _LOCK_FD=""; return 1; }
+    _lock_fd "$_LOCK_FD" "${2:-15}" || { exec {_LOCK_FD}>&-; _LOCK_FD=""; return 1; }
+}
+
+_release_file_lock() {
+    local _fd="${1:-}"
+    [ -n "$_fd" ] || return 0
+    flock -u "$_fd" 2>/dev/null || true
+    exec {_fd}>&-
+}
+
+# Save settings.conf. Only the settings changed since load_settings overwrite the file;
+# anything another command saved in the meantime is kept and adopted here. Use --replace
+# to write this process's values as they are (a fresh install). Returns 1, with the old
+# file untouched, when the file could not be written.
 save_settings() {
+    local _replace=false _lock="" _rc=0
+    [ "${1:-}" != "--replace" ] || _replace=true
     mkdir -p "$INSTALL_DIR"
 
-    local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
+    _take_file_lock "${INSTALL_DIR}/.settings.lock" || {
+        log_error "Settings are in use by another command. Nothing was saved. Try again."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    _save_settings_locked "$_replace" || _rc=1
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
+
+_save_settings_locked() {
+    local _replace="$1" _sv _val _adopted=false tmp
+
+    if [ "$_replace" != true ] && [ -f "$SETTINGS_FILE" ]; then
+        _read_settings_file || { log_error "Cannot read ${SETTINGS_FILE}. Nothing was saved."; return 1; }
+        for _sv in "${_SETTINGS_KEYS[@]}"; do
+            [ -n "${_SETTINGS_FILE_NOW[$_sv]+x}" ] || continue
+            # Same text as when this process read it: nobody else changed it.
+            if [ -n "${_SETTINGS_DISK[$_sv]+x}" ] && [ "${_SETTINGS_FILE_NOW[$_sv]}" = "${_SETTINGS_DISK[$_sv]}" ]; then continue; fi
+            # Changed here as well: the newer decision, this one, wins.
+            [ "${!_sv-}" = "${_SETTINGS_BASE[$_sv]-}" ] || continue
+            printf -v "$_sv" '%s' "${_SETTINGS_FILE_NOW[$_sv]}"
+            _adopted=true
+        done
+        if [ "$_adopted" = true ]; then _normalise_settings; fi
+    fi
+
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot create temp file. Settings were not saved."; return 1; }
 
     # Sanitize all persisted string variables against single quotes and newlines
-    local _sv
-    for _sv in PROXY_DOMAIN CLIENT_MSS PROXY_CPUS PROXY_MEMORY CUSTOM_IP \
-               PROXY_PROTOCOL_TRUSTED_CIDRS PROXY_BIND_IPV4 PROXY_BIND_IPV6 AD_TAG \
-               GEOBLOCK_MODE BLOCKLIST_COUNTRIES MASKING_ENABLED MASKING_HOST \
-               MASKING_RELAY_MAX_BYTES UNKNOWN_SNI_ACTION PROXY_SECRET_URL \
-               PROXY_CONFIG_V4_URL PROXY_CONFIG_V6_URL TELEGRAM_ENABLED TELEGRAM_BOT_TOKEN \
-               TELEGRAM_CHAT_ID TELEGRAM_ALERTS_ENABLED TELEGRAM_SERVER_LABEL \
-               TELEGRAM_HISTORY_ENABLED TELEGRAM_REPORT_DETAIL AUTO_UPDATE_ENABLED \
-               QUOTA_ENFORCEMENT_MODE STEALTH_SHIELD STEALTH_PRESET STEALTH_MSS_CLAMP \
-               LOCKDOWN_MODE PORT_POOL_PORTS QOS_LIMIT_MBPS HAPPY_HOURS_WINDOW \
-               REPLICATION_ENABLED REPLICATION_ROLE REPLICATION_SSH_USER \
-               REPLICATION_DELETE_EXTRA REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE \
-               REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG DDNS_ENABLED DDNS_CF_TOKEN \
-               DDNS_CF_ZONE_ID DDNS_RECORD_NAME TCP_BOOST_ENABLED TCP_CLEAN_ENABLED \
-               SOCKET_BOOST_ENABLED TLS_PAD_ENABLED HONEYPOT_ENABLED AUTO_HEAL_ENABLED \
-               TCP_FASTPATH_ENABLED RAM_TUNE_ENABLED PORT_HOP_RANGES CPU_TUNE_ENABLED \
-               SCANNER_SHIELD_ENABLED BBR_ECN_ENABLED ANTI_DPI_SHIELD_ENABLED \
-               COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED WEBUI_ENABLED \
-               WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME; do
-        local _val="${!_sv:-}"
+    for _sv in "${_SETTINGS_KEYS[@]}"; do
+        _val="${!_sv:-}"
         _val="${_val//\'/}"
         _val="${_val//$'\r'/}"
         _val="${_val//$'\n'/}"
@@ -942,14 +1070,28 @@ PORTAL_PORT='${PORTAL_PORT}'
 WEBUI_ENABLED='${WEBUI_ENABLED}'
 WEBUI_PORT='${WEBUI_PORT}'
 WEBUI_BIND='${WEBUI_BIND}'
+# End of settings
 SETTINGS_EOF
 
-    chmod 600 "$tmp"
-    mv "$tmp" "$SETTINGS_FILE"
+    # The last line proves that the whole file reached the disk.
+    dd if=/dev/null of="$tmp" conv=notrunc,fsync 2>/dev/null || true
+    if [ "$(tail -n 1 "$tmp" 2>/dev/null)" != "# End of settings" ] ||
+       ! chmod 600 "$tmp" || ! mv -f "$tmp" "$SETTINGS_FILE"; then
+        rm -f "$tmp"
+        log_error "Could not write ${SETTINGS_FILE} (is the disk full?). Settings were not saved."
+        return 1
+    fi
+
+    _remember_settings
+    _SETTINGS_DISK=()
+    for _sv in "${_SETTINGS_KEYS[@]}"; do _SETTINGS_DISK["$_sv"]="${!_sv-}"; done
 }
 
-load_settings() {
-    [ -f "$SETTINGS_FILE" ] || return 0
+# Read settings.conf into _SETTINGS_FILE_NOW without applying it
+_read_settings_file() {
+    local line key val known=" ${_SETTINGS_KEYS[*]} "
+    _SETTINGS_FILE_NOW=()
+    { : < "$SETTINGS_FILE"; } 2>/dev/null || return 1
 
     # Safe whitelist-based parsing (no source/eval)
     while IFS= read -r line || [ -n "$line" ]; do
@@ -959,38 +1101,37 @@ load_settings() {
 
         # Match KEY='VALUE' or KEY="VALUE" or KEY=VALUE
         if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\'([^\']*)\'$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+            key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
         elif [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=\"([^\"]*)\"$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+            key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
         elif [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=([^[:space:]]*)$ ]]; then
-            local key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+            key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
         else
             continue
         fi
 
-        # Whitelist of allowed keys
-        case "$key" in
-            PROXY_PORT|PROXY_METRICS_PORT|PROXY_DOMAIN|PROXY_CONCURRENCY|CLIENT_MSS|\
-            PROXY_CPUS|PROXY_MEMORY|CUSTOM_IP|PROXY_BIND_IPV4|PROXY_BIND_IPV6|FAKE_CERT_LEN|PROXY_PROTOCOL|PROXY_PROTOCOL_TRUSTED_CIDRS|AD_TAG|GEOBLOCK_MODE|BLOCKLIST_COUNTRIES|\
-            MASKING_ENABLED|MASKING_HOST|MASKING_PORT|MASKING_RELAY_MAX_BYTES|UNKNOWN_SNI_ACTION|\
-            PROXY_SECRET_URL|PROXY_CONFIG_V4_URL|PROXY_CONFIG_V6_URL|\
-            TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
-            TELEGRAM_INTERVAL|TELEGRAM_ALERTS_ENABLED|TELEGRAM_SERVER_LABEL|\
-            TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
-            AUTO_UPDATE_ENABLED|SECRET_AUTO_ROTATE_DAYS|BACKUP_RETENTION_DAYS|QUOTA_ENFORCEMENT_MODE|\
-            STEALTH_SHIELD|STEALTH_PRESET|STEALTH_MSS_CLAMP|LOCKDOWN_MODE|PORT_POOL_PORTS|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|\
-            REPLICATION_ENABLED|REPLICATION_ROLE|REPLICATION_SYNC_INTERVAL|\
-            REPLICATION_SSH_PORT|REPLICATION_SSH_USER|REPLICATION_DELETE_EXTRA|REPLICATION_SSH_KEY_PATH|REPLICATION_EXCLUDE|\
-            REPLICATION_RESTART_ON_CHANGE|REPLICATION_LOG|\
-            DDNS_ENABLED|DDNS_CF_TOKEN|DDNS_CF_ZONE_ID|DDNS_RECORD_NAME|\
-            TCP_BOOST_ENABLED|TCP_CLEAN_ENABLED|SOCKET_BOOST_ENABLED|TLS_PAD_ENABLED|HONEYPOT_ENABLED|AUTO_HEAL_ENABLED|\
-            TCP_FASTPATH_ENABLED|RAM_TUNE_ENABLED|PORT_HOP_RANGES|CPU_TUNE_ENABLED|\
-            SCANNER_SHIELD_ENABLED|BBR_ECN_ENABLED|ANTI_DPI_SHIELD_ENABLED|COVER_SHIELD_ENABLED|COVER_FALLBACK_TARGET|PORTAL_ENABLED|PORTAL_PORT|WEBUI_ENABLED|WEBUI_PORT|WEBUI_BIND|DAILY_REPORT_ENABLED|DAILY_REPORT_TIME)
-                printf -v "$key" '%s' "$val"
-                ;;
-        esac
+        # Only known settings are accepted
+        [[ "$known" == *" $key "* ]] || continue
+        _SETTINGS_FILE_NOW["$key"]="$val"
     done < "$SETTINGS_FILE"
+    return 0
+}
 
+load_settings() {
+    [ -f "$SETTINGS_FILE" ] || return 0
+
+    local _sv
+    _read_settings_file || { log_error "Cannot read ${SETTINGS_FILE}"; return 1; }
+    _SETTINGS_DISK=()
+    for _sv in "${!_SETTINGS_FILE_NOW[@]}"; do
+        printf -v "$_sv" '%s' "${_SETTINGS_FILE_NOW[$_sv]}"
+        _SETTINGS_DISK["$_sv"]="${_SETTINGS_FILE_NOW[$_sv]}"
+    done
+    _normalise_settings
+    _remember_settings
+}
+
+_normalise_settings() {
     # Post-load validation for numeric & boolean fields (reject leading zeros for TOML)
     [[ "$PROXY_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_PORT" -le 65535 ] || PROXY_PORT=443
     [[ "$PROXY_METRICS_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PROXY_METRICS_PORT" -le 65535 ] || PROXY_METRICS_PORT=9090
@@ -1028,52 +1169,182 @@ load_settings() {
     [[ "$REPLICATION_EXCLUDE" == *"replication.conf"* ]] || REPLICATION_EXCLUDE="${REPLICATION_EXCLUDE},replication.conf"
 }
 
-# Save secrets database
+# Save secrets database: only the changes made since load_secrets, merged into what the
+# file holds now, so two commands (or an open menu) never undo each other. The caller's
+# order is kept. With --replace the arrays replace the file (a fresh install). Returns 1,
+# with the old file untouched and the arrays reloaded, when nothing could be saved; check
+# it before you report success. Lock order: .secrets.lock, then .config.lock.
 save_secrets() {
+    local _replace=false _lock="" _rc=0
+    [ "${1:-}" != "--replace" ] || _replace=true
     mkdir -p "$INSTALL_DIR"
 
-    local tmp
-    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot create temp file"; return 1; }
+    # A WEB archive restore already holds this lock for the whole operation.
+    if [ "$_WEB_RESTORE_LOCK_HELD" != true ]; then
+        _take_file_lock "${INSTALL_DIR}/.secrets.lock" || {
+            log_error "The user list is in use by another command. Nothing was saved. Try again."
+            load_secrets
+            return 1
+        }
+        _lock="$_LOCK_FD"
+    fi
+    _save_secrets_locked "$_replace" || _rc=1
+    _release_file_lock "$_lock"
+    # Never leave changes in memory that are not on the disk.
+    [ "$_rc" -eq 0 ] || load_secrets
+    return "$_rc"
+}
 
-    echo "# MTProxyMax Secrets Database — v${VERSION}" > "$tmp"
-    echo "# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG" >> "$tmp"
-    echo "# DO NOT EDIT MANUALLY — use 'mtproxymax secret' commands" >> "$tmp"
+# Split a stored row (everything after the label) into _ROW[0..8]
+_split_secret_row() {
+    local IFS='|' _had_f=false
+    [[ $- == *f* ]] && _had_f=true
+    set -f
+    _ROW=($1)
+    [ "$_had_f" = true ] || set +f
+}
 
-    if [ ${#SECRETS_LABELS[@]} -gt 0 ]; then
-        local i
-        for i in "${!SECRETS_LABELS[@]}"; do
-            local _sn="${SECRETS_NOTES[$i]:-}"
-            _sn="${_sn//|/}"
-            _sn="${_sn//$'\r'/}"
-            _sn="${_sn//$'\n'/ }"
-            echo "${SECRETS_LABELS[$i]}|${SECRETS_KEYS[$i]}|${SECRETS_CREATED[$i]}|${SECRETS_ENABLED[$i]}|${SECRETS_MAX_CONNS[$i]:-0}|${SECRETS_MAX_IPS[$i]:-0}|${SECRETS_QUOTA[$i]:-0}|${SECRETS_EXPIRES[$i]:-0}|${_sn}|${SECRETS_AD_TAGS[$i]:-}" >> "$tmp"
-        done
+# Merge the arrays with what the file holds now, then replace the file in one step.
+# The caller holds .secrets.lock.
+_save_secrets_locked() {
+    local _replace="$1" _i _j _l _f _row _base _disk _text _note tmp
+    local _changed=false _clash="" _gone=""
+    local -A _at=() _seen=()
+    local -a _rows=() _labels=() _mine=() _theirs=() _was=()
+
+    if [ "$_replace" = true ]; then
+        _DB_LABELS=(); _DB_ROWS=(); _SECRETS_BASE=()
+    else
+        _read_secrets_file || { log_error "Cannot read ${SECRETS_FILE}. Nothing was saved."; return 1; }
+    fi
+    for _j in "${!_DB_LABELS[@]}"; do _at["${_DB_LABELS[$_j]}"]="$_j"; done
+
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}"
+        [ -n "$_l" ] && [ -z "${_seen[$_l]:-}" ] || continue
+        _seen["$_l"]=1
+        _note="${SECRETS_NOTES[$_i]:-}"
+        _note="${_note//|/}"
+        _note="${_note//$'\r'/}"
+        _note="${_note//$'\n'/ }"
+        _row="${SECRETS_KEYS[$_i]}|${SECRETS_CREATED[$_i]}|${SECRETS_ENABLED[$_i]}|${SECRETS_MAX_CONNS[$_i]:-0}|${SECRETS_MAX_IPS[$_i]:-0}|${SECRETS_QUOTA[$_i]:-0}|${SECRETS_EXPIRES[$_i]:-0}|${_note}|${SECRETS_AD_TAGS[$_i]:-}"
+        _base="${_SECRETS_BASE[$_l]:-}"
+        _j="${_at[$_l]:-}"
+        if [ -z "$_j" ]; then
+            if [ -n "$_base" ]; then
+                # Removed by another command. A revoked key must not come back.
+                [ "$_row" = "$_base" ] || _gone+=" ${_l}"
+                continue
+            fi
+            _changed=true
+        else
+            _disk="${_DB_ROWS[$_j]}"
+            if [ "$_row" = "$_disk" ] || [ "$_row" = "$_base" ]; then
+                _row="$_disk"
+            elif [ -z "$_base" ]; then
+                _clash+=" ${_l}"
+                _row="$_disk"
+            elif [ "$_disk" = "$_base" ]; then
+                _changed=true
+            else
+                # Changed on both sides: take the fields changed here, keep the rest.
+                _split_secret_row "$_row"; _mine=("${_ROW[@]}")
+                _split_secret_row "$_disk"; _theirs=("${_ROW[@]}")
+                _split_secret_row "$_base"; _was=("${_ROW[@]}")
+                _row=""
+                for _f in 0 1 2 3 4 5 6 7 8; do
+                    if [ "${_mine[$_f]:-}" = "${_was[$_f]:-}" ]; then _mine[$_f]="${_theirs[$_f]:-}"; fi
+                    _row+="${_row:+|}${_mine[$_f]:-}"
+                done
+                _changed=true
+            fi
+        fi
+        _labels+=("$_l")
+        _rows+=("$_row")
+    done
+
+    # Rows on the disk that are not in the arrays: removed here, or added by someone else.
+    for _j in "${!_DB_LABELS[@]}"; do
+        _l="${_DB_LABELS[$_j]}"
+        [ -z "${_seen[$_l]:-}" ] || continue
+        if [ -n "${_SECRETS_BASE[$_l]:-}" ]; then
+            _changed=true
+            continue
+        fi
+        _labels+=("$_l")
+        _rows+=("${_DB_ROWS[$_j]}")
+    done
+
+    [ -z "$_clash" ] || log_error "Another command just added a user with this name:${_clash}. It was kept, and yours was not saved."
+    [ -z "$_gone" ] || log_error "Another command removed this user in the meantime:${_gone}. Your change to it was not saved."
+    if [ -n "${_clash}${_gone}" ] && [ "$_changed" = false ]; then return 1; fi
+
+    _text="# MTProxyMax Secrets Database — v${VERSION}
+# Format: LABEL|SECRET|CREATED_TS|ENABLED|MAX_CONNS|MAX_IPS|QUOTA_BYTES|EXPIRES|NOTES|AD_TAG
+# DO NOT EDIT MANUALLY — use 'mtproxymax secret' commands
+"
+    for _i in "${!_labels[@]}"; do _text+="${_labels[$_i]}|${_rows[$_i]}"$'\n'; done
+
+    tmp=$(_mktemp "$INSTALL_DIR") || { log_error "Cannot create temp file. The user list was not changed."; return 1; }
+    # The text is read back from the disk, so a short write never replaces the user list.
+    if ! chmod 600 "$tmp" || ! _write_file_checked "$tmp" "$_text"; then
+        rm -f "$tmp"
+        log_error "Could not write the user list (is the disk full?). It was not changed."
+        return 1
     fi
 
-    chmod 600 "$tmp"
     local web_state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$web_state" ] || [ -L "$web_state" ]; then
         if ! (
             umask 077
             _lock_config_for_publish || exit 1
             _telemt_web_config check-native "$tmp" "$web_state" "${CONFIG_DIR}/config.toml" &&
-                mv "$tmp" "$SECRETS_FILE"
+                mv -f "$tmp" "$SECRETS_FILE"
         ); then
             rm -f "$tmp"
-            load_secrets
             return 1
         fi
-        return 0
-    fi
-    if ! (
-        umask 077
-        exec 8>>"${INSTALL_DIR}/.secrets.lock" || exit 1
-        _lock_fd 8 || exit 1
-        mv "$tmp" "$SECRETS_FILE"
-    ); then
+    elif ! mv -f "$tmp" "$SECRETS_FILE"; then
         rm -f "$tmp"
+        log_error "Could not replace the user list. It was not changed."
         return 1
     fi
+
+    # The arrays now hold what was written, including changes made by other commands.
+    # A user's position in them can differ from before the save.
+    _DB_LABELS=("${_labels[@]}")
+    _DB_ROWS=("${_rows[@]}")
+    _use_secret_rows
+}
+
+# Fill the arrays, and the copy that later saves compare with, from _DB_LABELS/_DB_ROWS
+_use_secret_rows() {
+    local _i
+    SECRETS_LABELS=()
+    SECRETS_KEYS=()
+    SECRETS_CREATED=()
+    SECRETS_ENABLED=()
+    SECRETS_MAX_CONNS=()
+    SECRETS_MAX_IPS=()
+    SECRETS_QUOTA=()
+    SECRETS_EXPIRES=()
+    SECRETS_NOTES=()
+    SECRETS_AD_TAGS=()
+    _SECRETS_BASE=()
+    for _i in "${!_DB_LABELS[@]}"; do
+        _split_secret_row "${_DB_ROWS[$_i]}"
+        SECRETS_LABELS+=("${_DB_LABELS[$_i]}")
+        SECRETS_KEYS+=("${_ROW[0]}")
+        SECRETS_CREATED+=("${_ROW[1]}")
+        SECRETS_ENABLED+=("${_ROW[2]}")
+        SECRETS_MAX_CONNS+=("${_ROW[3]}")
+        SECRETS_MAX_IPS+=("${_ROW[4]}")
+        SECRETS_QUOTA+=("${_ROW[5]}")
+        SECRETS_EXPIRES+=("${_ROW[6]}")
+        SECRETS_NOTES+=("${_ROW[7]:-}")
+        SECRETS_AD_TAGS+=("${_ROW[8]:-}")
+        _SECRETS_BASE["${_DB_LABELS[$_i]}"]="${_DB_ROWS[$_i]}"
+    done
 }
 
 # Arrays for secret management
@@ -1087,65 +1358,84 @@ declare -a SECRETS_QUOTA=()
 declare -a SECRETS_EXPIRES=()
 declare -a SECRETS_NOTES=()
 declare -a SECRETS_AD_TAGS=()
+# Rows as read from the file, and the rows this process started from (by label)
+declare -a _DB_LABELS=() _DB_ROWS=() _ROW=()
+declare -A _SECRETS_BASE=()
+_WEB_RESTORE_LOCK_HELD=false
 
 # Load secrets database
 load_secrets() {
+    _DB_LABELS=()
+    _DB_ROWS=()
+    if [ -f "$SECRETS_FILE" ]; then
+        _read_secrets_file || log_error "Cannot read ${SECRETS_FILE}"
+    fi
+    _use_secret_rows
+    _SECRETS_LOADED=true
+
+    # Always load upstreams alongside secrets (both feed into config)
+    load_upstreams
+}
+
+# Read secrets.conf into _DB_LABELS and _DB_ROWS, with every field made valid.
+# Returns 1 when the file exists but cannot be read.
+_read_secrets_file() {
     # Bash uses dynamic scoping. Keep parser fields local so loading the secrets
     # database cannot overwrite variables (label, quota, created, etc.) in a
     # caller such as voucher_redeem.
     local label secret created enabled max_conns max_ips quota expires notes ad_tag
+    local _max="9223372036854775807" _n
+    local -A _known=()
 
-    SECRETS_LABELS=()
-    SECRETS_KEYS=()
-    SECRETS_CREATED=()
-    SECRETS_ENABLED=()
-    SECRETS_MAX_CONNS=()
-    SECRETS_MAX_IPS=()
-    SECRETS_QUOTA=()
-    SECRETS_EXPIRES=()
-    SECRETS_NOTES=()
-    SECRETS_AD_TAGS=()
-    _SECRETS_LOADED=true
+    _DB_LABELS=()
+    _DB_ROWS=()
+    [ -e "$SECRETS_FILE" ] || return 0
+    { : < "$SECRETS_FILE"; } 2>/dev/null || return 1
 
-    if [ -f "$SECRETS_FILE" ]; then
-        while IFS='|' read -r label secret created enabled max_conns max_ips quota expires notes ad_tag || [ -n "$label" ]; do
-            [[ "$label" =~ ^[[:space:]]*# ]] && continue
-            [[ "$label" =~ ^[[:space:]]*$ ]] && continue
-            [ -z "$secret" ] && continue
-            # Validate label and secret format on load
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
-            [[ "$secret" =~ ^[0-9a-fA-F]{32}$ ]] || continue
+    while IFS='|' read -r label secret created enabled max_conns max_ips quota expires notes ad_tag || [ -n "$label" ]; do
+        [[ "$label" =~ ^[[:space:]]*# ]] && continue
+        [[ "$label" =~ ^[[:space:]]*$ ]] && continue
+        [ -z "$secret" ] && continue
+        # Validate label and secret format on load
+        [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
+        [[ "$secret" =~ ^[0-9a-fA-F]{32}$ ]] || continue
+        # The engine rejects a config with the same name twice
+        [ -z "${_known[$label]:-}" ] || continue
+        _known["$label"]=1
 
-            # Validate numeric fields on load
-            local _mc="${max_conns:-0}" _mi="${max_ips:-0}" _q="${quota:-0}" _en="${enabled:-true}"
-            [[ "$_mc" =~ ^[0-9]+$ ]] || _mc="0"
-            [[ "$_mi" =~ ^[0-9]+$ ]] || _mi="0"
-            [[ "$_q" =~ ^[0-9]+$ ]] || _q="0"
-            [ "$_en" != "true" ] && [ "$_en" != "false" ] && _en="true"
-
-            SECRETS_LABELS+=("$label")
-            SECRETS_KEYS+=("$secret")
-            local _cr="${created:-$(date +%s)}"
-            [[ "$_cr" =~ ^[0-9]+$ ]] || _cr=$(date +%s)
-            SECRETS_CREATED+=("$_cr")
-            SECRETS_ENABLED+=("$_en")
-            SECRETS_MAX_CONNS+=("$_mc")
-            SECRETS_MAX_IPS+=("$_mi")
-            SECRETS_QUOTA+=("$_q")
-            local _ex="${expires:-0}"
-            if [ "$_ex" != "0" ] && ! [[ "$_ex" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9:Z+.-]+)?$ ]]; then
-                _ex="0"
+        # Validate numeric fields on load. The engine rejects leading zeros and numbers
+        # above 2^63-1, and then ignores every later change to the user list.
+        for _n in max_conns max_ips quota; do
+            [[ "${!_n:-0}" =~ ^(0|[1-9][0-9]{0,17})$ ]] && { printf -v "$_n" '%s' "${!_n:-0}"; continue; }
+            if _valid_uint_limit "${!_n}" "$_max"; then
+                printf -v "$_n" '%s' "$_VALID_VALUE"
+            elif [[ "${!_n}" =~ ^[0-9]+$ ]]; then
+                printf -v "$_n" '%s' "$_max"
+            else
+                printf -v "$_n" '0'
             fi
-            SECRETS_EXPIRES+=("$_ex")
-            SECRETS_NOTES+=("${notes:-}")
-            local _at="${ad_tag:-}"
-            [[ "$_at" =~ ^[0-9a-fA-F]{32}$ ]] || _at=""
-            SECRETS_AD_TAGS+=("$_at")
-        done < "$SECRETS_FILE"
-    fi
+        done
+        enabled="${enabled:-true}"
+        [ "$enabled" != "true" ] && [ "$enabled" != "false" ] && enabled="true"
+        [[ "$created" =~ ^[0-9]+$ ]] || created=$(date +%s)
 
-    # Always load upstreams alongside secrets (both feed into config)
-    load_upstreams
+        expires="${expires//[$' \t\r']/}"
+        if [ -z "$expires" ] || [ "$expires" = "0" ]; then
+            expires=0
+        elif _valid_expiry "$expires"; then
+            expires="$_VALID_VALUE"
+        else
+            # Not a real date. Keep it visible and turn the user off: nobody can tell
+            # whether the access was meant to be over, and the engine rejects the config.
+            enabled="false"
+        fi
+
+        ad_tag="${ad_tag%$'\r'}"
+        [[ "$ad_tag" =~ ^[0-9a-fA-F]{32}$ ]] || ad_tag=""
+        _DB_LABELS+=("$label")
+        _DB_ROWS+=("${secret}|${created}|${enabled}|${max_conns}|${max_ips}|${quota}|${expires}|${notes}|${ad_tag}")
+    done < "$SECRETS_FILE"
+    return 0
 }
 
 # Arrays for upstream management
@@ -1162,22 +1452,18 @@ declare -a UPSTREAM_ENABLED=()
 save_upstreams() {
     mkdir -p "$INSTALL_DIR"
 
-    local tmp
-    tmp=$(_mktemp) || { log_error "Cannot create temp file"; return 1; }
-
-    echo "# MTProxyMax Upstreams Database — v${VERSION}" > "$tmp"
-    echo "# Format: NAME|TYPE|ADDR|USER|PASS|WEIGHT|IFACE|ENABLED" >> "$tmp"
-    echo "# DO NOT EDIT MANUALLY — use 'mtproxymax upstream' commands" >> "$tmp"
-
-    if [ ${#UPSTREAM_NAMES[@]} -gt 0 ]; then
-        local i
-        for i in "${!UPSTREAM_NAMES[@]}"; do
-            echo "${UPSTREAM_NAMES[$i]}|${UPSTREAM_TYPES[$i]}|${UPSTREAM_ADDRS[$i]}|${UPSTREAM_USERS[$i]}|${UPSTREAM_PASSES[$i]}|${UPSTREAM_WEIGHTS[$i]}|${UPSTREAM_IFACES[$i]}|${UPSTREAM_ENABLED[$i]}" >> "$tmp"
-        done
-    fi
-
-    chmod 600 "$tmp"
-    mv "$tmp" "$UPSTREAMS_FILE"
+    local i text="# MTProxyMax Upstreams Database — v${VERSION}
+# Format: NAME|TYPE|ADDR|USER|PASS|WEIGHT|IFACE|ENABLED
+# DO NOT EDIT MANUALLY — use 'mtproxymax upstream' commands
+"
+    for i in "${!UPSTREAM_NAMES[@]}"; do
+        text+="${UPSTREAM_NAMES[$i]}|${UPSTREAM_TYPES[$i]}|${UPSTREAM_ADDRS[$i]}|${UPSTREAM_USERS[$i]}|${UPSTREAM_PASSES[$i]}|${UPSTREAM_WEIGHTS[$i]}|${UPSTREAM_IFACES[$i]}|${UPSTREAM_ENABLED[$i]}"$'\n'
+    done
+    _replace_file_checked "$UPSTREAMS_FILE" "$text" || {
+        log_error "Could not write ${UPSTREAMS_FILE} (is the disk full?). It was not changed."
+        load_upstreams
+        return 1
+    }
 }
 
 # Load upstreams database
@@ -1450,11 +1736,53 @@ build_faketls_secret() {
 # Generate telemt config. Optional arg is the destination file (defaults to the
 # primary config.toml). Instance configs are written straight to their own file
 # instead of being routed through config.toml, which the running engine watches.
+#
+# Settings, users and upstreams are read from the disk again while the config lock is
+# held, so a command that started earlier can never publish an older user list. Save
+# before you call this. Returns 1, with the old config still in place, when the new one
+# could not be written or the running engine refuses it.
 generate_telemt_config() {
     local dest="${1:-${CONFIG_DIR}/config.toml}"
     mkdir -p "$CONFIG_DIR"
     chmod 700 "$CONFIG_DIR"
+    case "$dest" in
+        "${CONFIG_DIR}/config.toml" | "${CONFIG_DIR}"/config-*.toml) ;;
+        # Not a live config: the WEB import baseline, whose caller holds the config lock.
+        *) _render_telemt_config "$dest"; return ;;
+    esac
+    (
+        umask 077
+        _lock_config_for_publish || exit 1
+        _WEB_RESTORE_LOCK_HELD=true
+        port="$PROXY_PORT" mport="$PROXY_METRICS_PORT"
+        load_settings || exit 1
+        if [ "$dest" != "${CONFIG_DIR}/config.toml" ]; then
+            # Warnings about users were shown for the primary config already
+            log_warn() { :; }
+            PROXY_PORT="$port" PROXY_METRICS_PORT="$mport"
+        fi
+        if [ -f "$SECRETS_FILE" ]; then load_secrets; fi
 
+        # Build config in a temp file first, next to the live one
+        tmp=$(_mktemp "$CONFIG_DIR") || { log_error "Cannot create temp file for config"; exit 1; }
+        result=0
+        if ! _render_telemt_config "$tmp"; then
+            log_error "Could not write the new engine config (is the disk full?). The current one was kept."
+            result=1
+        elif [ "$dest" = "${CONFIG_DIR}/config.toml" ]; then
+            _publish_primary_telemt_config "$tmp" "$dest" || result=1
+        else
+            _publish_config_file "$tmp" "$dest" || result=1
+        fi
+        rm -f "$tmp"
+        exit "$result"
+    )
+}
+
+# Write the engine config for the loaded settings, users and upstreams to file $1.
+# Returns 1 when the file is not complete.
+_render_telemt_config() {
+    local tmp="$1"
     local raw_domain="${PROXY_DOMAIN:-cloudflare.com}"
     local domain="${raw_domain%%,*}"
     domain="${domain// /}"
@@ -1500,7 +1828,6 @@ generate_telemt_config() {
         fi
     fi
     local metrics_port="${PROXY_METRICS_PORT:-9090}"
-    local stats_port=$((metrics_port < 65535 ? metrics_port + 1 : 65534))
 
     local domains_toml=""
     if [[ "$raw_domain" == *","* ]]; then
@@ -1519,10 +1846,6 @@ generate_telemt_config() {
         r_check=131072
         r_win=180
     fi
-
-    # Build config in a temp file for atomic write (same-dir for atomic mv)
-    local tmp
-    tmp=$(_mktemp "$CONFIG_DIR") || { log_error "Cannot create temp file for config"; return 1; }
 
     cat > "$tmp" << TOML_EOF
 # MTProxyMax — telemt configuration
@@ -1556,10 +1879,13 @@ listen_addr_ipv6 = "$(_toml_escape "${PROXY_BIND_IPV6:-::}")"
 proxy_protocol = ${PROXY_PROTOCOL:-false}
 $([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo "proxy_protocol_trusted_cidrs = [$(echo "$(_toml_escape "$PROXY_PROTOCOL_TRUSTED_CIDRS")" | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/[[:space:]]*,[[:space:]]*/", "/g;s/^/"/;s/$/"/' )]")
 metrics_listen = "127.0.0.1:${metrics_port}"
-internal_stats_listen = "127.0.0.1:${stats_port}"
-stats_listen = "127.0.0.1:${stats_port}"
 metrics_whitelist = ["127.0.0.1", "::1"]
 $([ -n "${CLIENT_MSS}" ] && echo "client_mss = \"${CLIENT_MSS}\"")
+
+# The manager does not use the engine API. Left out, the engine opens it on every
+# address, without a password, on a port that a second engine then cannot open.
+[server.api]
+enabled = false
 
 [timeouts]
 client_handshake = 30
@@ -1586,82 +1912,50 @@ ignore_time_skew = false
 [access.users]
 TOML_EOF
 
-    # Append enabled secrets
-    local i
+    # Append enabled secrets, and per-user limits (only sections with non-zero values)
+    local i label value users="" conns="" ips="" quota="" expires="" adtags=""
     for i in "${!SECRETS_LABELS[@]}"; do
+        label="${SECRETS_LABELS[$i]}"
+        value="${SECRETS_EXPIRES[$i]:-0}"
+        if ! _valid_expiry "$value"; then
+            log_warn "User '${label}' is off: its expiry date '${value}' does not exist. Set a real one (mtproxymax secret setlimit ${label} expires YYYY-MM-DD), then run: mtproxymax secret enable ${label}"
+            continue
+        fi
         [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-        echo "${SECRETS_LABELS[$i]} = \"${SECRETS_KEYS[$i]}\"" >> "$tmp"
+        users+="${label} = \"${SECRETS_KEYS[$i]}\""$'\n'
+        [ "$_VALID_VALUE" = "0" ] || expires+="${label} = \"${_VALID_VALUE}\""$'\n'
+        if _valid_uint_limit "${SECRETS_MAX_CONNS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            conns+="${label} = ${_VALID_VALUE}"$'\n'
+        fi
+        if _valid_uint_limit "${SECRETS_MAX_IPS[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            ips+="${label} = ${_VALID_VALUE}"$'\n'
+        fi
+        if _valid_uint_limit "${SECRETS_QUOTA[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
+            quota+="${label} = ${_VALID_VALUE}"$'\n'
+        fi
+        value="${SECRETS_AD_TAGS[$i]:-}"
+        value="${value//[[:space:]]/}"
+        value="${value,,}"
+        [[ "$value" =~ ^[0-9a-f]{32}$ ]] && adtags+="${label} = \"${value}\""$'\n'
     done
-
-    # Append per-user limits (only sections with non-zero values)
-    local has_conns=false has_ips=false has_quota=false has_expires=false has_adtags=false
-    for i in "${!SECRETS_LABELS[@]}"; do
-        [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-        [ "${SECRETS_MAX_CONNS[$i]:-0}" != "0" ] && has_conns=true
-        [ "${SECRETS_MAX_IPS[$i]:-0}" != "0" ] && has_ips=true
-        [ "${SECRETS_QUOTA[$i]:-0}" != "0" ] && has_quota=true
-        [ "${SECRETS_EXPIRES[$i]:-0}" != "0" ] && has_expires=true
-        [ -n "${SECRETS_AD_TAGS[$i]:-}" ] && has_adtags=true
-    done
-
-    if $has_conns; then
-        echo "" >> "$tmp"
-        echo "[access.user_max_tcp_conns]" >> "$tmp"
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-            [ "${SECRETS_MAX_CONNS[$i]:-0}" != "0" ] || continue
-            echo "${SECRETS_LABELS[$i]} = ${SECRETS_MAX_CONNS[$i]}" >> "$tmp"
-        done
+    if [ -z "$users" ]; then
+        # The engine refuses a config without users and goes on serving the old ones, so
+        # a removed key would still work. Nobody knows this key.
+        value=$(sed -n "s/^\"${_PLACEHOLDER_USER}\" = \"\([0-9a-f]\{32\}\)\"\$/\1/p" "${CONFIG_DIR}/config.toml" 2>/dev/null | head -n 1 || true)
+        users="\"${_PLACEHOLDER_USER}\" = \"${value:-$(generate_secret)}\""$'\n'
+        [ -e "${CONFIG_DIR}/.web-import.json" ] ||
+            log_warn "No enabled user is left: nobody can connect until you add or enable one"
     fi
+    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ] || quota=""
 
-    if $has_ips; then
-        echo "" >> "$tmp"
-        echo "[access.user_max_unique_ips]" >> "$tmp"
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-            [ "${SECRETS_MAX_IPS[$i]:-0}" != "0" ] || continue
-            echo "${SECRETS_LABELS[$i]} = ${SECRETS_MAX_IPS[$i]}" >> "$tmp"
-        done
-    fi
-
-    if $has_quota && [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-        echo "" >> "$tmp"
-        echo "[access.user_data_quota]" >> "$tmp"
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-            [ "${SECRETS_QUOTA[$i]:-0}" != "0" ] || continue
-            echo "${SECRETS_LABELS[$i]} = ${SECRETS_QUOTA[$i]}" >> "$tmp"
-        done
-    fi
-
-    if $has_expires; then
-        echo "" >> "$tmp"
-        echo "[access.user_expirations]" >> "$tmp"
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-            [ "${SECRETS_EXPIRES[$i]:-0}" != "0" ] || continue
-            echo "${SECRETS_LABELS[$i]} = \"${SECRETS_EXPIRES[$i]}\"" >> "$tmp"
-        done
-    fi
-
-    if $has_adtags; then
-        echo "" >> "$tmp"
-        echo "[access.user_ad_tags]" >> "$tmp"
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-            local _uat="${SECRETS_AD_TAGS[$i]:-}"
-            _uat=$(echo "$_uat" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-            [[ "$_uat" =~ ^[0-9a-f]{32}$ ]] || continue
-            echo "${SECRETS_LABELS[$i]} = \"${_uat}\"" >> "$tmp"
-        done
-    fi
-
-    local rate_toml; rate_toml=$(_emit_tunings_for_section "rate_limit" 2>/dev/null || true)
-    if [ -n "$rate_toml" ]; then
-        echo "" >> "$tmp"
-        echo "[rate_limit]" >> "$tmp"
-        echo "$rate_toml" >> "$tmp"
-    fi
+    {
+        printf '%s' "$users"
+        [ -z "$conns" ] || printf '\n[access.user_max_tcp_conns]\n%s' "$conns"
+        [ -z "$ips" ] || printf '\n[access.user_max_unique_ips]\n%s' "$ips"
+        [ -z "$quota" ] || printf '\n[access.user_data_quota]\n%s' "$quota"
+        [ -z "$expires" ] || printf '\n[access.user_expirations]\n%s' "$expires"
+        [ -z "$adtags" ] || printf '\n[access.user_ad_tags]\n%s' "$adtags"
+    } >> "$tmp" || return 1
 
     # Append enabled upstream entries
     local _has_enabled_up=false
@@ -1701,10 +1995,13 @@ TOML_EOF
             local _tentry _tsec
             _tentry=$(_tune_lookup "$_tp" 2>/dev/null) || continue
             IFS=':' read -r _ _tsec _ <<< "$_tentry"
+            # The engine has no such section and ignores it
             [ "$_tsec" = "rate_limit" ] && continue
             [ -n "$_tsec" ] || _tsec="general"
             local _tv_out
-            if [[ "$_tv" =~ ^(true|false|[0-9]+)$ ]]; then
+            if _valid_uint_limit "$_tv" 9223372036854775807; then
+                _tv_out="$_VALID_VALUE"
+            elif [[ "$_tv" =~ ^(true|false)$ ]]; then
                 _tv_out="$_tv"
             else
                 _tv_out="\"$(_toml_escape "$_tv")\""
@@ -1725,28 +2022,24 @@ TOML_EOF
                     print
                 }
                 END { if (in_sec && !replaced) print line_out }
-            ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp"
+            ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp" || { rm -f "${tmp}.new"; return 1; }
         done < "$_TUNE_FILE"
     fi
 
-    chmod 600 "$tmp"
-    [ -f "$tmp" ] || { log_error "Config generation produced no output"; return 1; }
-    local result=0
-    if [ "$dest" = "${CONFIG_DIR}/config.toml" ]; then
-        _publish_primary_telemt_config "$tmp" "$dest" || result=$?
-    else
-        { cat "$tmp" > "$dest" && chmod 600 "$dest"; } || result=$?
-    fi
-    rm -f "$tmp"
-    return "$result"
+    # The last line proves that everything before it was written
+    printf '\n%s\n' "$_CONFIG_END" >> "$tmp" || return 1
+    chmod 600 "$tmp" && [ "$(tail -n 1 "$tmp" 2>/dev/null)" = "$_CONFIG_END" ]
 }
 
-_WEB_RESTORE_LOCK_HELD=false
+_CONFIG_END="# End of configuration"
+# User name that keeps the engine running while no user is enabled. The dot cannot occur
+# in a real label. Never show it in lists, links or reports.
+_PLACEHOLDER_USER="no-users.mtproxymax"
 
 _lock_config_for_publish() {
     [ "$_WEB_RESTORE_LOCK_HELD" != true ] || return 0
     exec 8>>"${CONFIG_DIR}/.config.lock" || return 1
-    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    _lock_fd 8 20 || { log_error "Telemt configuration is in use. Try again."; return 1; }
 }
 
 _publish_primary_telemt_config() (
@@ -1756,11 +2049,106 @@ _publish_primary_telemt_config() (
     if [ -e "$state" ] || [ -L "$state" ]; then
         chmod 600 "$candidate" || return 1
         _telemt_web_config merge "$candidate" "$state" "$dest" || return 1
-        cat "$candidate" > "$dest"
-        return $?
     fi
-    cat "$candidate" > "$dest" && chmod 600 "$dest"
+    _publish_config_file "$candidate" "$dest"
 )
+
+# Does the running engine refuse this config? Prints its reason, without the quoted
+# source lines and keys. A stopped, restarting or older engine cannot answer and never
+# blocks a config. $1 must be a file in CONFIG_DIR, which the container mounts.
+_engine_rejects_config() {
+    local _out
+    _out=$(docker exec "$CONTAINER_NAME" telemt healthcheck "/etc/telemt/$(basename "$1")" --mode liveness 2>&1) && return 1
+    [[ "$_out" == *"config load failed"* ]] || return 1
+    printf '%s\n' "$_out" | { grep -v '|' || true; } | tr -s '\n ' ' ' | sed -E 's/.*config load failed: //' | _hide_secrets
+    return 0
+}
+
+# Remove keys and links from text that will be shown
+_hide_secrets() {
+    sed -E 's#(tg://|https?://t\.me/)[^[:space:]]*#<link hidden>#g; s/[0-9a-fA-F]{32,}/<hidden>/g'
+}
+
+# Put a complete config in place. The file keeps its inode, because the engine reads it
+# through a bind mount; when the write fails the previous content is put back. The
+# caller holds the config lock.
+_publish_config_file() {
+    local candidate="$1" dest="$2" text old="" had_old=false reason
+    text=$(cat "$candidate"; echo x)
+    [ "${#text}" -gt 2 ] || { log_error "The new engine config is empty. The current one was kept."; return 1; }
+    if reason=$(_engine_rejects_config "$candidate"); then
+        log_error "The engine refused the new configuration: ${reason}"
+        log_error "The previous configuration is still in use"
+        return 1
+    fi
+    if [ -f "$dest" ]; then had_old=true; old=$(cat "$dest"; echo x); fi
+
+    if { cat "$candidate" > "$dest"; } 2>/dev/null && [ "$(cat "$dest"; echo x)" = "$text" ]; then
+        # An imported WEB config keeps the mode its admin gave it
+        [ "$dest" = "${CONFIG_DIR}/config.toml" ] && [ -e "${CONFIG_DIR}/.web-import.json" ] || chmod 600 "$dest"
+        [ "$dest" != "${CONFIG_DIR}/config.toml" ] || _note_engine_config "$had_old" "$old"
+        return 0
+    fi
+    log_error "Could not write ${dest} (is the disk full?)"
+    if [ "$had_old" = true ]; then
+        # The candidate is what filled the disk
+        rm -f "$candidate"
+        printf '%s' "${old%x}" 2>/dev/null > "$dest" && [ "$(cat "$dest"; echo x)" = "$old" ] ||
+            log_error "The previous config could not be put back. Free some disk space, then run: mtproxymax restart"
+    fi
+    return 1
+}
+
+# The engine applies users, their limits, links and ad-tags while it runs. It reads the
+# rest only when it starts. This is a checksum of that rest, for a config on stdin.
+# fake_cert_len is left out: it follows the cover site and must not ask for restarts.
+_config_cold_signature() {
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        /^\[/ {
+            section = $0
+            if ($0 ~ /^\[\[/) { n[$0]++; section = section n[$0] }
+            hot = ($0 ~ /^\[access\.user/ || $0 == "[general.links]" || $0 ~ /^\[\[?web[].]/)
+            next
+        }
+        hot || /^(ad_tag|log_level|fake_cert_len)[[:space:]]*=/ { next }
+        { print section, $0 }
+    ' | sort | cksum
+}
+
+# Remember when the part that needs a restart last changed. $1/$2: was there a config
+# before this one, and its text (ending in x).
+_note_engine_config() {
+    local state="${STATS_DIR}/.engine_config_state" sum size now old_sum="" old_size="" changed=0
+    read -r sum size <<< "$(_config_cold_signature < "${CONFIG_DIR}/config.toml")"
+    [ -n "$size" ] || return 0
+    if [ -f "$state" ]; then
+        read -r old_sum old_size changed < "$state" || true
+    elif [ "$1" = true ]; then
+        read -r old_sum old_size <<< "$(printf '%s' "${2%x}" | _config_cold_signature)"
+    else
+        old_sum="$sum" old_size="$size"
+    fi
+    [[ "$changed" =~ ^[0-9]+$ ]] || changed=0
+    if [ "$sum $size" != "$old_sum $old_size" ]; then
+        now=$(date +%s)
+        changed="$now"
+    elif [ -f "$state" ]; then
+        return 0
+    fi
+    mkdir -p "$STATS_DIR" 2>/dev/null || true
+    { printf '%s %s %s\n' "$sum" "$size" "$changed" > "$state"; } 2>/dev/null || true
+}
+
+# Is the engine still running with older settings that only a restart replaces?
+_engine_restart_pending() {
+    local changed="" started
+    read -r _ _ changed 2>/dev/null < "${STATS_DIR}/.engine_config_state" || return 1
+    [[ "$changed" =~ ^[1-9][0-9]*$ ]] || return 1
+    started=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER_NAME" 2>/dev/null) || return 1
+    started=$(_iso_to_epoch "$started")
+    [ "${started:-0}" -gt 0 ] 2>/dev/null && [ "$started" -lt "$changed" ]
+}
 
 # Get comma-separated quoted list of enabled labels for config
 get_enabled_labels_quoted() {
@@ -1805,6 +2193,10 @@ _fetch_metrics() {
         _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mtproxymax 2>/dev/null | head -1)
         [ -n "$_cip" ] && _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://${_cip}:${mport}/metrics" 2>/dev/null) || true
     fi
+    # Not a user: see _PLACEHOLDER_USER
+    if [[ "$_METRICS_CACHE" == *"$_PLACEHOLDER_USER"* ]]; then
+        _METRICS_CACHE=$(printf '%s\n' "$_METRICS_CACHE" | grep -vF "$_PLACEHOLDER_USER" || true)
+    fi
     _METRICS_CACHE_AGE=$now
     [ -n "$_METRICS_CACHE" ] && echo "$_METRICS_CACHE" && return 0
     return 1
@@ -1815,8 +2207,12 @@ _fetch_metrics() {
 traffic_tracking_setup() {
     local port="${PROXY_PORT:-443}"
 
-    if [ "$_TRACKED_PORT" = "$port" ] && \
-       iptables -C "$IPTABLES_CHAIN" -p tcp --dport "$port" -m comment --comment "mtproxymax-in" 2>/dev/null; then
+    # Building the chain again would reset its counters
+    if iptables -C "$IPTABLES_CHAIN" -p tcp --dport "$port" -m comment --comment "mtproxymax-in" 2>/dev/null && \
+       iptables -C "$IPTABLES_CHAIN" -p tcp --sport "$port" -m comment --comment "mtproxymax-out" 2>/dev/null && \
+       iptables -C INPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null && \
+       iptables -C OUTPUT -j "$IPTABLES_CHAIN" -m comment --comment "mtproxymax" 2>/dev/null; then
+        _TRACKED_PORT="$port"
         return 0
     fi
 
@@ -2041,15 +2437,19 @@ _flock_supports_wait() {
 # Returns 0 when the lock is held, non-zero when it could not be taken. A host with no
 # flock at all proceeds unlocked, which is the long-standing behaviour in that case.
 _lock_fd() {
-    local _fd="${1:?file descriptor required}"
+    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _end
     command -v flock >/dev/null 2>&1 || return 0
     if _flock_supports_wait; then
-        flock -w 5 "$_fd" 2>/dev/null
-    else
-        # busybox: -w is unavailable, so take the lock without waiting rather than not
-        # locking at all. Losing the 5s grace period is far better than skipping the lock.
-        flock -n "$_fd" 2>/dev/null
+        flock -w "$_wait" "$_fd" 2>/dev/null
+        return
     fi
+    # busybox: -w is unavailable, so ask again until the time is up. Giving up at once
+    # would make two commands started together fail on Alpine.
+    _end=$((SECONDS + _wait))
+    until flock -n "$_fd" 2>/dev/null; do
+        [ "$SECONDS" -lt "$_end" ] || return 1
+        sleep 0.1 2>/dev/null || sleep 1
+    done
 }
 
 # One-shot flush of traffic counters to disk (for use before stop/restart)
@@ -2372,7 +2772,7 @@ secret_remove() {
     save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
 
     log_success "Secret '${label}' removed"
@@ -2403,7 +2803,7 @@ secret_add_batch() {
 
     # Single hot-reload after all additions
     if [ "$no_restart" != "true" ] && [ "${added:-0}" -gt 0 ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
 
     echo ""
@@ -2460,7 +2860,7 @@ secret_remove_batch() {
 
     # Single hot-reload after all removals
     if [ "$no_restart" != "true" ] && [ "${removed:-0}" -gt 0 ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
 
     echo ""
@@ -2582,7 +2982,7 @@ secret_rotate() {
     SECRETS_CREATED[$idx]="$(date +%s)"
 
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
 
     local full_secret
     full_secret=$(build_faketls_secret "$new_secret")
@@ -2622,6 +3022,10 @@ secret_toggle() {
         return 1
     fi
 
+    if [ "$action" = enable ] || { [ "$action" = toggle ] && [ "${SECRETS_ENABLED[$idx]}" != "true" ]; }; then
+        _check_expiry_is_real "$idx" || return 1
+    fi
+
     local _will_disable=false
     case "$action" in
         enable)  SECRETS_ENABLED[$idx]="true" ;;
@@ -2651,10 +3055,18 @@ secret_toggle() {
         fi
     fi
 
+    local _now="${SECRETS_ENABLED[$idx]}"
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
 
-    log_success "Secret '${label}' is now ${SECRETS_ENABLED[$idx]}"
+    log_success "Secret '${label}' is now ${_now}"
+}
+
+# A user with an impossible expiry date stays off until the date is fixed. $1 is an index.
+_check_expiry_is_real() {
+    _valid_expiry "${SECRETS_EXPIRES[$1]:-0}" && return 0
+    log_error "The expiry date of '${SECRETS_LABELS[$1]}' (${SECRETS_EXPIRES[$1]}) does not exist. Set a real one first: mtproxymax secret setlimit ${SECRETS_LABELS[$1]} expires YYYY-MM-DD"
+    return 1
 }
 
 # Get proxy link for a specific secret
@@ -2717,41 +3129,38 @@ secret_set_limits() {
         return 1
     fi
 
-    # Update only provided values (validate numeric)
+    # Check every value before the first change
     if [ -n "$max_conns" ]; then
-        [[ "$max_conns" =~ ^[0-9]+$ ]] || { log_error "Max connections must be a number"; return 1; }
-        [ "$max_conns" -gt 1000000 ] && { log_error "Max connections cannot exceed 1000000"; return 1; }
+        _valid_uint_limit "$max_conns" || { log_error "Max connections must be a number from 0 to 1000000"; return 1; }
+        max_conns="$_VALID_VALUE"
+    fi
+    if [ -n "$max_ips" ]; then
+        _valid_uint_limit "$max_ips" || { log_error "Max IPs must be a number from 0 to 1000000"; return 1; }
+        max_ips="$_VALID_VALUE"
+    fi
+    if [ -n "$quota" ]; then
+        quota=$(parse_human_bytes "$quota") || { log_error "Invalid quota format (e.g. 5G, 500M, 0)"; return 1; }
+        _valid_uint_limit "$quota" 9223372036854775807 || { log_error "Quota is too large"; return 1; }
+        quota="$_VALID_VALUE"
+    fi
+    if [ -n "$expires" ]; then
+        _valid_expiry "$expires" || { log_error "Invalid expiry '${expires}' (use an existing date YYYY-MM-DD, or 0 for never)"; return 1; }
+        expires="$_VALID_VALUE"
+    fi
+
+    # Update only provided values
+    if [ -n "$max_conns" ]; then
         [ "$max_conns" -gt 0 ] && [ "$max_conns" -lt 5 ] && log_warn "Telegram uses ~3 connections per device; values below 5 may break connectivity"
         SECRETS_MAX_CONNS[$idx]="$max_conns"
     fi
-    if [ -n "$max_ips" ]; then
-        [[ "$max_ips" =~ ^[0-9]+$ ]] || { log_error "Max IPs must be a number"; return 1; }
-        [ "$max_ips" -gt 1000000 ] && { log_error "Max IPs cannot exceed 1000000"; return 1; }
-        SECRETS_MAX_IPS[$idx]="$max_ips"
-    fi
-    if [ -n "$quota" ]; then
-        local quota_bytes
-        quota_bytes=$(parse_human_bytes "$quota") || { log_error "Invalid quota format (e.g. 5G, 500M, 0)"; return 1; }
-        SECRETS_QUOTA[$idx]="$quota_bytes"
-    fi
-    if [ -n "$expires" ]; then
-        if [ "$expires" = "0" ] || [ "$expires" = "never" ]; then
-            SECRETS_EXPIRES[$idx]="0"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            # Date only — append time component for RFC 3339
-            SECRETS_EXPIRES[$idx]="${expires}T23:59:59Z"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
-            SECRETS_EXPIRES[$idx]="$expires"
-        else
-            log_error "Invalid expiry format (use YYYY-MM-DD or 0 for never)"
-            return 1
-        fi
-    fi
+    [ -z "$max_ips" ] || SECRETS_MAX_IPS[$idx]="$max_ips"
+    [ -z "$quota" ] || SECRETS_QUOTA[$idx]="$quota"
+    [ -z "$expires" ] || SECRETS_EXPIRES[$idx]="$expires"
 
     save_secrets || return 1
 
     if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
 
     log_success "Limits updated for '${label}'"
@@ -2817,9 +3226,9 @@ secret_set_adtag() {
     [ "$idx" = "-1" ] && { log_error "Secret '${label}' not found"; return 1; }
 
     SECRETS_AD_TAGS[$idx]="$ad_tag"
-    save_secrets
+    save_secrets || return 1
     if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
     log_success "Set per-secret ad-tag '${ad_tag}' for secret '${label}'"
     audit_log "secret adtag set ${label} ${ad_tag}"
@@ -2836,9 +3245,9 @@ secret_clear_adtag() {
     [ "$idx" = "-1" ] && { log_error "Secret '${label}' not found"; return 1; }
 
     SECRETS_AD_TAGS[$idx]=""
-    save_secrets
+    save_secrets || return 1
     if [ "$no_restart" != "true" ]; then
-        reload_proxy_config
+        reload_proxy_config || return 1
     fi
     log_success "Cleared per-secret ad-tag for secret '${label}' (reverted to global default)"
     audit_log "secret adtag clear ${label}"
@@ -2860,11 +3269,12 @@ secret_reenable() {
     fi
 
     # Re-enable
+    _check_expiry_is_real "$idx" || return 1
     SECRETS_ENABLED[$idx]="true"
-    save_secrets
+    local _quota="${SECRETS_QUOTA[$idx]:-0}"
+    save_secrets || return 1
 
     # Offer quota reset
-    local _quota="${SECRETS_QUOTA[$idx]:-0}"
     if [ "$_quota" -gt 0 ] 2>/dev/null; then
         echo -en "  ${BOLD}Reset traffic counter for quota? [y/N]:${NC} "
         local _ans; read -r _ans
@@ -2879,9 +3289,9 @@ secret_reenable() {
 
     load_settings 2>/dev/null || true
     if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-        restart_proxy_container 2>/dev/null || true
+        restart_proxy_container || return 1
     else
-        reload_proxy_config 2>/dev/null || true
+        reload_proxy_config || return 1
     fi
     log_success "Secret '${label}' re-enabled"
 }
@@ -3069,7 +3479,7 @@ secret_rename() {
 
     SECRETS_LABELS[$idx]="$new_label"
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
     log_success "Secret renamed: '${old_label}' → '${new_label}'"
 }
 
@@ -3094,8 +3504,9 @@ secret_clone() {
         [ "${SECRETS_LABELS[$i]}" = "$new_label" ] && { log_error "Secret '${new_label}' already exists"; return 1; }
     done
 
+    local new_secret; new_secret=$(generate_secret)
     SECRETS_LABELS+=("$new_label")
-    SECRETS_KEYS+=("$(generate_secret)")
+    SECRETS_KEYS+=("$new_secret")
     SECRETS_CREATED+=("$(date +%s)")
     SECRETS_ENABLED+=("true")
     SECRETS_MAX_CONNS+=("${SECRETS_MAX_CONNS[$idx]:-0}")
@@ -3106,10 +3517,10 @@ secret_clone() {
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
 
     local full_secret server_ip
-    full_secret=$(build_faketls_secret "${SECRETS_KEYS[${#SECRETS_KEYS[@]}-1]}")
+    full_secret=$(build_faketls_secret "$new_secret")
     server_ip=$(get_public_ip)
     log_success "Secret '${new_label}' cloned from '${src_label}'"
     echo -e "  ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
@@ -3120,7 +3531,8 @@ secret_clone() {
 secret_bulk_extend() {
     local days="$1"
     [ -z "$days" ] && { log_error "Usage: mtproxymax secret bulk-extend <days>"; return 1; }
-    [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || { log_error "Days must be a positive number"; return 1; }
+    _valid_uint_limit "$days" 36500 && [ "$_VALID_VALUE" != 0 ] || { log_error "Days must be a number from 1 to 36500"; return 1; }
+    days="$_VALID_VALUE"
 
     local now_epoch extended=0
     now_epoch=$(date +%s)
@@ -3129,6 +3541,10 @@ secret_bulk_extend() {
     for i in "${!SECRETS_LABELS[@]}"; do
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
+        if ! _valid_expiry "$exp"; then
+            log_warn "Skipped '${SECRETS_LABELS[$i]}': its expiry date '${exp}' does not exist"
+            continue
+        fi
 
         local base_epoch was_expired=false
         base_epoch=$(_iso_to_epoch "$exp")
@@ -3140,7 +3556,10 @@ secret_bulk_extend() {
         local new_epoch=$((base_epoch + days * 86400))
         local new_date
         new_date=$(_utc_from_epoch "$new_epoch" '+%Y-%m-%dT23:59:59Z')
-        [ -z "$new_date" ] && continue
+        if ! _valid_expiry "$new_date" || [ "$_VALID_VALUE" = 0 ]; then
+            log_warn "Skipped '${SECRETS_LABELS[$i]}': the new date would be out of range"
+            continue
+        fi
 
         SECRETS_EXPIRES[$i]="$new_date"
         if [ "${SECRETS_ENABLED[$i]}" = "false" ] && [ "$was_expired" = "true" ]; then
@@ -3151,8 +3570,8 @@ secret_bulk_extend() {
     done
 
     if [ "${extended:-0}" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
         log_success "Extended ${extended} secret(s) by ${days} days"
     else
         log_info "No secrets with expiry dates to extend"
@@ -3214,16 +3633,15 @@ secret_import() {
             ad_tag="$col10"
         fi
         [ "$enabled" = "false" ] || enabled="true"
-        [[ "${max_conns:-0}" =~ ^[0-9]+$ ]] || max_conns=0
-        [[ "${max_ips:-0}" =~ ^[0-9]+$ ]] || max_ips=0
-        [[ "${quota:-0}" =~ ^[0-9]+$ ]] || quota=0
-        if [ -z "${expires:-}" ] || [ "$expires" = "0" ]; then
-            expires="0"
-        elif [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            expires="${expires}T23:59:59Z"
-        elif ! [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
-            expires="0"
-        fi
+        # A limit that cannot be read must not turn into "no limit"
+        if ! _valid_uint_limit "${max_conns:-0}"; then log_warn "Skipping ${label}: invalid connection limit '${max_conns}'"; continue; fi
+        max_conns="$_VALID_VALUE"
+        if ! _valid_uint_limit "${max_ips:-0}"; then log_warn "Skipping ${label}: invalid IP limit '${max_ips}'"; continue; fi
+        max_ips="$_VALID_VALUE"
+        if ! _valid_uint_limit "${quota:-0}" 9223372036854775807; then log_warn "Skipping ${label}: invalid quota '${quota}'"; continue; fi
+        quota="$_VALID_VALUE"
+        if ! _valid_expiry "${expires:-0}"; then log_warn "Skipping ${label}: invalid expiry '${expires}'"; continue; fi
+        expires="$_VALID_VALUE"
         notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"; notes="${notes//|/}"
         [[ "${ad_tag:-}" =~ ^[0-9a-fA-F]{32}$ ]] || ad_tag=""
 
@@ -3245,8 +3663,8 @@ secret_import() {
     ' "$file" 2>/dev/null)
 
     if [ "${added:-0}" -gt 0 ]; then
-        save_secrets
-        reload_proxy_config
+        save_secrets || return 1
+        reload_proxy_config || return 1
     fi
     log_success "Imported ${added} secrets (${skipped} skipped as duplicates)"
 }
@@ -3341,7 +3759,7 @@ secret_disable_expired() {
 
     if [ "${disabled:-0}" -gt 0 ]; then
         save_secrets || return 1
-        reload_proxy_config
+        reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
             telegram_send_message "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${disabled} user secret(s) whose expiration date passed:\n${_disabled_list}" || true
         fi
@@ -3355,7 +3773,8 @@ secret_disable_expired() {
 secret_extend() {
     local label="$1" days="$2"
     [ -z "$label" ] || [ -z "$days" ] && { log_error "Usage: mtproxymax secret extend <label> <days>"; return 1; }
-    [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || { log_error "Days must be a positive number"; return 1; }
+    _valid_uint_limit "$days" 36500 && [ "$_VALID_VALUE" != 0 ] || { log_error "Days must be a number from 1 to 36500"; return 1; }
+    days="$_VALID_VALUE"
 
     local idx=-1 i
     for i in "${!SECRETS_LABELS[@]}"; do
@@ -3365,8 +3784,8 @@ secret_extend() {
 
     local exp="${SECRETS_EXPIRES[$idx]:-0}"
     local base_epoch
-    if [ "$exp" = "0" ]; then
-        # No expiry set — extend from now
+    if [ "$exp" = "0" ] || ! _valid_expiry "$exp"; then
+        # No (usable) expiry set — extend from now
         base_epoch=$(date +%s)
     else
         base_epoch=$(_iso_to_epoch "$exp")
@@ -3379,13 +3798,13 @@ secret_extend() {
     local new_date
     new_date=$(_utc_from_epoch "$new_epoch" '+%Y-%m-%dT23:59:59Z')
 
-    [ -z "$new_date" ] && { log_error "Failed to compute new expiry date"; return 1; }
+    if ! _valid_expiry "$new_date" || [ "$_VALID_VALUE" = 0 ]; then log_error "Failed to compute new expiry date"; return 1; fi
 
     SECRETS_EXPIRES[$idx]="$new_date"
     # Re-enable if it was disabled due to expiry
     [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
     log_success "Secret '${label}' expiry extended by ${days}d → ${new_date%%T*}"
 }
 
@@ -3533,7 +3952,7 @@ secret_sort() {
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
-    save_secrets
+    save_secrets || return 1
     log_success "Secrets sorted by ${field}"
 }
 
@@ -3905,7 +4324,7 @@ secret_archive() {
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     echo "$archived_row" >> "$archive_file"
     chmod 600 "$archive_file"
-    reload_proxy_config
+    reload_proxy_config || return 1
     log_success "Secret '${label}' archived (restore with: mtproxymax secret unarchive ${label})"
 }
 
@@ -3927,6 +4346,7 @@ secret_unarchive() {
         [ "${SECRETS_LABELS[$i]}" = "$label" ] && { log_error "Secret '${label}' already exists"; return 1; }
     done
 
+    local _l key created enabled mc mi q ex notes ad_tag
     IFS='|' read -r _l key created enabled mc mi q ex notes ad_tag <<< "$line"
     SECRETS_LABELS+=("$_l")
     SECRETS_KEYS+=("$key")
@@ -3949,7 +4369,7 @@ secret_unarchive() {
     mv "$tmp" "$archive_file"
     chmod 600 "$archive_file" 2>/dev/null || true
 
-    reload_proxy_config
+    reload_proxy_config || return 1
     log_success "Secret '${label}' restored from archive"
 }
 
@@ -4132,7 +4552,7 @@ secret_rename_prefix() {
     done
     if [ "$count" -gt 0 ]; then
         save_secrets || return 1
-        reload_proxy_config
+        reload_proxy_config || return 1
         log_success "Renamed ${count} secret(s) with prefix '${old_p}'"
     else
         log_info "No secrets found matching prefix '${old_p}'"
@@ -4721,8 +5141,9 @@ _apply_web_archive() (
     local merge_dirs=false was_running=false activating=false failed=false recovered=true
     [ "$mode" != restore ] || merge_dirs=true
     mkdir -p -- "$CONFIG_DIR" "$BACKUP_DIR" || return 1
+    _take_file_lock "${INSTALL_DIR}/.secrets.lock" || { log_error "The user list is in use by another command. Try again."; return 1; }
     exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
-    _lock_fd 7 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    _lock_fd 7 20 || { log_error "Telemt configuration is in use. Try again."; return 1; }
 
     for target in "${MIGRATION_FILES[@]}" "$SECRETS_FILE" "${INSTALL_DIR}/connection.log"; do
         source="$stage/$(basename "$target")"
@@ -5172,11 +5593,13 @@ secret_check_auto_rotate() {
 
     local now i
     now=$(date +%s)
-    local threshold=$((days * 86400))
+    local threshold=$((days * 86400)) label
+    # Every rotation saves, and a save can move users in the arrays
+    local -a labels=("${SECRETS_LABELS[@]}")
 
-    for i in "${!SECRETS_LABELS[@]}"; do
-        [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-        local label="${SECRETS_LABELS[$i]}"
+    for label in "${labels[@]}"; do
+        i=$(_get_secret_idx "$label")
+        [ "$i" != "-1" ] && [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
         # Check last auto-rotate time (if any) or use creation time
         local last; last=$(awk -F'|' -v u="$label" '$1==u{print $2; exit}' "$_AUTO_ROTATE_LOG")
         [ -z "$last" ] && last="${SECRETS_CREATED[$i]}"
@@ -5222,8 +5645,10 @@ template_save() {
     local name="$1" conns="${2:-0}" ips="${3:-0}" quota="${4:-0}" expires="${5:-0}" notes="${6:-}"
     [ -z "$name" ] && { log_error "Usage: mtproxymax template save <name> <conns> <ips> <quota> [expires] [notes]"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Name must be alphanumeric (max 32 chars)"; return 1; }
-    [[ "$conns" =~ ^[0-9]+$ ]] || { log_error "Conns must be a number"; return 1; }
-    [[ "$ips" =~ ^[0-9]+$ ]] || { log_error "IPs must be a number"; return 1; }
+    _valid_uint_limit "$conns" || { log_error "Conns must be a number from 0 to 1000000"; return 1; }
+    conns="$_VALID_VALUE"
+    _valid_uint_limit "$ips" || { log_error "IPs must be a number from 0 to 1000000"; return 1; }
+    ips="$_VALID_VALUE"
 
     # Parse quota (supports 10G, 500M, etc)
     local quota_bytes
@@ -5232,7 +5657,9 @@ template_save() {
     else
         quota_bytes=$(parse_human_bytes "$quota" 2>/dev/null) || { log_error "Invalid quota format: '${quota}'"; return 1; }
     fi
-    if [ -n "$expires" ] && [ "$expires" != "0" ] && ! [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}))?$ ]] && ! [[ "$expires" =~ ^[0-9]+$ ]]; then
+    _valid_uint_limit "$quota_bytes" 9223372036854775807 || { log_error "Quota is too large: '${quota}'"; return 1; }
+    quota_bytes="$_VALID_VALUE"
+    if ! [[ "$expires" =~ ^[0-9]+$ ]] && ! _valid_expiry "$expires"; then
         log_error "Invalid expiry in template: '${expires}'"
         return 1
     fi
@@ -5240,10 +5667,11 @@ template_save() {
 
     mkdir -p "$INSTALL_DIR"
     touch "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
-    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
-    awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
-    echo "${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}" >> "$tmp"
-    mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
+    local text; text=$(awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" 2>/dev/null || true)
+    _replace_file_checked "$_TEMPLATES_FILE" "${text}${text:+$'\n'}${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}"$'\n' || {
+        log_error "Could not write ${_TEMPLATES_FILE}. Nothing was changed."
+        return 1
+    }
     log_success "Template '${name}' saved: conns=${conns} ips=${ips} quota=${quota} expires=${expires:-never}"
 }
 
@@ -5289,13 +5717,14 @@ template_apply() {
     local line; line=$(awk -F'|' -v n="$name" '$1 == n {print; exit}' "$_TEMPLATES_FILE" 2>/dev/null || true)
     [ -z "$line" ] && { log_error "Template '${name}' not found"; return 1; }
 
+    local _tn tconns tips tquota texpires tnotes
     IFS='|' read -r _tn tconns tips tquota texpires tnotes <<< "$line"
     secret_set_limits "$label" "$tconns" "$tips" "$tquota" "$texpires" "false" || return 1
     if [ -n "$tnotes" ]; then
         local _idx; _idx=$(_get_secret_idx "$label")
         if [ "$_idx" != "-1" ]; then
             SECRETS_NOTES[$_idx]="$tnotes"
-            save_secrets
+            save_secrets || return 1
         fi
     fi
     log_success "Template '${name}' applied to '${label}'"
@@ -5307,6 +5736,20 @@ _get_secret_idx() {
         [ "${SECRETS_LABELS[$i]}" = "$label" ] && { echo "$i"; return; }
     done
     echo "-1"
+}
+
+# New keys for every user after a domain change. Backs up first: all old links stop working.
+_rotate_all_for_domain() {
+    local i
+    load_secrets
+    [ ${#SECRETS_LABELS[@]} -gt 0 ] || { log_error "No users to rotate"; return 1; }
+    create_backup >/dev/null || { log_error "Cannot create a backup. The keys were not changed."; return 1; }
+    for i in "${!SECRETS_LABELS[@]}"; do
+        SECRETS_KEYS[$i]=$(generate_secret)
+    done
+    save_secrets || { log_error "The keys were not changed"; return 1; }
+    reload_proxy_config || return 1
+    log_success "All secrets rotated — share new links with your users"
 }
 
 # ── Bulk rotate all secrets ──
@@ -5344,7 +5787,7 @@ secret_rotate_all() {
         count=$((count + 1))
     done
     save_secrets || return 1
-    reload_proxy_config
+    reload_proxy_config || return 1
     log_success "Rotated ${count} secret(s) — share new links with your users"
     audit_log "secret rotate --all (${count} secrets)"
 }
@@ -5448,17 +5891,21 @@ tune_set() {
         return 0
     fi
 
-    mkdir -p "$INSTALL_DIR"
-    touch "$_TUNE_FILE"; chmod 600 "$_TUNE_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${param}|" "$_TUNE_FILE" > "$tmp" 2>/dev/null || true
-    echo "${param}|${value}" >> "$tmp"
-    mv "$tmp" "$_TUNE_FILE"; chmod 600 "$_TUNE_FILE"
-    log_success "Tune '${param}' = ${value}"
-    if is_proxy_running; then
-        load_secrets
-        restart_proxy_container || true
+    # TOML has no leading zeros
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+        _valid_uint_limit "$value" 9223372036854775807 || { log_error "Value too large for '${param}'"; return 1; }
+        value="$_VALID_VALUE"
     fi
+
+    mkdir -p "$INSTALL_DIR"
+    engine_settings_begin
+    local text
+    text=$(grep -v "^${param}|" "$_TUNE_FILE" 2>/dev/null || true)
+    _replace_file_checked "$_TUNE_FILE" "${text}${text:+$'\n'}${param}|${value}"$'\n' || {
+        log_error "Could not write ${_TUNE_FILE}. Nothing was changed."
+        return 1
+    }
+    apply_engine_settings --restart "Tune '${param}' = ${value}"
 }
 
 tune_clear() {
@@ -5471,19 +5918,19 @@ tune_clear() {
         return 0
     fi
 
+    engine_settings_begin
     if [ "$param" = "all" ]; then
         rm -f "$_TUNE_FILE"
-        log_success "All tunings cleared"
+        apply_engine_settings --restart "All tunings cleared"
     else
         [[ "$param" =~ ^[A-Za-z0-9_]+$ ]] || { log_error "Invalid param name '${param}'"; return 1; }
-        local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
-        awk -F'|' -v p="$param" '$1 != p' "$_TUNE_FILE" > "$tmp" 2>/dev/null || true
-        mv "$tmp" "$_TUNE_FILE"; chmod 600 "$_TUNE_FILE"
-        log_success "Tune '${param}' cleared"
-    fi
-    if is_proxy_running; then
-        load_secrets
-        restart_proxy_container || true
+        local text
+        text=$(awk -F'|' -v p="$param" '$1 != p' "$_TUNE_FILE" 2>/dev/null || true)
+        _replace_file_checked "$_TUNE_FILE" "${text}${text:+$'\n'}" || {
+            log_error "Could not write ${_TUNE_FILE}. Nothing was changed."
+            return 1
+        }
+        apply_engine_settings --restart "Tune '${param}' cleared"
     fi
 }
 
@@ -5543,7 +5990,7 @@ run_verify() {
     }
 
     _check "Docker installed"           "command -v docker"
-    _check "Engine container running"   "is_proxy_running"
+    _check "Engine container running"   "[ \"\$(proxy_state)\" = running ]"
     _check "Port ${PROXY_PORT} listening" "_port_listening ${PROXY_PORT}"
     _check "Metrics endpoint responds"  "curl -fsS --max-time 3 http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics -o /dev/null"
     _check "TLS handshake on proxy port" "echo | timeout 5 openssl s_client -connect 127.0.0.1:${PROXY_PORT} -servername ${PROXY_DOMAIN:-cloudflare.com} 2>&1 | grep -c 'CONNECTED' >/dev/null"
@@ -5959,9 +6406,20 @@ run_upload_test() {
     echo ""
 }
 
-# Apply or clean up kernel firewall anti-DPI rules
+# Apply or clean up kernel firewall anti-DPI rules. One command at a time, and with the
+# settings as they are on the disk by then: two commands that delete and add the same
+# rules together leave duplicates, or rules that no longer match the settings.
 apply_firewall_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
+    (
+        # Without the lock the rules still have to be applied
+        _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || true
+        load_settings || true
+        _apply_firewall_rules_locked
+    )
+}
+
+_apply_firewall_rules_locked() {
     local -a _all_ports=("${PROXY_PORT}")
     load_instances 2>/dev/null || true
     local _ip _p
@@ -6202,13 +6660,9 @@ run_client_mss() {
             if ! confirm_settings_restart "Telemt client_mss=off"; then
                 return 0
             fi
+            engine_settings_begin
             CLIENT_MSS=""
-            save_settings
-            log_success "Telemt client_mss disabled (using normal TCP behavior for max throughput)"
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container || true
-            fi
+            apply_engine_settings "Telemt client_mss disabled (using normal TCP behavior for max throughput)" || return 1
             ;;
         tspu|enable)
             check_root
@@ -6216,13 +6670,9 @@ run_client_mss() {
             if ! confirm_settings_restart "Telemt client_mss=tspu"; then
                 return 0
             fi
+            engine_settings_begin
             CLIENT_MSS="tspu"
-            save_settings
-            log_success "Telemt client_mss set to 'tspu' (DPI / censorship circumvention mode)"
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container || true
-            fi
+            apply_engine_settings "Telemt client_mss set to 'tspu' (DPI / censorship circumvention mode)" || return 1
             ;;
         *)
             log_error "Usage: mtproxymax client-mss [status|off|tspu]"
@@ -6238,19 +6688,19 @@ run_stealth_preset() {
     case "$preset" in
         ultra|high|max)
             check_root
+            confirm_settings_restart "stealth preset ULTRA" || return 0
+            engine_settings_begin
             STEALTH_PRESET="ultra"
             UNKNOWN_SNI_ACTION="drop"
-            save_settings
-            log_success "Stealth preset set to ULTRA (Replay window: 180s, Cache: 131072, Unknown SNI: drop)"
-            if is_proxy_running; then reload_proxy_config; fi
+            apply_engine_settings "Stealth preset set to ULTRA (Replay window: 180s, Cache: 131072, Unknown SNI: drop)" || return 1
             ;;
         normal|standard|default)
             check_root
+            confirm_settings_restart "stealth preset NORMAL" || return 0
+            engine_settings_begin
             STEALTH_PRESET="normal"
             UNKNOWN_SNI_ACTION="mask"
-            save_settings
-            log_success "Stealth preset set to NORMAL (Replay window: 1800s, Cache: 65536, Unknown SNI: mask)"
-            if is_proxy_running; then reload_proxy_config; fi
+            apply_engine_settings "Stealth preset set to NORMAL (Replay window: 1800s, Cache: 65536, Unknown SNI: mask)" || return 1
             ;;
         status)
             echo -e "\n  🥷 ${BOLD}Stealth Defense Preset:${NC}"
@@ -6287,11 +6737,11 @@ run_domain_pool() {
         *)
             check_root
             if validate_domain "$pool"; then
+                confirm_settings_restart "domain pool ${pool}" || return 0
+                engine_settings_begin
                 PROXY_DOMAIN="$pool"
                 sync_domain_cert_len "true" "false" || true
-                save_settings
-                log_success "Domain pool updated: ${pool}"
-                if is_proxy_running; then reload_proxy_config; fi
+                apply_engine_settings "Domain pool updated: ${pool}" || return 1
             else
                 log_error "Invalid domain pool format (use e.g. cloudflare.com,www.microsoft.com)"
                 return 1
@@ -6444,17 +6894,16 @@ run_cover_watchdog() {
                     _cand="${_cand// /}"
                     [ -z "$_cand" ] || [ "$_cand" = "$primary" ] && continue
                     if curl -o /dev/null -s --connect-timeout 4 "https://${_cand}:443" 2>/dev/null; then
-                        log_success "Swapped primary cover domain to healthy backup: ${_cand}"
                         # Put healthy candidate at the front of the pool string
                         local new_pool="${_cand}"
                         for _rem in "${_candidates[@]}"; do
                             _rem="${_rem// /}"
                             [ -n "$_rem" ] && [ "$_rem" != "$_cand" ] && new_pool="${new_pool},${_rem}"
                         done
+                        engine_settings_begin
                         PROXY_DOMAIN="$new_pool"
                         sync_domain_cert_len "true" "false" || true
-                        save_settings
-                        if is_proxy_running; then reload_proxy_config; fi
+                        apply_engine_settings "Swapped primary cover domain to healthy backup: ${_cand}" || return 1
                         break
                     fi
                 done
@@ -6475,14 +6924,14 @@ run_lockdown() {
             check_root
             load_settings
             load_secrets
+            engine_settings_begin
             LOCKDOWN_MODE="true"
             STEALTH_SHIELD="true"
             STEALTH_PRESET="ultra"
             STEALTH_MSS_CLAMP="true"
-            save_settings
+            save_settings || return 1
             apply_firewall_rules
-            if is_proxy_running; then reload_proxy_config; fi
-            log_success "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON"
+            apply_engine_settings "🚨 EMERGENCY LOCKDOWN ACTIVATED: Shield ON | Ultra Stealth ON | MSS Clamp ON" || return 1
             if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
                 telegram_send_message "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\n\nServer has entered maximum defensive posture.\n• Kernel SYN Shield: ACTIVE\n• Stealth Preset: ULTRA\n• MSS Clamping: ACTIVE" || true
             fi
@@ -6491,13 +6940,13 @@ run_lockdown() {
             check_root
             load_settings
             load_secrets
+            engine_settings_begin
             LOCKDOWN_MODE="false"
             STEALTH_PRESET="normal"
             STEALTH_MSS_CLAMP="false"
-            save_settings
+            save_settings || return 1
             apply_firewall_rules
-            if is_proxy_running; then reload_proxy_config; fi
-            log_success "Lockdown deactivated. Server restored to normal operating posture."
+            apply_engine_settings "Lockdown deactivated. Server restored to normal operating posture." || return 1
             ;;
         status|"")
             echo -e "  ${BOLD}Emergency Lockdown Mode:${NC} $([ "${LOCKDOWN_MODE:-false}" = "true" ] && echo "${RED}${BOLD}ACTIVE${NC}" || echo "${GREEN}INACTIVE${NC}")"
@@ -7944,10 +8393,10 @@ run_auto_sni() {
                     fi
                 fi
             done
+            confirm_settings_restart "cover domain ${best_dom}" || return 0
+            engine_settings_begin
             PROXY_DOMAIN="$best_dom"
-            save_settings
-            log_success "Applied optimal cover domain: ${CYAN}${best_dom}${NC} (${best_time}ms)."
-            if is_proxy_running; then reload_proxy_config; fi
+            apply_engine_settings "Applied optimal cover domain: ${CYAN}${best_dom}${NC} (${best_time}ms)." || return 1
             ;;
         status)
             load_settings
@@ -8974,10 +9423,11 @@ run_tls_pad() {
             local min_len=1500 max_len=3800
             local rand_len=$(( min_len + (RANDOM % (max_len - min_len + 1)) ))
             FAKE_CERT_LEN="$rand_len"
-            save_settings
+            save_settings || return 1
+            generate_telemt_config || return 1
             log_success "Dynamic FakeTLS Record Padding enabled (Current Cert Length: ${rand_len} bytes)."
             if is_proxy_running; then
-                reload_proxy_config
+                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
             fi
             ;;
         randomize|rotate)
@@ -8985,20 +9435,22 @@ run_tls_pad() {
             local min_len=1500 max_len=3800
             local rand_len=$(( min_len + (RANDOM % (max_len - min_len + 1)) ))
             FAKE_CERT_LEN="$rand_len"
-            save_settings
+            save_settings || return 1
+            generate_telemt_config || return 1
             log_success "Rotated FakeTLS record payload length to ${rand_len} bytes."
             if is_proxy_running; then
-                reload_proxy_config
+                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
             fi
             ;;
         off|disable)
             check_root
             TLS_PAD_ENABLED="false"
             FAKE_CERT_LEN=2048
-            save_settings
+            save_settings || return 1
+            generate_telemt_config || return 1
             log_success "Dynamic FakeTLS Padding disabled (restored standard 2048-byte length)."
             if is_proxy_running; then
-                reload_proxy_config
+                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
             fi
             ;;
         status|"")
@@ -9024,22 +9476,16 @@ run_honeypot() {
     case "$action" in
         on|enable)
             check_root
+            engine_settings_begin
             MASKING_ENABLED="true"
             HONEYPOT_ENABLED="true"
-            save_settings
-            log_success "Active Probe Honeypot & Decoy Redirection enabled."
-            if is_proxy_running; then
-                reload_proxy_config
-            fi
+            apply_engine_settings "Active Probe Honeypot & Decoy Redirection enabled." || return 1
             ;;
         off|disable)
             check_root
             HONEYPOT_ENABLED="false"
-            save_settings
+            save_settings || return 1
             log_success "Active Probe Honeypot disabled."
-            if is_proxy_running; then
-                reload_proxy_config
-            fi
             ;;
         status|"")
             echo -e "\n  🍯 ${BOLD}Active Probe Honeypot & Decoy Redirection:${NC}"
@@ -9362,14 +9808,10 @@ run_resources() {
             if ! confirm_settings_restart "reset resources to unlimited"; then
                 return 0
             fi
+            engine_settings_begin
             PROXY_CPUS=""
             PROXY_MEMORY=""
-            save_settings
-            log_success "Resource limits cleared (CPU: unlimited, Memory: unlimited)"
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container || true
-            fi
+            apply_engine_settings "Resource limits cleared (CPU: unlimited, Memory: unlimited)" || return 1
             ;;
         set)
             check_root
@@ -9401,14 +9843,10 @@ run_resources() {
             if ! confirm_settings_restart "resources (CPU: ${parsed_c:-unlimited}, Memory: ${parsed_m:-unlimited})"; then
                 return 0
             fi
+            engine_settings_begin
             PROXY_CPUS="$parsed_c"
             PROXY_MEMORY="$parsed_m"
-            save_settings
-            log_success "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})"
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container || true
-            fi
+            apply_engine_settings "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})" || return 1
             ;;
         *)
             log_error "Usage: mtproxymax resources [status|clear|set <cpus|none> <memory|none>]"
@@ -9823,6 +10261,7 @@ run_cover_shield() {
         on|enable)
             check_root
             [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
+            engine_settings_begin
             if [ -n "$target" ]; then
                 [[ "$target" =~ ^https?:// ]] || target="https://${target}"
                 COVER_FALLBACK_TARGET="$target"
@@ -9839,23 +10278,13 @@ run_cover_shield() {
             log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET:-https://cloudflare.com}"
             UNKNOWN_SNI_ACTION="mask"
             COVER_SHIELD_ENABLED="true"
-            save_settings
-            if is_proxy_running; then
-                log_info "Restarting telemt engine to apply Cover Shield fallback routing..."
-                load_secrets
-                restart_proxy_container >/dev/null 2>&1 || true
-            fi
-            log_success "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})"
+            apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})" || return 1
             ;;
         off|disable)
             check_root
+            engine_settings_begin
             COVER_SHIELD_ENABLED="false"
-            save_settings
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container >/dev/null 2>&1 || true
-            fi
-            log_success "Reverse-Proxy Cover Shield disabled."
+            apply_engine_settings "Reverse-Proxy Cover Shield disabled." || return 1
             ;;
         target|set-target)
             check_root
@@ -9863,6 +10292,7 @@ run_cover_shield() {
             target="${target//\'/}" # strip single quotes for safe settings persistence
             target="${target// /}"  # strip whitespace
             [[ "$target" =~ ^https?:// ]] || target="https://${target}"
+            engine_settings_begin
             COVER_FALLBACK_TARGET="$target"
             local _ct="${target#*://}"; _ct="${_ct%%/*}"
             if [[ "$_ct" == *":"* ]]; then
@@ -9872,13 +10302,7 @@ run_cover_shield() {
                 MASKING_HOST="$_ct"
                 MASKING_PORT="443"
             fi
-            save_settings
-            if [ "${COVER_SHIELD_ENABLED:-false}" = "true" ] && is_proxy_running; then
-                log_info "Restarting telemt engine to apply updated Cover Shield target..."
-                load_secrets
-                restart_proxy_container >/dev/null 2>&1 || true
-            fi
-            log_success "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}"
+            apply_engine_settings "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}" || return 1
             ;;
         status|"")
             echo -e "\n  🕵️ ${BOLD}Suite 3: Reverse-Proxy Cover Shield & Active Probe Defense:${NC}"
@@ -10021,13 +10445,9 @@ upstream_add() {
     UPSTREAM_IFACES+=("$iface")
     UPSTREAM_ENABLED+=("true")
 
-    save_upstreams
-
-    if is_proxy_running; then
-        restart_proxy_container
-    fi
-
-    log_success "Upstream '${name}' added (${type})"
+    engine_settings_begin
+    save_upstreams || return 1
+    apply_engine_settings "Upstream '${name}' added (${type})"
 }
 
 # Remove an upstream
@@ -10085,13 +10505,9 @@ upstream_remove() {
     UPSTREAM_IFACES=("${ni[@]}")
     UPSTREAM_ENABLED=("${ne[@]}")
 
-    save_upstreams
-
-    if is_proxy_running; then
-        restart_proxy_container
-    fi
-
-    log_success "Upstream '${name}' removed"
+    engine_settings_begin
+    save_upstreams || return 1
+    apply_engine_settings "Upstream '${name}' removed"
 }
 
 # List all upstreams
@@ -10176,14 +10592,10 @@ upstream_toggle() {
         *) log_error "Action must be: enable, disable, or toggle"; return 1 ;;
     esac
 
-    save_upstreams
-
-    if is_proxy_running; then
-        restart_proxy_container
-    fi
-
     local _state="disabled"; [ "${UPSTREAM_ENABLED[$idx]}" = "true" ] && _state="enabled"
-    log_success "Upstream '${name}' is now ${_state}"
+    engine_settings_begin
+    save_upstreams || return 1
+    apply_engine_settings "Upstream '${name}' is now ${_state}"
 }
 
 # Test upstream connectivity
@@ -10266,43 +10678,177 @@ is_proxy_running() {
     [ "$_state" = "true" ]
 }
 
-run_proxy_container() {
-    # Build telemt image if not present
-    build_telemt_image || {
-        log_error "Failed to build telemt image"
-        return 1
-    }
+# Socket numbers that listen on TCP port $1, from the kernel's own tables
+_listening_sockets() {
+    awk -v p="$(printf '%04X' "$1")" '
+        $4 == "0A" { n = split($2, a, ":"); if (a[n] == p) print $10 }
+    ' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true
+}
 
-    if [ "${1:-}" = --keep-primary-config ]; then
-        [ -s "${CONFIG_DIR}/config.toml" ] || return 1
-    else
-        # Ensure secrets and upstreams are loaded before checking/generating config
-        [ "${_SECRETS_LOADED:-false}" != "true" ] && [ -f "$SECRETS_FILE" ] && load_secrets
-        [ "${_UPSTREAMS_LOADED:-false}" != "true" ] && [ -f "$UPSTREAMS_FILE" ] && load_upstreams
+# Does process $1 hold one of the sockets listening on port $2? When its open files
+# cannot be read (rootless Docker, some LXC hosts), anything listening counts.
+_pid_listens_on() {
+    local _pid="$1" _port="$2" _socks _held
+    _socks=$(_listening_sockets "$_port")
+    [ -n "$_socks" ] || { _port_listening "$_port"; return; }
+    _held=$(ls -l "/proc/${_pid}/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p') || true
+    [ -n "$_held" ] || return 0
+    printf '%s\n---\n%s\n' "$_socks" "$_held" | awk '
+        $0 == "---" { held = 1; next }
+        !held { want[$0] = 1; next }
+        $0 in want { found = 1 }
+        END { exit !found }'
+}
 
-        # Ensure we have at least one secret
-        if [ ${#SECRETS_LABELS[@]} -eq 0 ]; then
-            log_info "No secrets configured, generating default..."
-            secret_add "default"
+# What an engine container is really doing. Prints one word:
+#   running     its port accepts connections
+#   starting    the process is up, the port is not open yet (normal for ~10 seconds)
+#   restarting  it exits and Docker starts it again and again
+#   stopped     not running, or no such container
+# is_proxy_running only tells whether Docker keeps the container up, which is also true
+# in a crash loop. Usage: proxy_state [container] [port]
+proxy_state() {
+    local _cname="${1:-${CONTAINER_NAME:-mtproxymax}}" _port="${2:-${PROXY_PORT:-443}}"
+    local _info _status _restarts _pid
+    _info=$(docker inspect -f '{{.State.Status}} {{.RestartCount}} {{.State.Pid}}' "$_cname" 2>/dev/null) || _info=""
+    read -r _status _restarts _pid <<< "$_info"
+    case "$_status" in
+        restarting) echo restarting ;;
+        running)
+            if _pid_listens_on "${_pid:-0}" "$_port"; then
+                echo running
+            elif [ "${_restarts:-0}" -gt 0 ] 2>/dev/null; then
+                echo restarting
+            else
+                echo starting
+            fi
+            ;;
+        *) echo stopped ;;
+    esac
+}
+
+# Wait until the engine accepts connections. Returns 0 when it does, 1 when it stopped or
+# keeps crashing, 2 when it is still starting after $3 seconds (default 25).
+# Usage: _wait_proxy_healthy [container] [port] [seconds]
+_wait_proxy_healthy() {
+    local _cname="${1:-$CONTAINER_NAME}" _port="${2:-$PROXY_PORT}" _end=$((SECONDS + ${3:-25}))
+    local _state _restarts
+    while :; do
+        _state=$(proxy_state "$_cname" "$_port")
+        case "$_state" in
+            running) return 0 ;;
+            stopped) return 1 ;;
+            restarting)
+                # One crash can be bad luck (the old port not free yet). Two are not.
+                _restarts=$(docker inspect -f '{{.RestartCount}}' "$_cname" 2>/dev/null) || _restarts=2
+                [ "${_restarts:-2}" -lt 2 ] 2>/dev/null || return 1
+                ;;
+        esac
+        if [ "$SECONDS" -ge "$_end" ]; then
+            [ "$_state" = starting ] && return 2
+            return 1
         fi
+        sleep 1
+    done
+}
 
-        # Generate config
-        generate_telemt_config || return 1
+# Last error line the engine logged, without keys and links
+_engine_last_error() {
+    { docker logs --tail 60 "${1:-$CONTAINER_NAME}" 2>&1 || true; } |
+        sed 's/\x1b\[[0-9;]*m//g' |
+        { grep -iE 'error|failed|panic|cannot|in use|denied|refus|no usable' || true; } |
+        tail -n 1 | _hide_secrets | cut -c1-300
+}
+
+# Print why an engine container does not serve. $1: return code of _wait_proxy_healthy
+_explain_unhealthy() {
+    local _cname="${2:-$CONTAINER_NAME}" _port="${3:-$PROXY_PORT}" _err
+    _err=$(_engine_last_error "$_cname")
+    if [ "$1" = 2 ]; then
+        log_error "The engine is up, but port ${_port} is still not open"
+    else
+        log_error "The engine does not stay up; port ${_port} is closed and nobody can connect"
     fi
+    [ -z "$_err" ] || echo -e "  ${DIM}Engine: ${_err}${NC}" >&2
+    echo -e "  ${DIM}Run: docker logs ${_cname}${NC}" >&2
+}
 
-    # Check port availability
+# Can the primary proxy listen on port $1? Refuses ports this manager uses itself and
+# ports held by another process. Prints the reason. Check this before you save anything.
+_check_proxy_port() {
+    local _p="$1" _i _cid
+    validate_port "$_p" || { log_error "Port must be 1-65535"; return 1; }
+    if [ "$_p" = "${PROXY_METRICS_PORT:-9090}" ]; then
+        log_error "Port ${_p} is the proxy's own metrics port"; return 1
+    fi
+    if [ "${PORTAL_ENABLED:-false}" = true ] && [ "$_p" = "${PORTAL_PORT:-}" ]; then
+        log_error "Port ${_p} is used by the user portal"; return 1
+    fi
+    if [ "${WEBUI_ENABLED:-false}" = true ] && [ "$_p" = "${WEBUI_PORT:-}" ]; then
+        log_error "Port ${_p} is used by the WebUI"; return 1
+    fi
+    [ ! -f "$INSTANCES_FILE" ] || load_instances
+    for _i in "${!INSTANCE_PORTS[@]}"; do
+        if [ "$_p" = "${INSTANCE_PORTS[$_i]}" ] || [ "$_p" = "${INSTANCE_METRICS_PORTS[$_i]}" ]; then
+            log_error "Port ${_p} is used by the extra instance on port ${INSTANCE_PORTS[$_i]}"; return 1
+        fi
+    done
+    _port_listening "$_p" || return 0
+    # The primary itself may hold it
+    _cid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || _cid=0
+    if [ "${_cid:-0}" -gt 0 ] 2>/dev/null && _pid_listens_on "$_cid" "$_p"; then return 0; fi
+    log_error "Port ${_p} is already in use by another process"
+    return 1
+}
+
+# Can the engine listen on address $1? Needs a real IP address that this host has.
+# Usage: _check_bind_address <address> <4|6>
+_check_bind_address() {
+    local _a="$1" _fam="$2" _part _have
+    if [ "$_fam" = 4 ]; then
+        [ "$_a" != 0.0.0.0 ] || return 0
+        [[ "$_a" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || {
+            log_error "'${_a}' is not an IPv4 address"; return 1; }
+        for _part in "${BASH_REMATCH[@]:1}"; do
+            [ "$_part" -le 255 ] || { log_error "'${_a}' is not an IPv4 address"; return 1; }
+        done
+        [[ "$_a" != 127.* ]] || return 0
+        [ "$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null)" != 1 ] || return 0
+    else
+        [ "$_a" != :: ] || return 0
+        [[ "$_a" =~ ^[0-9a-fA-F:.]+$ ]] && [[ "$_a" == *:*:* ]] && [[ "$_a" != *:::* ]] || {
+            log_error "'${_a}' is not an IPv6 address"; return 1; }
+        [ "$_a" != ::1 ] || return 0
+        [ "$(cat /proc/sys/net/ipv6/ip_nonlocal_bind 2>/dev/null)" != 1 ] || return 0
+    fi
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ "$_fam" = 4 ]; then
+        _have=$(ip -4 addr show 2>/dev/null) || return 0
+        printf '%s\n' "$_have" | awk -v a="$_a" '$1 == "inet" { split($2, p, "/"); if (p[1] == a) f = 1 } END { exit !f }' && return 0
+    else
+        # The kernel compares the address, however it is written (2001:db8::1, 2001:DB8:0::1)
+        _have=$(ip -6 addr show to "$_a" 2>/dev/null) || return 0
+        [ -z "$_have" ] || return 0
+    fi
+    log_error "This server has no address ${_a}"
+    return 1
+}
+
+run_proxy_container() {
+    # restart_proxy_container has done this already, while the old engine still ran
+    if [ "${1:-}" = --prepared ]; then shift; else _prepare_proxy_start "$@" || return 1; fi
+
+    # Remove existing container
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+    # Check port availability. The container just removed can need a moment to let go.
     if ! is_port_available "$PROXY_PORT"; then
-        # Check if it's our own container
-        if is_proxy_running; then
-            log_info "Port ${PROXY_PORT} is in use by MTProxyMax"
-        else
+        sleep 2
+        if ! is_port_available "$PROXY_PORT"; then
             log_error "Port ${PROXY_PORT} is already in use by another process"
             return 1
         fi
     fi
-
-    # Remove existing container
-    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
 
     # Run container
     log_info "Starting telemt proxy on port ${PROXY_PORT}..."
@@ -10380,42 +10926,86 @@ run_proxy_container() {
             fi
         }
 
-    # Wait for startup
-    sleep 2
+    # The engine needs about 10 seconds before it opens its port. Until then a bad
+    # address, a busy port or a config error looks like a good start.
+    log_info "Waiting for the engine to open port ${PROXY_PORT}..."
+    local _health=0
+    _wait_proxy_healthy "$CONTAINER_NAME" "$PROXY_PORT" || _health=$?
 
-    if is_proxy_running; then
-        log_success "Proxy is running on port ${PROXY_PORT}"
-        traffic_tracking_setup || true
-        geoblock_reapply_all || true
-        bans_reapply 2>/dev/null || true
-        maintenance_reapply 2>/dev/null || true
+    # Bans, geo-blocking, shields, limits and instances: also when the engine is not
+    # there yet, because Docker keeps trying to start it.
+    apply_host_state
 
-        # Show links for all enabled secrets
-        local server_ip=""
-        server_ip=$(get_public_ip 2>/dev/null) || server_ip=""
-        if [ -n "$server_ip" ]; then
-            echo ""
-            local i
-            for i in "${!SECRETS_LABELS[@]}"; do
-                [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-                local full_secret
-                full_secret=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
-                echo -e "  ${BOLD}${SECRETS_LABELS[$i]}:${NC} ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
-            done
-            echo ""
-        fi
-
-        # Startup warnings (expired secrets, near-quota users)
-        _startup_warnings
-
-        # Notify via Telegram
-        telegram_notify_proxy_started &>/dev/null &
-        return 0
-    else
-        log_error "Container started but is not running — check logs"
-        echo -e "  ${DIM}Run: docker logs ${CONTAINER_NAME}${NC}"
-        return 1
+    if [ "$_health" -ne 0 ]; then
+        _explain_unhealthy "$_health"
+        return "$_health"
     fi
+    log_success "Proxy is running on port ${PROXY_PORT}"
+
+    # Show links for all enabled secrets
+    local server_ip=""
+    server_ip=$(get_public_ip 2>/dev/null) || server_ip=""
+    if [ -n "$server_ip" ]; then
+        echo ""
+        local i
+        for i in "${!SECRETS_LABELS[@]}"; do
+            [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
+            local full_secret
+            full_secret=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
+            echo -e "  ${BOLD}${SECRETS_LABELS[$i]}:${NC} ${CYAN}tg://proxy?server=${server_ip}&port=${PROXY_PORT}&secret=${full_secret}${NC}"
+        done
+        echo ""
+    fi
+
+    # Startup warnings (expired secrets, near-quota users)
+    _startup_warnings
+
+    # Notify via Telegram
+    telegram_notify_proxy_started &>/dev/null &
+    return 0
+}
+
+# Everything a start needs that can fail without touching a running engine: the image,
+# the users and a config. Usage: _prepare_proxy_start [--keep-primary-config]
+_prepare_proxy_start() {
+    # Build telemt image if not present
+    build_telemt_image || {
+        log_error "Failed to build telemt image"
+        return 1
+    }
+
+    if [ "${1:-}" = --keep-primary-config ]; then
+        [ -s "${CONFIG_DIR}/config.toml" ]
+        return
+    fi
+
+    # Ensure secrets and upstreams are loaded before checking/generating config
+    [ "${_SECRETS_LOADED:-false}" != "true" ] && [ -f "$SECRETS_FILE" ] && load_secrets
+    [ "${_UPSTREAMS_LOADED:-false}" != "true" ] && [ -f "$UPSTREAMS_FILE" ] && load_upstreams
+
+    # Ensure we have at least one secret
+    if [ ${#SECRETS_LABELS[@]} -eq 0 ]; then
+        log_info "No secrets configured, generating default..."
+        secret_add "default" "" "true" || return 1
+    fi
+
+    # Generate config
+    generate_telemt_config
+}
+
+# Put back everything on the host that belongs to the proxy: traffic counters, geo-blocks,
+# bans, maintenance mode, shield, MSS, port and speed rules, and the extra instances. A
+# power cut or a firewall reload removes these while Docker brings the engine back by
+# itself. Safe to call at any time; a rule that is already there is not added twice.
+apply_host_state() {
+    traffic_tracking_setup 2>/dev/null || true
+    geoblock_reapply_all || true
+    bans_reapply 2>/dev/null || true
+    maintenance_reapply 2>/dev/null || true
+    apply_firewall_rules 2>/dev/null || true
+    speed_limit_apply 2>/dev/null || true
+    _start_all_instances || true
+    return 0
 }
 
 stop_proxy_container() {
@@ -10454,64 +11044,82 @@ _stop_all_instances() {
 _start_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
     load_instances 2>/dev/null
-    local i _orig_port="$PROXY_PORT" _orig_mport="$PROXY_METRICS_PORT"
+    local i _failed=0
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
-        local cname="mtproxymax-${INSTANCE_PORTS[$i]}"
-        docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${cname}$" >/dev/null && continue
-        # Regenerate instance config dynamically (straight to its own file — never via config.toml)
-        local inst_config="${CONFIG_DIR}/config-${INSTANCE_PORTS[$i]}.toml"
-        PROXY_PORT="${INSTANCE_PORTS[$i]}"
-        PROXY_METRICS_PORT="${INSTANCE_METRICS_PORTS[$i]}"
-        generate_telemt_config "$inst_config"
-        docker rm -f "$cname" &>/dev/null || true
-        local _inst_out
-        _inst_out=$(docker run -d --name "$cname" --restart unless-stopped --network host \
-            --ulimit nofile=65535:65535 --log-opt max-size=10m --log-opt max-file=3 \
-            -v "${CONFIG_DIR}:/etc/telemt:ro" \
-            "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" 2>&1) || {
-                if echo "$_inst_out" | grep -E -q "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)"; then
-                    [ -w /proc/sys/vm/drop_caches ] && { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; }
-                    systemctl daemon-reload 2>/dev/null || true
-                    systemctl restart dbus docker 2>/dev/null || true
-                    sleep 2
-                    docker rm -f "$cname" &>/dev/null || true
-                    docker run -d --name "$cname" --restart unless-stopped --network host \
-                        --cgroupns host --log-opt max-size=10m --log-opt max-file=3 \
-                        -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                        "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" &>/dev/null || true
-                fi
-            }
+        # Up already. One that crash-loops is made again, with a fresh config.
+        case "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$i]}" "${INSTANCE_PORTS[$i]}")" in
+            running | starting) continue ;;
+        esac
+        _generate_instance_config "${INSTANCE_PORTS[$i]}" "${INSTANCE_METRICS_PORTS[$i]}" &&
+            _launch_instance_container "${INSTANCE_PORTS[$i]}" ||
+            { log_warn "Instance on port ${INSTANCE_PORTS[$i]} could not be started"; _failed=1; }
     done
-    PROXY_PORT="$_orig_port"
-    PROXY_METRICS_PORT="$_orig_mport"
+    return "$_failed"
+}
+
+# Write the config of the instance on port $1 (metrics port $2) straight to its own file,
+# never via config.toml, which the primary engine watches.
+_generate_instance_config() {
+    local PROXY_PORT="$1" PROXY_METRICS_PORT="$2"
+    generate_telemt_config "${CONFIG_DIR}/config-${1}.toml"
+}
+
+# (Re)create the container of the instance on port $1. Its config must exist. Returns 1
+# and prints Docker's message when the container could not be created.
+_launch_instance_container() {
+    local _port="$1" _cname="mtproxymax-${1}" _out
+    local _args=(
+        --name "$_cname"
+        --restart unless-stopped
+        --network host
+        --ulimit nofile=65535:65535
+        --log-opt max-size=10m
+        --log-opt max-file=3
+        -v "${CONFIG_DIR}:/etc/telemt:ro"
+    )
+    docker rm -f "$_cname" &>/dev/null || true
+    _out=$(docker run -d "${_args[@]}" "$(get_docker_image)" "/etc/telemt/config-${_port}.toml" 2>&1) && return 0
+    docker rm -f "$_cname" &>/dev/null || true
+    # Some small LXC/VPS hosts only accept the host's cgroup namespace. Docker is not
+    # restarted here: that would also stop the primary proxy.
+    if printf '%s\n' "$_out" | grep -Ec "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)" >/dev/null; then
+        docker run -d "${_args[@]}" --cgroupns host "$(get_docker_image)" "/etc/telemt/config-${_port}.toml" &>/dev/null && return 0
+        docker rm -f "$_cname" &>/dev/null || true
+    fi
+    echo -e "  ${DIM}${_out}${NC}" >&2
+    return 1
 }
 
 start_proxy_container() {
     # Clear intentional-stop flag
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null
 
-    if is_proxy_running; then
-        log_info "Proxy is already running"
-        return 0
-    fi
+    case "$(proxy_state)" in
+        running | starting)
+            # After a power cut Docker starts the engine itself, but nothing else
+            log_info "Proxy is already running"
+            apply_host_state
+            return 0
+            ;;
+    esac
 
     # Always recreate container to ensure settings (port, memory, cpus) are current
-    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
     run_proxy_container
-    # Also start secondary instances
-    _start_all_instances 2>/dev/null
-    apply_firewall_rules 2>/dev/null || true
-    speed_limit_apply 2>/dev/null || true
 }
 
+# Returns 0 when the proxy serves again, 1 when the new engine does not stay up, 2 when it
+# is still starting after 25 seconds, 3 when nothing was stopped because it could not work
 restart_proxy_container() {
+    # The old engine keeps serving until everything that can fail has worked
+    if ! _prepare_proxy_start "$@" || ! _check_proxy_port "$PROXY_PORT"; then
+        log_error "The proxy was not restarted"
+        return 3
+    fi
     stop_proxy_container 2>/dev/null || true
-    docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-    run_proxy_container "$@" || return 1
-    _start_all_instances 2>/dev/null
-    apply_firewall_rules 2>/dev/null || true
-    speed_limit_apply 2>/dev/null || true
+    # stop left a note for the bot not to start the proxy again
+    rm -f /tmp/.mtproxymax_stopped 2>/dev/null || true
+    run_proxy_container --prepared
 }
 
 # Does the engine container actually see the config file we just wrote?
@@ -10522,17 +11130,24 @@ restart_proxy_container() {
 # ever deliver the new bytes. Reading through /proc/<pid>/root gives us the
 # container's view without needing any binary inside the image.
 _engine_config_in_sync() {
-    local cfg="$1" cname="$2" pid
+    local cfg="$1" cname="$2" pid try
     [ -f "$cfg" ] || return 0
     pid=$(docker inspect -f '{{.State.Pid}}' "$cname" 2>/dev/null) || return 1
     [ -n "$pid" ] && [ "$pid" != "0" ] || return 1
     local rel="/etc/telemt/$(basename "$cfg")"
-    if [ -r "/proc/${pid}/root${rel}" ]; then
-        cmp -s "$cfg" "/proc/${pid}/root${rel}" 2>/dev/null
-    else
-        # Fallback for hosts where the container root is not readable
-        docker exec "$cname" cat "$rel" 2>/dev/null | cmp -s - "$cfg"
-    fi
+    # The same file, so also the same content. Comparing content alone could catch
+    # another command in the middle of a write.
+    [ ! "$cfg" -ef "/proc/${pid}/root${rel}" ] || return 0
+    for try in 1 2; do
+        if [ -r "/proc/${pid}/root${rel}" ]; then
+            cmp -s "$cfg" "/proc/${pid}/root${rel}" 2>/dev/null && return 0
+        else
+            # Fallback for hosts where the container root is not readable
+            docker exec "$cname" cat "$rel" 2>/dev/null | cmp -s - "$cfg" && return 0
+        fi
+        [ "$try" = 2 ] || sleep 0.5 2>/dev/null || sleep 1
+    done
+    return 1
 }
 
 # Is a secondary instance container currently up? A stopped instance has no
@@ -10554,7 +11169,7 @@ reload_proxy_config() {
     # Signal primary container to reload config (inotify may miss bind-mount changes)
     local _reload_ok=false
     if is_proxy_running; then
-        if docker kill -s SIGHUP "$CONTAINER_NAME" 2>/dev/null; then
+        if docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null 2>&1; then
             _reload_ok=true
         else
             log_warn "Could not signal the engine to reload; restart the proxy to apply this change"
@@ -10566,19 +11181,20 @@ reload_proxy_config() {
     # Also reload secondary instances if any
     if [ -f "$INSTANCES_FILE" ]; then
         load_instances 2>/dev/null
-        local i _orig_port="$PROXY_PORT" _orig_mport="$PROXY_METRICS_PORT"
-        for i in "${!INSTANCE_PORTS[@]}"; do
-            [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
-            local inst_config="${CONFIG_DIR}/config-${INSTANCE_PORTS[$i]}.toml"
-            PROXY_PORT="${INSTANCE_PORTS[$i]}"
-            PROXY_METRICS_PORT="${INSTANCE_METRICS_PORTS[$i]}"
-            generate_telemt_config "$inst_config"
-            _instance_container_running "mtproxymax-${INSTANCE_PORTS[$i]}" || continue
-            docker kill -s SIGHUP "mtproxymax-${INSTANCE_PORTS[$i]}" 2>/dev/null \
-                || log_warn "Instance ${INSTANCE_PORTS[$i]}: could not signal the engine to reload"
+        local _i _iport
+        for _i in "${!INSTANCE_PORTS[@]}"; do
+            [ "${INSTANCE_ENABLED[$_i]}" = "true" ] || continue
+            _iport="${INSTANCE_PORTS[$_i]}"
+            _generate_instance_config "$_iport" "${INSTANCE_METRICS_PORTS[$_i]}" || continue
+            _instance_container_running "mtproxymax-${_iport}" || continue
+            docker kill -s SIGHUP "mtproxymax-${_iport}" >/dev/null 2>&1 \
+                || log_warn "Instance ${_iport}: could not signal the engine to reload"
+            # A problem of one instance is solved there; the primary keeps its users.
+            if ! _engine_config_in_sync "${CONFIG_DIR}/config-${_iport}.toml" "mtproxymax-${_iport}"; then
+                log_warn "Instance ${_iport} cannot see the updated config; restarting that instance"
+                _launch_instance_container "$_iport" || log_warn "Instance ${_iport} could not be started"
+            fi
         done
-        PROXY_PORT="$_orig_port"
-        PROXY_METRICS_PORT="$_orig_mport"
     fi
 
     speed_limit_apply 2>/dev/null || true
@@ -10586,28 +11202,120 @@ reload_proxy_config() {
     # Verify the running engine can actually see the bytes we wrote. Without this a
     # detached mount shows up as a silent no-op: secrets that were removed keep
     # working and new ones never connect.
-    local _stale=false
     if is_proxy_running && ! _engine_config_in_sync "${CONFIG_DIR}/config.toml" "$CONTAINER_NAME"; then
-        _stale=true
-    fi
-    if [ -f "$INSTANCES_FILE" ]; then
-        local _j
-        for _j in "${!INSTANCE_PORTS[@]}"; do
-            [ "${INSTANCE_ENABLED[$_j]}" = "true" ] || continue
-            _instance_container_running "mtproxymax-${INSTANCE_PORTS[$_j]}" || continue
-            _engine_config_in_sync "${CONFIG_DIR}/config-${INSTANCE_PORTS[$_j]}.toml" "mtproxymax-${INSTANCE_PORTS[$_j]}" \
-                || _stale=true
-        done
-    fi
-
-    if [ "$_stale" = "true" ]; then
+        if [ "$(proxy_state)" = restarting ]; then
+            log_warn "The change is saved, but the engine keeps crashing. See: mtproxymax status"
+            return 0
+        fi
         log_warn "Engine cannot see the updated config (stale bind mount); restarting the proxy to apply the change"
-        restart_proxy_container 2>/dev/null || true
+        restart_proxy_container || return 1
         return 0
     fi
 
     [ "$_reload_ok" = "true" ] && log_info "Config reloaded (hot-reload, no restart)"
+    if [ "$_reload_ok" = "true" ] && _engine_restart_pending; then
+        log_warn "Some engine settings wait for a restart. When it suits your users: mtproxymax restart"
+    fi
     return 0
+}
+
+# ── Changing settings that the engine reads only when it starts ──
+#
+#   engine_settings_begin                       # remember what works now
+#   PROXY_PORT=8443                             # change settings, tunings or upstreams
+#   apply_engine_settings "Port set to 8443" || return 1
+#
+# apply_engine_settings saves, restarts the proxy when the change needs it, waits until it
+# serves again and only then prints the message. When the engine refuses the change or
+# does not come up with it, the previous settings are put back. For users and their
+# limits use reload_proxy_config, which disconnects nobody.
+declare -A _ES_OLD=()
+_ES_TUNINGS="" _ES_UPSTREAMS=""
+
+engine_settings_begin() {
+    local k
+    for k in "${_SETTINGS_KEYS[@]}"; do _ES_OLD["$k"]="${!k-}"; done
+    _ES_TUNINGS=$(cat "$_TUNE_FILE" 2>/dev/null; echo x)
+    _ES_UPSTREAMS=$(cat "$UPSTREAMS_FILE" 2>/dev/null; echo x)
+}
+
+# Put back what engine_settings_begin remembered. The arguments are the changed settings.
+_engine_settings_undo() {
+    local k
+    for k in "$@"; do printf -v "$k" '%s' "${_ES_OLD[$k]-}"; done
+    [ "$#" -eq 0 ] || save_settings || true
+    if [ "$(cat "$_TUNE_FILE" 2>/dev/null; echo x)" != "$_ES_TUNINGS" ]; then
+        _replace_file_checked "$_TUNE_FILE" "${_ES_TUNINGS%x}" || true
+    fi
+    if [ "$(cat "$UPSTREAMS_FILE" 2>/dev/null; echo x)" != "$_ES_UPSTREAMS" ]; then
+        if [ "$_ES_UPSTREAMS" = x ]; then rm -f "$UPSTREAMS_FILE"
+        else _replace_file_checked "$UPSTREAMS_FILE" "${_ES_UPSTREAMS%x}" || true; fi
+        load_upstreams
+    fi
+}
+
+# Usage: apply_engine_settings [--restart] [message for success]
+# --restart restarts even when the config shows no difference. Returns 0 when the change
+# is active (or saved, while the proxy is stopped), 1 when it was undone or did not work.
+apply_engine_settings() {
+    local _force=false _done _k _old_sum _rc=0
+    local -a _changed=()
+    if [ "${1:-}" = --restart ]; then _force=true; shift; fi
+    _done="${1:-Settings applied}"
+    for _k in "${_SETTINGS_KEYS[@]}"; do
+        [ "${!_k-}" = "${_ES_OLD[$_k]-}" ] && continue
+        _changed+=("$_k")
+        # These belong to the container, not to the engine config
+        case "$_k" in PROXY_CPUS | PROXY_MEMORY) _force=true ;; esac
+    done
+
+    if [ ${#_changed[@]} -gt 0 ] && ! save_settings; then
+        for _k in "${_changed[@]}"; do printf -v "$_k" '%s' "${_ES_OLD[$_k]-}"; done
+        return 1
+    fi
+    if ! is_proxy_running; then
+        log_success "$_done"
+        log_info "The proxy is not running; this applies when it starts"
+        return 0
+    fi
+
+    _old_sum=$(_config_cold_signature < "${CONFIG_DIR}/config.toml" 2>/dev/null) || _old_sum=""
+    if ! generate_telemt_config; then
+        _engine_settings_undo "${_changed[@]}"
+        log_error "The change was undone. The proxy keeps running with the previous settings."
+        return 1
+    fi
+    if [ "$_force" = false ] && [ "$(_config_cold_signature < "${CONFIG_DIR}/config.toml")" = "$_old_sum" ] &&
+       ! _engine_restart_pending; then
+        reload_proxy_config || return 1
+        log_success "$_done"
+        return 0
+    fi
+
+    load_secrets
+    log_info "The engine reads this setting only when it starts; restarting the proxy"
+    restart_proxy_container || _rc=$?
+    case "$_rc" in
+        0) log_success "$_done"; return 0 ;;
+        2)
+            log_warn "The change is saved, but the engine needs more time. Check in a minute: mtproxymax status"
+            return 1
+            ;;
+    esac
+    _engine_settings_undo "${_changed[@]}"
+    if [ "$_rc" -eq 3 ]; then
+        # The old engine was never stopped
+        generate_telemt_config || true
+        log_error "The change was undone. The proxy keeps running with the previous settings."
+        return 1
+    fi
+    log_warn "The proxy does not work with this change; going back to the previous settings"
+    if restart_proxy_container; then
+        log_error "The change was undone. The proxy runs with the previous settings."
+    else
+        log_error "The change was undone, but the proxy does not start with the previous settings either"
+    fi
+    return 1
 }
 
 # Parse ISO 8601 timestamp to epoch (portable: GNU date, busybox date, Python fallback)
@@ -11101,11 +11809,12 @@ health_check() {
     fi
 
     # Container status
-    if is_proxy_running; then
-        echo -e "  Container:   $(draw_status running 'Running')"
-    else
-        echo -e "  Container:   $(draw_status stopped 'Stopped')"
-    fi
+    case "$(proxy_state)" in
+        running)    echo -e "  Container:   $(draw_status running 'Running')" ;;
+        starting)   echo -e "  Container:   $(draw_status starting 'Starting')" ;;
+        restarting) echo -e "  Container:   $(draw_status restarting 'Crash loop')" ;;
+        *)          echo -e "  Container:   $(draw_status stopped 'Stopped')" ;;
+    esac
 
     # Port check
     if is_port_available "$PROXY_PORT"; then
@@ -11350,10 +12059,16 @@ voucher_create() {
         return 1
     fi
     local quota_raw
-    quota_raw=$(parse_human_bytes "$quota_str") || quota_raw=0
-    [[ "$days" =~ ^[0-9]+$ ]] || days=30
-    [[ "$conns" =~ ^[0-9]+$ ]] || conns=15
-    [[ "$ips" =~ ^[0-9]+$ ]] || ips=5
+    # A voucher with a value the engine refuses could be sold, but not redeemed
+    quota_raw=$(parse_human_bytes "$quota_str") && _valid_uint_limit "$quota_raw" 9223372036854775807 || {
+        log_error "Invalid quota '${quota_str}' (e.g. 5G, 500M, 0)"; return 1; }
+    quota_raw="$_VALID_VALUE"
+    _valid_uint_limit "$days" 36500 || { log_error "Days must be a number from 0 to 36500"; return 1; }
+    days="$_VALID_VALUE"
+    _valid_uint_limit "$conns" || { log_error "Conns must be a number from 0 to 1000000"; return 1; }
+    conns="$_VALID_VALUE"
+    _valid_uint_limit "$ips" || { log_error "IPs must be a number from 0 to 1000000"; return 1; }
+    ips="$_VALID_VALUE"
 
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
     load_vouchers
@@ -11445,6 +12160,7 @@ voucher_redeem() {
         log_error "Voucher '${target}' does not exist."
         return 1
     fi
+    local code quota days conns ips tier status created_at redeemed_by redeemed_at
     IFS='|' read -r code quota days conns ips tier status created_at redeemed_by redeemed_at <<< "$line"
     [ -z "$label" ] && label="v_${code//MTP-/}"
     [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] && [ ${#label} -le 32 ] || {
@@ -14402,15 +15118,19 @@ _flock_supports_wait() {
 # Returns 0 when the lock is held, non-zero when it could not be taken. A host with no
 # flock at all proceeds unlocked, which is the long-standing behaviour in that case.
 _lock_fd() {
-    local _fd="${1:?file descriptor required}"
+    local _fd="${1:?file descriptor required}" _wait="${2:-5}" _end
     command -v flock >/dev/null 2>&1 || return 0
     if _flock_supports_wait; then
-        flock -w 5 "$_fd" 2>/dev/null
-    else
-        # busybox: -w is unavailable, so take the lock without waiting rather than not
-        # locking at all. Losing the 5s grace period is far better than skipping the lock.
-        flock -n "$_fd" 2>/dev/null
+        flock -w "$_wait" "$_fd" 2>/dev/null
+        return
     fi
+    # busybox: -w is unavailable, so ask again until the time is up. Giving up at once
+    # would make two commands started together fail on Alpine.
+    _end=$((SECONDS + _wait))
+    until flock -n "$_fd" 2>/dev/null; do
+        [ "$SECONDS" -lt "$_end" ] || return 1
+        sleep 0.1 2>/dev/null || sleep 1
+    done
 }
 
 _save_traffic_locked() {
@@ -19096,8 +19816,10 @@ run_installer() {
     # Save everything
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$STATS_DIR" "$BACKUP_DIR"
     chmod 700 "$CONFIG_DIR" "$INSTALL_DIR"
-    save_settings
-    save_secrets
+    save_settings --replace && save_secrets --replace || {
+        log_error "Installation stopped: the configuration could not be saved"
+        exit 1
+    }
 
     # Copy script to install dir (guard against overwriting itself)
     local script_source="${BASH_SOURCE[0]}"
@@ -19402,12 +20124,14 @@ declare -a INSTANCE_ENABLED=()
 declare -a INSTANCE_LABELS=()
 
 load_instances() {
+    # Local, or this would empty the port, label, etc. of whichever command calls it
+    local port mport enabled label
     INSTANCE_PORTS=()
     INSTANCE_METRICS_PORTS=()
     INSTANCE_ENABLED=()
     INSTANCE_LABELS=()
     [ -f "$INSTANCES_FILE" ] || return 0
-    while IFS='|' read -r port mport enabled label; do
+    while IFS='|' read -r port mport enabled label || [ -n "$port" ]; do
         [[ "$port" =~ ^[[:space:]]*# ]] && continue
         [[ "$port" =~ ^[0-9]+$ ]] || continue
         INSTANCE_PORTS+=("$port")
@@ -19415,17 +20139,19 @@ load_instances() {
         INSTANCE_ENABLED+=("${enabled:-true}")
         INSTANCE_LABELS+=("${label:-port-${port}}")
     done < "$INSTANCES_FILE"
+    return 0
 }
 
 save_instances() {
-    local tmp; tmp=$(_mktemp) || return 1
-    echo "# MTProxyMax Instances — Format: PORT|METRICS_PORT|ENABLED|LABEL" > "$tmp"
-    local i
+    local i text="# MTProxyMax Instances — Format: PORT|METRICS_PORT|ENABLED|LABEL"$'\n'
     for i in "${!INSTANCE_PORTS[@]}"; do
-        echo "${INSTANCE_PORTS[$i]}|${INSTANCE_METRICS_PORTS[$i]}|${INSTANCE_ENABLED[$i]}|${INSTANCE_LABELS[$i]}" >> "$tmp"
+        text+="${INSTANCE_PORTS[$i]}|${INSTANCE_METRICS_PORTS[$i]}|${INSTANCE_ENABLED[$i]}|${INSTANCE_LABELS[$i]}"$'\n'
     done
-    chmod 600 "$tmp"
-    mv "$tmp" "$INSTANCES_FILE"
+    _replace_file_checked "$INSTANCES_FILE" "$text" || {
+        log_error "Could not write ${INSTANCES_FILE} (is the disk full?). It was not changed."
+        load_instances
+        return 1
+    }
 }
 
 _next_free_metrics_port() {
@@ -19466,8 +20192,9 @@ _next_free_metrics_port() {
 
 instance_add() {
     local port="$1" label="${2:-port-${1}}"
-    validate_port "$port" || return 1
+    validate_port "$port" || { log_error "Port must be 1-65535"; return 1; }
     [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Instance label must be alphanumeric (max 32 chars)"; return 1; }
+    [ ! -f "$INSTANCES_FILE" ] || load_instances
 
     # Check not same as primary
     [ "$port" = "$PROXY_PORT" ] && { log_error "Port ${port} is already the primary proxy port"; return 1; }
@@ -19477,7 +20204,7 @@ instance_add() {
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && { log_error "Instance on port ${port} already exists"; return 1; }
     done
-    is_port_available "$port" || { log_error "Port ${port} is already in use by another process"; return 1; }
+    _check_proxy_port "$port" || return 1
 
     local mport
     mport=$(_next_free_metrics_port) || {
@@ -19490,54 +20217,21 @@ instance_add() {
     fi
 
     # Generate config before committing instance state
-    local inst_config="${CONFIG_DIR}/config-${port}.toml"
-    local _orig_port="$PROXY_PORT" _orig_mport="$PROXY_METRICS_PORT" _gen_rc=0
-    PROXY_PORT="$port"
-    PROXY_METRICS_PORT="$mport"
-    generate_telemt_config "$inst_config" || _gen_rc=$?
-    PROXY_PORT="$_orig_port"
-    PROXY_METRICS_PORT="$_orig_mport"
-    [ "$_gen_rc" -eq 0 ] || { rm -f "$inst_config"; return 1; }
-
-    # Start container
-    local cname="mtproxymax-${port}"
-    docker rm -f "$cname" &>/dev/null || true
-    local _docker_args=(
-        --name "$cname"
-        --restart unless-stopped
-        --network host
-        --ulimit nofile=65535:65535
-        --log-opt max-size=10m
-        --log-opt max-file=3
-    )
-    local _inst_add_out
-    _inst_add_out=$(docker run -d "${_docker_args[@]}" \
-        -v "${CONFIG_DIR}:/etc/telemt:ro" \
-        "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" 2>&1) || {
-            if echo "$_inst_add_out" | grep -E -q "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)"; then
-                [ -w /proc/sys/vm/drop_caches ] && { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; }
-                systemctl daemon-reload 2>/dev/null || true
-                systemctl restart dbus docker 2>/dev/null || true
-                sleep 2
-                docker rm -f "$cname" &>/dev/null || true
-                docker run -d "${_docker_args[@]}" \
-                    -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                    "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" &>/dev/null || {
-                        docker run -d --name "$cname" --restart unless-stopped --network host \
-                            --ulimit nofile=65535:65535 \
-                            --cgroupns host --log-opt max-size=10m --log-opt max-file=3 \
-                            -v "${CONFIG_DIR}:/etc/telemt:ro" \
-                            "$(get_docker_image)" "/etc/telemt/$(basename "$inst_config")" &>/dev/null || true
-                    }
-            fi
-        }
-
-    sleep 1
-    if ! is_proxy_running "$cname"; then
-        docker rm -f "$cname" &>/dev/null || true
+    local inst_config="${CONFIG_DIR}/config-${port}.toml" cname="mtproxymax-${port}" _health=0
+    _generate_instance_config "$port" "$mport" || { rm -f "$inst_config"; return 1; }
+    _launch_instance_container "$port" || {
         rm -f "$inst_config"
         log_error "Failed to start instance container on port ${port}"
-        [ -n "${_inst_add_out:-}" ] && echo -e "  ${DIM}${_inst_add_out}${NC}"
+        return 1
+    }
+
+    log_info "Waiting for the engine to open port ${port}..."
+    _wait_proxy_healthy "$cname" "$port" || _health=$?
+    if [ "$_health" -ne 0 ]; then
+        _explain_unhealthy "$_health" "$cname" "$port"
+        docker rm -f "$cname" &>/dev/null || true
+        rm -f "$inst_config"
+        log_error "The instance on port ${port} was not added"
         return 1
     fi
 
@@ -19545,7 +20239,11 @@ instance_add() {
     INSTANCE_METRICS_PORTS+=("$mport")
     INSTANCE_ENABLED+=("true")
     INSTANCE_LABELS+=("$label")
-    save_instances
+    save_instances || {
+        docker rm -f "$cname" &>/dev/null || true
+        rm -f "$inst_config"
+        return 1
+    }
 
     apply_firewall_rules 2>/dev/null || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
@@ -19580,7 +20278,7 @@ instance_remove() {
     INSTANCE_METRICS_PORTS=("${new_mports[@]}")
     INSTANCE_ENABLED=("${new_enabled[@]}")
     INSTANCE_LABELS=("${new_labels[@]}")
-    save_instances
+    save_instances || return 1
     # Delete firewall rules for the removed instance port explicitly before reapplying active ports
     if [ "${STEALTH_SHIELD:-false}" = "true" ]; then
         iptables -D INPUT -p tcp --dport "$port" -m connlimit --connlimit-above 50 -j DROP -m comment --comment "mtproxymax_shield" 2>/dev/null || true
@@ -19598,8 +20296,7 @@ instance_list() {
     draw_header "PROXY INSTANCES"
     echo ""
     echo -e "  ${BOLD}Primary:${NC} port ${PROXY_PORT} (container: ${CONTAINER_NAME})"
-    local running; is_proxy_running && running="${GREEN}running${NC}" || running="${RED}stopped${NC}"
-    echo -e "    Status: ${running}"
+    echo -e "    Status: $(draw_status "$(proxy_state)")"
     echo ""
 
     if [ ${#INSTANCE_PORTS[@]} -eq 0 ]; then
@@ -19609,8 +20306,7 @@ instance_list() {
         for i in "${!INSTANCE_PORTS[@]}"; do
             local port="${INSTANCE_PORTS[$i]}" label="${INSTANCE_LABELS[$i]}"
             local cname="mtproxymax-${port}"
-            local st
-            docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${cname}$" >/dev/null && st="${GREEN}running${NC}" || st="${RED}stopped${NC}"
+            local st; st=$(draw_status "$(proxy_state "$cname" "$port")")
             echo -e "  ${BOLD}${label}:${NC} port ${port} (container: ${cname})"
             echo -e "    Status: ${st} | Metrics: ${INSTANCE_METRICS_PORTS[$i]}"
         done
@@ -20012,8 +20708,8 @@ _json_escape() {
 
 show_status_json() {
     local status="stopped" uptime_secs=0 traffic_in=0 traffic_out=0 connections=0
-    if is_proxy_running; then
-        status="running"
+    status=$(proxy_state)
+    if [ "$status" != stopped ]; then
         uptime_secs=$(get_proxy_uptime 2>/dev/null) || uptime_secs=0
     fi
     read -r traffic_in traffic_out connections <<< "$(get_cumulative_proxy_stats 2>/dev/null || echo '0 0 0')"
@@ -20222,8 +20918,9 @@ show_status() {
 
     # Status info
     local status_str uptime_str traffic_in traffic_out connections
-    if is_proxy_running; then
-        status_str=$(draw_status running)
+    local state; state=$(proxy_state)
+    if [ "$state" != stopped ]; then
+        status_str=$(draw_status "$state")
         local up_secs
         up_secs=$(get_proxy_uptime)
         uptime_str=$(format_duration "$up_secs")
@@ -20252,6 +20949,13 @@ show_status() {
     draw_box_line "  ${BOLD}Secrets:${NC} ${active} active / ${disabled} disabled" "$w"
 
     draw_box_bottom "$w"
+    if [ "$state" = restarting ]; then
+        local _err; _err=$(_engine_last_error)
+        echo -e "  ${RED}The engine keeps crashing; nobody can connect.${NC}${_err:+ ${DIM}${_err}${NC}}"
+    fi
+    if [ "$state" != stopped ] && _engine_restart_pending; then
+        echo -e "  ${YELLOW}Some engine settings wait for a restart:${NC} mtproxymax restart"
+    fi
     echo ""
 }
 
@@ -20626,15 +21330,12 @@ cli_main() {
             fi
             check_root
             if validate_port "$new_port"; then
+                [ "$new_port" = "$PROXY_PORT" ] || _check_proxy_port "$new_port" || return 1
+                engine_settings_begin
                 # Remove geoblock rules on old port before changing
                 [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
                 PROXY_PORT="$new_port"
-                save_settings
-                log_success "Port changed to ${new_port}"
-                if is_proxy_running; then
-                    load_secrets
-                    restart_proxy_container
-                fi
+                apply_engine_settings "Port changed to ${new_port}" || { geoblock_reapply_all || true; return 1; }
             else
                 log_error "Invalid port: ${new_port} (must be 1-65535)"
                 return 1
@@ -20653,14 +21354,12 @@ cli_main() {
                 return 0
             fi
             check_root
+            _check_bind_address "$ipv4" 4 || return 1
+            [ -z "$ipv6" ] || _check_bind_address "$ipv6" 6 || return 1
+            engine_settings_begin
             PROXY_BIND_IPV4="$ipv4"
             [ -n "$ipv6" ] && PROXY_BIND_IPV6="$ipv6"
-            save_settings
-            log_success "Bind addresses updated."
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container
-            fi
+            apply_engine_settings "Bind addresses updated." || return 1
             ;;
 
         ip)
@@ -20705,23 +21404,13 @@ cli_main() {
                     ;;
                 clear)
                     check_root
+                    engine_settings_begin
                     PROXY_DOMAIN=""
-                    save_settings
-                    log_success "Domain cleared"
-                    if is_proxy_running; then
-                        load_secrets
-                        restart_proxy_container
-                    fi
+                    apply_engine_settings "Domain cleared" || return 1
                     ;;
                 *)
                     check_root
                     if validate_domain "$new_domain"; then
-                        PROXY_DOMAIN="$new_domain"
-                        sync_domain_cert_len "true" "false" || true
-                        save_settings
-                        log_success "Domain changed to ${new_domain}"
-                        audit_log "domain change → ${new_domain}"
-                        log_warn "Existing proxy links still encode the old domain"
                         local _rot="n"
                         if [ -t 0 ]; then
                             echo -en "  ${BOLD}Rotate all secrets for new domain? [y/N]:${NC} "
@@ -20732,18 +21421,13 @@ cli_main() {
                         else
                             log_info "Raw secrets preserved for new domain (pass --rotate to regenerate)"
                         fi
-                        if [[ "$_rot" =~ ^[yY] ]]; then
-                            local _ri
-                            for _ri in "${!SECRETS_LABELS[@]}"; do
-                                SECRETS_KEYS[$_ri]=$(generate_secret)
-                            done
-                            save_secrets
-                            log_success "All secrets rotated — share new links with your users"
-                        fi
-                        if is_proxy_running; then
-                            load_secrets
-                            restart_proxy_container
-                        fi
+                        engine_settings_begin
+                        PROXY_DOMAIN="$new_domain"
+                        sync_domain_cert_len "true" "false" || true
+                        apply_engine_settings "Domain changed to ${new_domain}" || return 1
+                        audit_log "domain change → ${new_domain}"
+                        log_warn "Existing proxy links still encode the old domain"
+                        if [[ "$_rot" =~ ^[yY] ]]; then _rotate_all_for_domain || return 1; fi
                     else
                         log_error "Invalid domain format (use valid hostname like cloudflare.com)"
                         return 1
@@ -20765,19 +21449,15 @@ cli_main() {
             if [[ "$_mh" == *:* ]] && [ -z "$_mp" ]; then
                 _mp="${_mh##*:}"; _mh="${_mh%%:*}"
             fi
-            [ -n "$_mp" ] && { [[ "$_mp" =~ ^[0-9]+$ ]] && [ "$_mp" -ge 1 ] && [ "$_mp" -le 65535 ] || { log_error "Invalid port"; return 1; }; }
+            [ -n "$_mp" ] && { validate_port "$_mp" || { log_error "Invalid port"; return 1; }; }
+            engine_settings_begin
             MASKING_HOST="$_mh"
             [ -n "$_mp" ] && MASKING_PORT="$_mp"
             COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
-            save_settings
             if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
                 log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!"
             fi
-            log_success "Mask backend set to ${MASKING_HOST}:${MASKING_PORT:-443}"
-            if is_proxy_running; then
-                load_secrets
-                restart_proxy_container
-            fi
+            apply_engine_settings "Mask backend set to ${MASKING_HOST}:${MASKING_PORT:-443}" || return 1
             ;;
 
         mask-relay-bytes)
@@ -20798,19 +21478,16 @@ cli_main() {
             fi
             check_root
             load_secrets
+            engine_settings_begin
             if [ "$_val" = "clear" ] || [ "$_val" = "default" ]; then
                 MASKING_RELAY_MAX_BYTES=""
-            elif [[ "$_val" =~ ^[0-9]+$ ]]; then
-                MASKING_RELAY_MAX_BYTES="$_val"
+            elif _valid_uint_limit "$_val" 9223372036854775807; then
+                MASKING_RELAY_MAX_BYTES="$_VALID_VALUE"
             else
                 log_error "Value must be a non-negative integer, 'clear', or 'default'"
                 return 1
             fi
-            save_settings
-            log_success "mask_relay_max_bytes set to ${MASKING_RELAY_MAX_BYTES:-default}"
-            if is_proxy_running; then
-                restart_proxy_container
-            fi
+            apply_engine_settings "mask_relay_max_bytes set to ${MASKING_RELAY_MAX_BYTES:-default}" || return 1
             ;;
 
         info)
@@ -21310,25 +21987,23 @@ cli_main() {
                     ;;
                 clear|reset)
                     check_root
+                    engine_settings_begin
                     PROXY_SECRET_URL=""; PROXY_CONFIG_V4_URL=""; PROXY_CONFIG_V6_URL=""
-                    save_settings
-                    log_success "Telegram URLs reset to defaults"
-                    if is_proxy_running; then restart_proxy_container; fi
+                    apply_engine_settings "Telegram URLs reset to defaults" || return 1
                     ;;
                 set)
                     check_root
                     local _field="$1" _val="$2"
                     [ -z "$_field" ] || [ -z "$_val" ] && { log_error "Usage: mtproxymax tg-urls set <secret|config-v4|config-v6> <url>"; return 1; }
                     [[ "$_val" =~ ^https?:// ]] || { log_error "URL must start with http:// or https://"; return 1; }
+                    engine_settings_begin
                     case "$_field" in
                         secret)     PROXY_SECRET_URL="$_val" ;;
                         config-v4)  PROXY_CONFIG_V4_URL="$_val" ;;
                         config-v6)  PROXY_CONFIG_V6_URL="$_val" ;;
                         *) log_error "Field must be: secret | config-v4 | config-v6"; return 1 ;;
                     esac
-                    save_settings
-                    log_success "Telegram URL set: ${_field} = ${_val}"
-                    if is_proxy_running; then restart_proxy_container; fi
+                    apply_engine_settings "Telegram URL set: ${_field} = ${_val}" || return 1
                     ;;
                 *)
                     log_error "Usage: mtproxymax tg-urls [get|set <field> <url>|clear]"
@@ -21346,9 +22021,9 @@ cli_main() {
                     _in=$(echo "${2:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
                     if [[ "$_in" =~ ^[0-9a-f]{32}$ ]]; then
                         AD_TAG="$_in"
-                        save_settings
+                        save_settings || return 1
+                        load_secrets; reload_proxy_config || return 1
                         log_success "Ad-tag set to: ${_in}"
-                        load_secrets; reload_proxy_config
                     else
                         log_error "Ad-tag must be exactly 32 hexadecimal characters (obtained from @MTProxyBot)"
                         return 1
@@ -21357,9 +22032,9 @@ cli_main() {
                 remove|clear|off|delete)
                     check_root
                     AD_TAG=""
-                    save_settings
+                    save_settings || return 1
+                    load_secrets; reload_proxy_config || return 1
                     log_success "Ad-tag removed (promoted channel disabled)"
-                    load_secrets; reload_proxy_config
                     ;;
                 view|"")
                     if [ -n "$AD_TAG" ]; then
@@ -21442,13 +22117,17 @@ cli_main() {
             case "$1" in
                 mask)
                     check_root
-                    UNKNOWN_SNI_ACTION="mask"; save_settings; reload_proxy_config
-                    log_success "Unknown SNI policy set to Mask (permissive)"
+                    confirm_settings_restart "unknown SNI policy Mask" || return 0
+                    engine_settings_begin
+                    UNKNOWN_SNI_ACTION="mask"
+                    apply_engine_settings "Unknown SNI policy set to Mask (permissive)" || return 1
                     ;;
                 drop)
                     check_root
-                    UNKNOWN_SNI_ACTION="drop"; save_settings; reload_proxy_config
-                    log_success "Unknown SNI policy set to Drop (strict)"
+                    confirm_settings_restart "unknown SNI policy Drop" || return 0
+                    engine_settings_begin
+                    UNKNOWN_SNI_ACTION="drop"
+                    apply_engine_settings "Unknown SNI policy set to Drop (strict)" || return 1
                     ;;
                 "")
                     echo -e "  ${BOLD}Unknown SNI policy:${NC} ${UNKNOWN_SNI_ACTION}"
@@ -22434,8 +23113,20 @@ show_security_menu() {
                 local sni_choice
                 sni_choice=$(read_choice "Choice" "0")
                 case "$sni_choice" in
-                    1) UNKNOWN_SNI_ACTION="mask"; save_settings; reload_proxy_config; log_success "Unknown SNI policy set to Mask" ;;
-                    2) UNKNOWN_SNI_ACTION="drop"; save_settings; reload_proxy_config; log_success "Unknown SNI policy set to Drop" ;;
+                    1)
+                        if confirm_settings_restart "unknown SNI policy Mask"; then
+                            engine_settings_begin
+                            UNKNOWN_SNI_ACTION="mask"
+                            apply_engine_settings "Unknown SNI policy set to Mask" || true
+                        fi
+                        ;;
+                    2)
+                        if confirm_settings_restart "unknown SNI policy Drop"; then
+                            engine_settings_begin
+                            UNKNOWN_SNI_ACTION="drop"
+                            apply_engine_settings "Unknown SNI policy set to Drop" || true
+                        fi
+                        ;;
                     *) ;;
                 esac
                 press_any_key
@@ -23720,6 +24411,8 @@ def run(action, config_path, *args):
                 raise ConfigError("A native configuration change conflicts with a WEB username.")
             for field in fields:
                 set_web_user_value(merged_access, field, user, current_access.get(field, {}).get(user))
+        # The engine API has no password and shows every key. An imported config may have it on.
+        merged.setdefault("server", {})["api"] = {**merged["server"].get("api", {}), "enabled": False}
         rendered = tomli_w.dumps(merged)
         web_users(load_config(rendered), require_profiles=False)
         config_path.write_text(rendered, encoding="utf-8")
@@ -23775,7 +24468,7 @@ show_proxy_menu() {
         draw_header "PROXY MANAGEMENT"
         echo ""
         local _pstatus
-        docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${CONTAINER_NAME}$" >/dev/null && _pstatus="running" || _pstatus="stopped"
+        _pstatus=$(proxy_state)
         echo -e "  Status: $(draw_status "$_pstatus")"
         echo ""
         echo -e "  ${DIM}[1]${NC} Start proxy"
@@ -24452,19 +25145,19 @@ show_settings_menu() {
                 echo -en "  ${BOLD}New port:${NC} "
                 local p; read -r p
                 if validate_port "$p"; then
+                    if [ "$p" != "$PROXY_PORT" ] && ! _check_proxy_port "$p"; then
+                        press_any_key
+                        continue
+                    fi
                     if ! confirm_settings_restart "port change to ${p}"; then
                         press_any_key
                         continue
                     fi
+                    engine_settings_begin
                     # Remove geoblock rules on old port before changing
                     [ -n "$BLOCKLIST_COUNTRIES" ] && { geoblock_remove_all; _remove_default_drop; }
                     PROXY_PORT="$p"
-                    save_settings
-                    log_success "Port set to ${p}"
-                    if is_proxy_running; then
-                        load_secrets
-                        restart_proxy_container || true
-                    fi
+                    apply_engine_settings "Port set to ${p}" || geoblock_reapply_all || true
                 else
                     log_error "Invalid port (must be 1-65535)"
                 fi
@@ -24517,27 +25210,14 @@ show_settings_menu() {
                         press_any_key
                         continue
                     fi
+                    engine_settings_begin
                     PROXY_DOMAIN="$_new_domain"
                     sync_domain_cert_len "true" "false" || true
-                    save_settings
-                    log_success "Domain set to ${PROXY_DOMAIN}"
-                    log_warn "Existing proxy links still encode the old domain"
-                    echo -en "  ${BOLD}Rotate all secrets for new domain? [y/N]:${NC} "
-                    local _rot; read -r _rot
-                    if [[ "$_rot" =~ ^[yY] ]]; then
-                        local _ri
-                        for _ri in "${!SECRETS_LABELS[@]}"; do
-                            SECRETS_KEYS[$_ri]=$(generate_secret)
-                        done
-                        if save_secrets; then
-                            log_success "All secrets rotated — share new links with your users"
-                        else
-                            log_error "Failed to save rotated secrets!"
-                        fi
-                    fi
-                    if is_proxy_running; then
-                        load_secrets
-                        restart_proxy_container || true
+                    if apply_engine_settings "Domain set to ${_new_domain}"; then
+                        log_warn "Existing proxy links still encode the old domain"
+                        echo -en "  ${BOLD}Rotate all secrets for new domain? [y/N]:${NC} "
+                        local _rot; read -r _rot
+                        if [[ "$_rot" =~ ^[yY] ]]; then _rotate_all_for_domain || true; fi
                     fi
                 fi
                 press_any_key
@@ -24578,14 +25258,10 @@ show_settings_menu() {
                         press_any_key
                         continue
                     fi
+                    engine_settings_begin
                     PROXY_CPUS="$_new_cpus"
                     PROXY_MEMORY="$_new_memory"
-                    save_settings
-                    log_success "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})"
-                    if is_proxy_running; then
-                        load_secrets
-                        restart_proxy_container || true
-                    fi
+                    apply_engine_settings "Resources updated (CPU: ${PROXY_CPUS:-unlimited}, Memory: ${PROXY_MEMORY:-unlimited})" || true
                 fi
                 press_any_key
                 ;;
@@ -24596,13 +25272,9 @@ show_settings_menu() {
                     press_any_key
                     continue
                 fi
+                engine_settings_begin
                 MASKING_ENABLED="$_new_masking"
-                save_settings
-                log_success "Traffic masking: ${MASKING_ENABLED}"
-                if is_proxy_running; then
-                    load_secrets
-                    restart_proxy_container || true
-                fi
+                apply_engine_settings "Traffic masking: ${MASKING_ENABLED}" || true
                 press_any_key
                 ;;
             6)
@@ -24611,17 +25283,17 @@ show_settings_menu() {
                 at=$(echo "$at" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
                 if [[ "$at" =~ ^(remove|clear|off|delete)$ ]] || [ -z "$at" ]; then
                     AD_TAG=""
-                    log_success "Ad-tag removed (promoted channel disabled)"
-                    save_settings
                 elif [[ "$at" =~ ^[0-9a-f]{32}$ ]]; then
                     AD_TAG="$at"
-                    log_success "Ad-tag set to: ${at}"
-                    save_settings
                 else
                     log_error "Invalid ad-tag (must be 32 hex characters)"
                     press_any_key; continue
                 fi
-                load_secrets; reload_proxy_config
+                load_secrets
+                if save_settings && reload_proxy_config; then
+                    [ -n "$AD_TAG" ] && log_success "Ad-tag set to: ${AD_TAG}" ||
+                        log_success "Ad-tag removed (promoted channel disabled)"
+                fi
                 press_any_key
                 ;;
             7)
@@ -24647,14 +25319,10 @@ show_settings_menu() {
                     press_any_key
                     continue
                 fi
+                engine_settings_begin
                 PROXY_PROTOCOL="$_new_proxy_protocol"
                 PROXY_PROTOCOL_TRUSTED_CIDRS="$_new_trusted_cidrs"
-                save_settings
-                log_success "PROXY protocol: ${PROXY_PROTOCOL}"
-                if is_proxy_running; then
-                    load_secrets
-                    restart_proxy_container || true
-                fi
+                apply_engine_settings "PROXY protocol: ${PROXY_PROTOCOL}" || true
                 press_any_key
                 ;;
             9) show_engine_menu ;;
@@ -24673,7 +25341,7 @@ show_settings_menu() {
                     _new_mask_host="$_mh"; _changed=true
                 fi
                 if [ -n "$_mp" ]; then
-                    if [[ "$_mp" =~ ^[0-9]+$ ]] && [ "$_mp" -ge 1 ] && [ "$_mp" -le 65535 ]; then
+                    if validate_port "$_mp"; then
                         _new_mask_port="$_mp"; _changed=true
                     else
                         log_error "Invalid port"
@@ -24685,18 +25353,14 @@ show_settings_menu() {
                         press_any_key
                         continue
                     fi
+                    engine_settings_begin
                     MASKING_HOST="$_new_mask_host"
                     MASKING_PORT="$_new_mask_port"
                     COVER_FALLBACK_TARGET="https://${MASKING_HOST}:${MASKING_PORT:-443}"
-                    save_settings
                     if ([ "$MASKING_HOST" = "127.0.0.1" ] || [ "$MASKING_HOST" = "localhost" ] || [ "$MASKING_HOST" = "::1" ] || [ "$MASKING_HOST" = "${CUSTOM_IP:-}" ]) && [ "${MASKING_PORT:-443}" -eq "${PROXY_PORT:-443}" ] 2>/dev/null; then
                         log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!"
                     fi
-                    log_success "Mask backend set to ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}"
-                    if is_proxy_running; then
-                        load_secrets
-                        restart_proxy_container || true
-                    fi
+                    apply_engine_settings "Mask backend set to ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}" || true
                 fi
                 press_any_key
                 ;;
@@ -24716,8 +25380,8 @@ show_settings_menu() {
                     if [ "$_v" = "default" ] || [ "$_v" = "clear" ]; then
                         _new_mrb=""
                         _mrb_changed=true
-                    elif [[ "$_v" =~ ^[0-9]+$ ]]; then
-                        _new_mrb="$_v"
+                    elif _valid_uint_limit "$_v" 9223372036854775807; then
+                        _new_mrb="$_VALID_VALUE"
                         _mrb_changed=true
                     else
                         log_error "Must be a non-negative integer, 'default', or 'clear'"
@@ -24727,16 +25391,12 @@ show_settings_menu() {
                             press_any_key
                             continue
                         fi
+                        engine_settings_begin
                         MASKING_RELAY_MAX_BYTES="$_new_mrb"
-                        save_settings
                         if [ -n "$MASKING_RELAY_MAX_BYTES" ]; then
-                            log_success "mask_relay_max_bytes set to ${MASKING_RELAY_MAX_BYTES}"
+                            apply_engine_settings "mask_relay_max_bytes set to ${MASKING_RELAY_MAX_BYTES}" || true
                         else
-                            log_success "mask_relay_max_bytes cleared (using engine default)"
-                        fi
-                        if is_proxy_running; then
-                            load_secrets
-                            restart_proxy_container || true
+                            apply_engine_settings "mask_relay_max_bytes cleared (using engine default)" || true
                         fi
                     fi
                 fi
@@ -24795,15 +25455,11 @@ show_settings_menu() {
                             press_any_key
                             continue
                         fi
+                        engine_settings_begin
                         PROXY_SECRET_URL=""
                         PROXY_CONFIG_V4_URL=""
                         PROXY_CONFIG_V6_URL=""
-                        save_settings
-                        log_success "Telegram URLs reset to defaults"
-                        if is_proxy_running; then
-                            load_secrets
-                            restart_proxy_container || true
-                        fi
+                        apply_engine_settings "Telegram URLs reset to defaults" || true
                         ;;
                 esac
                 if [ -n "$_field" ]; then
@@ -24812,17 +25468,13 @@ show_settings_menu() {
                     if [ -n "$_url" ] && [[ ! "$_url" =~ ^https?:// ]]; then
                         log_error "URL must start with http:// or https://"
                     elif confirm_settings_restart "${_field} URL change"; then
+                        engine_settings_begin
                         case "$_field" in
                             secret)    PROXY_SECRET_URL="$_url" ;;
                             config-v4) PROXY_CONFIG_V4_URL="$_url" ;;
                             config-v6) PROXY_CONFIG_V6_URL="$_url" ;;
                         esac
-                        save_settings
-                        [ -n "$_url" ] && log_success "${_field} URL set" || log_success "${_field} URL cleared"
-                        if is_proxy_running; then
-                            load_secrets
-                            restart_proxy_container || true
-                        fi
+                        apply_engine_settings "${_field} URL $([ -n "$_url" ] && echo set || echo cleared)" || true
                     fi
                 fi
                 press_any_key

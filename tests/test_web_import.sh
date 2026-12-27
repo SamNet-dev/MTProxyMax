@@ -31,8 +31,9 @@ new_key=33333333333333333333333333333333
 secret_add native "$native_key" true > /dev/null
 secret_add native-spare 44444444444444444444444444444444 true > /dev/null
 generate_telemt_config
-# Simulate manual Telemt settings on the deployed primary instance.
-sed 's/^use_middle_proxy = true$/use_middle_proxy = false/' "$config" > "$test_dir/manual.toml"
+# Simulate manual Telemt settings on the deployed primary instance, in a config written
+# by v1.5-LTS or older: those had no [server.api] table.
+sed -e 's/^use_middle_proxy = true$/use_middle_proxy = false/' -e '/^\[server\.api\]$/,/^enabled = false$/d' "$config" > "$test_dir/manual.toml"
 cat "$test_dir/manual.toml" > "$config"
 cat >> "$config" <<'TOML'
 
@@ -114,9 +115,12 @@ before = tomllib.loads((root / "before.toml").read_text(encoding="utf-8"))
 after = tomllib.loads((primary / "config.toml").read_text(encoding="utf-8"))
 instance = tomllib.loads((primary / "config-8443.toml").read_text(encoding="utf-8"))
 assert after["web"] == before["web"]
+# The engine API has no password and lists every key, so it is switched off
+assert after["server"].pop("api") == {**before["server"].pop("api"), "enabled": False}
 assert after["server"] == before["server"]
 assert not after["general"]["use_middle_proxy"]
 added = tomllib.loads((root / "with-native.toml").read_text(encoding="utf-8"))
+assert added["server"].pop("api")["enabled"] is False
 assert added["web"] == before["web"] and added["server"] == before["server"]
 assert added["access"]["users"] == {**before["access"]["users"], "new-native": "3" * 32}
 assert after["access"]["users"] == before["access"]["users"]
@@ -134,13 +138,14 @@ fi
 [[ "$output" == *'conflicts with an imported WEB access user'* ]]
 cmp "$SECRETS_FILE" "$test_dir/secrets.before"
 cmp "$config" "$test_dir/active.toml"
-SECRETS_LABELS+=("web-test")
-SECRETS_KEYS+=("$native_key")
-SECRETS_ENABLED+=(true)
+# The config is always built from the users on disk
+echo "web-test|$native_key|1700000000|true|0|0|0|0|||" >> "$SECRETS_FILE"
 if generate_telemt_config > /dev/null 2>&1; then
     echo 'A native secret unexpectedly replaced a WEB credential' >&2
     exit 1
 fi
+cp "$test_dir/secrets.before" "$SECRETS_FILE"
+load_secrets
 cmp "$config" "$test_dir/active.toml"
 printf 'broken snapshot\n' > "$state"
 if cli_main secret remove native </dev/null >/dev/null 2>&1; then
