@@ -2071,6 +2071,8 @@ _engine_rejects_config() {
     local _out
     _out=$(docker exec "$CONTAINER_NAME" telemt healthcheck "/etc/telemt/$(basename "$1")" --mode liveness 2>&1) && return 1
     [[ "$_out" == *"config load failed"* ]] || return 1
+    # It cannot see the file: containers made by old versions mount only config.toml
+    [[ "$_out" != *"(os error "* ]] || return 1
     printf '%s\n' "$_out" | { grep -v '|' || true; } | tr -s '\n ' ' ' | sed -E 's/.*config load failed: //' | _hide_secrets
     return 0
 }

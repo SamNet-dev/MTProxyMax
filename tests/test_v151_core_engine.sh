@@ -117,6 +117,10 @@ check "the config in use is not touched" yes "$(cmp -s "$CFG" "$TEST_ROOT/good.t
 ENGINE='Error response from daemon: container is restarting'
 quiet generate_telemt_config
 check "an engine that cannot answer does not block a config" 1 "$(grep -c '^next = ' "$CFG")"
+sed '/^next/d' "$SECRETS_FILE" > "$TEST_ROOT/s" && cp "$TEST_ROOT/s" "$SECRETS_FILE"
+ENGINE='[telemt] healthcheck failed: config load failed: Config error: No such file or directory (os error 2)'
+quiet generate_telemt_config
+check "an engine that cannot see the file does not block a config" 0 "$(grep -c '^next = ' "$CFG")"
 check "the config file stays the same file" "$inode" "$(ls -i "$CFG" | awk '{print $1}')"
 ENGINE=""
 
