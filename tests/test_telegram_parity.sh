@@ -173,7 +173,7 @@ assert_eq "restart does not run on the confirm tap" "" "$(cat "$CALLS")"
 
 assert_eq "rotate-all runs the bulk verb" "secret rotate --all" "$(commit "c" "rotall" "_" "")"
 assert_eq "restart runs the service verb" "restart"             "$(commit "c" "restart" "_" "")"
-assert_eq "update runs the self-update verb" "update"           "$(commit "c" "update" "_" "")"
+assert_eq "update runs the self-update verb" "update --yes"           "$(commit "c" "update" "_" "")"
 assert_eq "lockdown on reaches the CLI"  "lockdown on"          "$(commit "c" "lockdown" "on" "")"
 assert_eq "lockdown off reaches the CLI" "lockdown off"         "$(commit "c" "lockdown" "off" "")"
 assert_eq "a nonsense lockdown mode is refused" "" "$(commit "c" "lockdown" "maybe" "")"
@@ -198,6 +198,7 @@ assert_contains "ad-tag arms a prompt"     "|adtag|alice|" "$(arm "e" "a" "alice
 answer() {   # answer <text>
     : > "$CALLS"; : > "$SENDS"
     _tg_pending_try "111" "$1" >/dev/null 2>&1
+    wait   # a broadcast runs in the background
     cat "$CALLS"
 }
 arm "e" "n" "alice" "0" >/dev/null

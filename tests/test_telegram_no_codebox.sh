@@ -155,9 +155,8 @@ OUT
     update) echo "Already on the latest version (v1.4.1-LTS)" ;;
     fleet)
         cat <<'OUT'
-HOSTNAME       IP             USERS   TRAFFIC     LOAD
-node-a         203.0.113.9    42      12.30 GB    0.41
-node-b         198.51.100.4   7        1.10 GB    0.05
+node-a|203.0.113.9|42|13207024435|0.41|5
+node-b|198.51.100.4|7|1181116006|0.05|700
 OUT
         ;;
 esac

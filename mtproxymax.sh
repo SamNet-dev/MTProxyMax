@@ -14764,25 +14764,39 @@ load_tg_settings() {
             esac
         fi
     done < "$SETTINGS_FILE"
+    # A leading zero or text is an error in bash arithmetic, which would stop the daemon
+    local _num _key
+    for _num in TELEGRAM_INTERVAL=6 TELEGRAM_HISTORY_INTERVAL_MIN=5 TELEGRAM_HISTORY_RETENTION_DAYS=7 QOS_LIMIT_MBPS=0; do
+        _key="${_num%%=*}"
+        if [[ "${!_key:-}" =~ ^0*(0|[1-9][0-9]{0,5})$ ]]; then
+            printf -v "$_key" '%s' "${BASH_REMATCH[1]}"
+        else
+            printf -v "$_key" '%s' "${_num#*=}"
+        fi
+    done
+    [ "$TELEGRAM_INTERVAL" != 0 ] || TELEGRAM_INTERVAL=6
 }
 
-# IP cache (refreshed every 5 minutes)
-_TG_IP_CACHE=""
-_TG_IP_CACHE_AGE=0
+# Public IP address, looked up at most every 5 minutes (after a failure: every minute,
+# with the last known address). Kept in a file as "<valid until>|<ip>": every caller runs
+# in a subshell, so a variable would be lost.
 get_cached_ip() {
     # Return custom IP if configured
     if [ -n "${CUSTOM_IP}" ]; then
         echo "${CUSTOM_IP}"; return 0
     fi
-    local now; now=$(date +%s)
-    if [ -n "$_TG_IP_CACHE" ] && [ $(( now - _TG_IP_CACHE_AGE )) -lt 300 ]; then
-        echo "$_TG_IP_CACHE"; return 0
-    fi
-    local ip
-    ip=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null || echo "")
-    if [ -n "$ip" ]; then
-        _TG_IP_CACHE="$ip"
-        _TG_IP_CACHE_AGE=$now
+    local cache="${INSTALL_DIR}/relay_stats/.public_ip" now until=0 ip="" new="" url
+    now=$(date +%s)
+    [ -f "$cache" ] && IFS='|' read -r until ip < "$cache"
+    [[ "$until" =~ ^[1-9][0-9]{0,11}$ ]] || until=0
+    if [ "$until" -le "$now" ] || [ "$until" -gt $((now + 300)) ]; then
+        for url in https://api.ipify.org https://ifconfig.me https://icanhazip.com; do
+            new=$(curl -fsSL --max-time 3 "$url" 2>/dev/null | tr -d '\r\n')
+            [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$new" =~ ^[0-9a-fA-F:]+:[0-9a-fA-F:]+$ ]] && break
+            new=""
+        done
+        if [ -n "$new" ]; then ip="$new"; until=$((now + 300)); else until=$((now + 60)); fi
+        printf '%s|%s\n' "$until" "$ip" > "$cache" 2>/dev/null || true
     fi
     echo "$ip"
 }
@@ -14798,11 +14812,15 @@ _tg_json_escape() {
     printf '%s' "$s"
 }
 
+# Event alerts only: replies of the bot never go to a webhook
 webhook_send() {
     local wh_file="${INSTALL_DIR}/webhooks.conf"
     [ -s "$wh_file" ] || return 0
+    # A webhook channel is readable by others: never post anything that gives access
+    [[ "$1" =~ (tg://|t\.me/|secret=|[0-9a-fA-F]{32}) ]] && return 0
     local clean_msg
-    clean_msg=$(printf '%b' "$1" | sed -E 's/(\*|_|`|~)//g')
+    # Labels keep their "_"
+    clean_msg=$(printf '%b' "$1" | sed 's/\\\([][_*`]\)/\1/g; s/[*`~]//g')
     clean_msg=$(_tg_json_escape "$clean_msg")
     local url
     while IFS= read -r url || [ -n "$url" ]; do
@@ -14819,29 +14837,20 @@ webhook_send() {
     done < "$wh_file"
 }
 
+# Event alert: to the admin chat and the webhooks. Returns 1 when Telegram did not accept
+# it, so the caller can try again later; the webhooks get it only once.
+declare -A _TG_ALERT_PENDING=()
 tg_send() {
-    local msg
-    msg=$(printf '%b' "$1")
-    local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
-    local _ip; _ip=$(get_cached_ip)
-    [ -n "$_ip" ] && msg="[$(_esc "$label") | ${_ip}] ${msg}" || msg="[$(_esc "$label")] ${msg}"
-    curl -s --max-time 10 -X POST \
-        -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN") \
-        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text=${msg}" \
-        --data-urlencode "parse_mode=Markdown" >/dev/null 2>&1
-    webhook_send "$1" 2>/dev/null || true
+    local _rc=0
+    _tg_send_pieces "$TELEGRAM_CHAT_ID" "$(_tg_header)" "$(printf '%b' "$1")" >/dev/null || _rc=1
+    [ -n "${_TG_ALERT_PENDING["$1"]:-}" ] || webhook_send "$1" 2>/dev/null || true
+    if [ "$_rc" -eq 0 ]; then _TG_ALERT_PENDING["$1"]=""; else _TG_ALERT_PENDING["$1"]=1; fi
+    return "$_rc"
 }
 
+# Message to one chat. Returns 1 when Telegram did not accept it.
 tg_send_to() {
-    local target_cid="$1"
-    local msg
-    msg=$(printf '%b' "$2")
-    curl -s --max-time 10 -X POST \
-        -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN") \
-        --data-urlencode "chat_id=${target_cid}" \
-        --data-urlencode "text=${msg}" \
-        --data-urlencode "parse_mode=Markdown" >/dev/null 2>&1
+    _tg_send_pieces "$1" "" "$(printf '%b' "$2")" >/dev/null
 }
 
 
@@ -14881,11 +14890,10 @@ PYQ
 # not a URL the API can fetch itself.
 _tg_send_photo_file() {
     local chat="$1" file="$2" caption="${3:-}"
-    local parse_mode="${4:-}" label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
+    local parse_mode="${4:-}" label="[${TELEGRAM_SERVER_LABEL:-MTProxyMax}]"
     local -a format=()
     if [ "$parse_mode" = "Markdown" ]; then
         label=$(_esc "$label")
-        label="${label//[/\\[}"
         format=(--form-string "parse_mode=Markdown")
     fi
     [ -s "$file" ] || return 1
@@ -14894,7 +14902,7 @@ _tg_send_photo_file() {
         -K <(printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$TELEGRAM_BOT_TOKEN") \
         -F "chat_id=${chat}" \
         -F "photo=@${file}" \
-        --form-string "caption=[${label}] ${caption}" \
+        --form-string "caption=${label} ${caption}" \
         "${format[@]}" 2>/dev/null) || return 1
     # HTTP 400/403 responses do not make curl fail. Check the Bot API result.
     [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
@@ -14927,39 +14935,47 @@ _send_qr() {
 }
 
 # Send QR code image for a proxy secret (no text URL — avoids Telegram bot bans)
-send_proxy_qr() {
-    local ip="$1" port="$2" secret="$3" caption="${4:-Scan in Telegram to connect}"
-    _send_qr "$TELEGRAM_CHAT_ID" "$ip" "$port" "$secret" "$caption"
-}
-
-
 send_proxy_qr_to() {
     local target_cid="$1" ip="$2" port="$3" secret="$4" caption="${5:-Scan in Telegram to connect}"
     _send_qr "$target_cid" "$ip" "$port" "$secret" "$caption" "${6:-}"
 }
 
-# Escape Markdown special chars in labels for Telegram
-_esc() { local t="$1"; t="${t//_/\\_}"; t="${t//\*/\\*}"; t="${t//\`/\\\`}"; echo "$t"; }
+# Escape text for a message. Every message goes through printf %b once, so a backslash is
+# doubled. Not for text between *...*, _..._ or `...`: Telegram's Markdown has no escapes
+# there and would show the backslash. Labels need none, they contain no *, ` or [.
+_esc() { local t="$1"; t="${t//\\/\\\\}"; t="${t//_/\\_}"; t="${t//\*/\\*}"; t="${t//\`/\\\`}"; t="${t//\[/\\[}"; printf '%s' "$t"; }
 
 # ── Bot API primitives ──────────────────────────────────────────────────────
 # The daemon is emitted from a QUOTED heredoc, so it inherits nothing from the
 # manager — no _mktemp, no log_*. Everything here is self-contained.
 #
-# tg_send()/tg_send_to() are deliberately left untouched: they have ~40 call
-# sites and tg_send also fires webhook_send, so the reply_markup-capable
-# variants below are additive rather than a signature change.
-
 # Single curl chokepoint for Bot API methods. Fields travel as urlencoded form
 # values — reply_markup is just a JSON string in one of them — which needs no
 # Content-Type header and no temp file, and keeps the token out of the process
 # list via -K process substitution.
+#
+# When Telegram asks to wait (429) or has a server error (5xx), the call is repeated. No
+# answer at all is not repeated: the message may have arrived.
 _tg_post_method() {
-    local _m="$1"; shift
+    local _m="$1" _resp="" _try _wait; shift
     local _f=()
     while [ $# -gt 0 ]; do _f+=(--data-urlencode "$1"); shift; done
-    curl -s --max-time 15 -X POST \
-        -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TELEGRAM_BOT_TOKEN" "$_m") \
-        "${_f[@]}" 2>/dev/null
+    for _try in 1 2 3; do
+        _resp=$(curl -s --max-time 15 -X POST \
+            -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TELEGRAM_BOT_TOKEN" "$_m") \
+            "${_f[@]}" 2>/dev/null)
+        _wait=3
+        case "$_resp" in
+            "") break ;;
+            *'"error_code":429'*)
+                [[ "$_resp" =~ \"retry_after\":([0-9]{1,6}) ]] && _wait="${BASH_REMATCH[1]}"
+                [ "$_wait" -le 30 ] || _wait=30 ;;
+            *'"error_code":5'[0-9][0-9]*) ;;
+            *'"ok":'*) break ;;
+        esac
+        [ "$_try" -eq 3 ] || sleep "$_wait"
+    done
+    printf '%s' "$_resp"
 }
 
 # The "[label | ip]" prefix every outgoing message carries. Exposed because the
@@ -14968,39 +14984,68 @@ _tg_post_method() {
 _tg_header() {
     local label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
     local _ip; _ip=$(get_cached_ip)
-    if [ -n "$_ip" ]; then printf '[%s | %s] ' "$(_esc "$label")" "$_ip"
-    else printf '[%s] ' "$(_esc "$label")"; fi
+    _esc "[${label}${_ip:+ | ${_ip}}] "
 }
 
 # Split a body into pieces that each fit Telegram's 4096-unit cap, emitted with
 # a trailing \x1f after every piece so they can be read back with `read -d`.
 # A fenced block that straddles a split is closed in the outgoing piece and
-# reopened in the next, otherwise the monospace alignment breaks.
+# reopened in the next, otherwise the monospace alignment breaks. A single line
+# above the budget is cut at a space, or else between two characters.
 _tg_chunk_text() {
+    # Bytes, so that the result does not depend on the locale of the service. Telegram
+    # counts one for every character and two for those with 4 bytes in UTF-8 (emoji).
+    local LC_ALL=C
     local budget="$1" body="$2"
     local _sep=$'\x1f'
-    local chunk="" line fence=0 out=""
+    local chunk="" line fence=0 out="" rest lead wide units used=0
     while IFS= read -r line || [ -n "$line" ]; do
-        if [ -n "$chunk" ] && [ $(( ${#chunk} + ${#line} + 1 )) -gt "$budget" ]; then
-            if [ "$fence" -eq 1 ]; then
-                out="${out}${chunk}"$'\n''```'"${_sep}"
-                chunk='```'
-            else
-                out="${out}${chunk}${_sep}"
-                chunk=""
+        while :; do
+            rest=""
+            lead="${line//[$'\x80'-$'\xbf']/}"; wide="${line//[!$'\xf0'-$'\xf7']/}"
+            units=$(( ${#lead} + ${#wide} ))
+            if [ "$units" -gt "$budget" ] && [ "$fence" -eq 0 ]; then
+                rest="$line"
+                line="${line:0:budget}"
+                while [[ "${rest:${#line}:1}" == [$'\x80'-$'\xbf'] ]]; do line="${line%?}"; done
+                [[ "$line" != *[!\ ]*\ * ]] || line="${line% *}"
+                while [[ "$line" == ?*\\ ]]; do line="${line%?}"; done
+                rest="${rest:${#line}}"
+                units=${#line}
             fi
-        fi
-        if [ -z "$chunk" ]; then chunk="$line"; else chunk="${chunk}"$'\n'"${line}"; fi
-        case "$line" in
-            '```'*) if [ "$fence" -eq 0 ]; then fence=1; else fence=0; fi ;;
-        esac
+            if [ -n "$chunk" ] && [ $(( used + units + 1 )) -gt "$budget" ]; then
+                if [ "$fence" -eq 1 ]; then
+                    out="${out}${chunk}"$'\n''```'"${_sep}"
+                    chunk='```'
+                else
+                    out="${out}${chunk}${_sep}"
+                    chunk=""
+                fi
+                used=${#chunk}
+            fi
+            if [ -z "$chunk" ]; then chunk="$line"; else chunk="${chunk}"$'\n'"${line}"; fi
+            used=$(( used + units + 1 ))
+            case "$line" in
+                '```'*) if [ "$fence" -eq 0 ]; then fence=1; else fence=0; fi ;;
+            esac
+            [ -n "$rest" ] || break
+            line="${rest# }"
+        done
     done <<< "$body"
     printf '%s%s' "${out}${chunk}" "$_sep"
+}
+
+# The text without the escapes of _esc, for a message without parse_mode
+_tg_unescape() {
+    local t="$1"
+    t="${t//\\_/_}"; t="${t//\\\*/*}"; t="${t//\\\`/\`}"; t="${t//\\\[/[}"
+    printf '%s' "$t"
 }
 
 # Send a text to a chat, chunked if needed, with an optional keyboard on the
 # final piece. A 400 from Telegram is retried once without parse_mode: a
 # malformed Markdown entity should cost the formatting, not the whole message.
+# Returns 1 when Telegram did not accept every piece.
 _tg_send_pieces() {
     local _chat="$1" _hdr="$2" _body="$3" _markup="${4:-}"
     local _budget=$(( 4096 - ${#_hdr} - 32 ))
@@ -15011,7 +15056,8 @@ _tg_send_pieces() {
         [ -z "$_piece" ] && continue
         _parts+=("$_piece")
     done < <(_tg_chunk_text "$_budget" "$_body")
-    local _n=${#_parts[@]} _i=0 _resp
+    local _n=${#_parts[@]} _i=0 _resp _rc=0
+    [ "$_n" -gt 0 ] || return 1
     local _last_out=""
     for _piece in "${_parts[@]}"; do
         _i=$(( _i + 1 ))
@@ -15024,15 +15070,17 @@ _tg_send_pieces() {
         case "$_resp" in
             *'"ok":true'*) : ;;
             *'"error_code":400'*)
-                local _plain=( "chat_id=${_chat}" "text=${_hdr}${_piece}" )
+                local _plain=( "chat_id=${_chat}" "text=$(_tg_unescape "${_hdr}${_piece}")" )
                 if [ "$_i" -eq "$_n" ] && [ -n "$_markup" ]; then
                     _plain+=( "reply_markup=${_markup}" )
                 fi
                 _last_out=$(_tg_post_method sendMessage "${_plain[@]}")
                 ;;
         esac
+        case "$_last_out" in *'"ok":true'*) ;; *) _rc=1 ;; esac
     done
     printf '%s' "$_last_out"
+    return "$_rc"
 }
 
 # message_id of the last send, or empty.
@@ -15043,7 +15091,6 @@ tg_send_kb() {
     local _hdr; _hdr=$(_tg_header)
     local _body; _body=$(printf '%b' "$_text")
     _tg_send_pieces "${TELEGRAM_CHAT_ID}" "$_hdr" "$_body" "$_markup" >/dev/null
-    webhook_send "$_text" 2>/dev/null || true
 }
 
 tg_send_to_kb() {
@@ -15063,9 +15110,9 @@ tg_edit() {
     local _resp
     _resp=$(_tg_post_method editMessageText "${_args[@]}")
     case "$_resp" in
-        *'"ok":true'*|*'"message is not modified"'*) return 0 ;;
+        *'"ok":true'*|*'message is not modified'*) return 0 ;;
         *'"error_code":400'*)
-            local _plain=( "chat_id=${_chat}" "message_id=${_mid}" "text=${_text}" )
+            local _plain=( "chat_id=${_chat}" "message_id=${_mid}" "text=$(_tg_unescape "$_text")" )
             [ -n "$_markup" ] && _plain+=( "reply_markup=${_markup}" )
             _tg_post_method editMessageText "${_plain[@]}" >/dev/null
             ;;
@@ -15200,7 +15247,8 @@ get_uptime() {
 }
 
 
-domain_to_hex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+# With a domain pool a link carries its first domain, as in build_faketls_secret
+domain_to_hex() { local d="${1%%,*}"; printf '%s' "${d// /}" | od -An -tx1 | tr -d ' \n'; }
 
 # ── Traffic Delta Tracking (matches torware pattern) ────────
 TRAFFIC_FILE="${INSTALL_DIR}/relay_stats/cumulative_traffic"
@@ -15519,9 +15567,13 @@ _tg_have_python() {
     python3 -c '' &>/dev/null 2>&1
 }
 
-# Both extractors emit the same tab-separated 6-field records:
+# Both extractors emit the same tab-separated 7-field records:
 #
-#   <update_id>\t<kind>\t<chat_id>\t<message_id>\t<callback_id>\t<payload>
+#   <update_id>\t<kind>\t<chat_id>\t<message_id>\t<callback_id>\t<sender_id>\t<payload>
+#
+# A line break in the payload travels as 0x1e. Someone who writes as a
+# chat (an anonymous administrator as the group, others as their channel) has that chat as
+# sender: "from" is then a general Telegram account, which many people share.
 #
 # kind is "msg" or "cb"; for "msg" the callback id is "-". A record is emitted
 # for EVERY element of `result`, even one carrying no message at all, because
@@ -15536,19 +15588,27 @@ import json,sys
 # command payload. The awk extractor always emits LF; this keeps them identical
 # on every platform.
 try:
-    sys.stdout.reconfigure(newline="\n")
+    sys.stdout.reconfigure(newline="\n", encoding="utf-8", errors="replace")
 except Exception:
     pass
 
 def clean(v):
     if not isinstance(v, str):
         v = "" if v is None else str(v)
-    # only the first line is the command
-    v = v.split("\n")[0].replace("\t", " ").replace("\r", "")
-    return v[:512]
+    v = v.replace("\t", " ").replace("\n", "\x1e")
+    v = "".join(c for c in v if c >= " " or c == "\x1e")
+    # 4096 is the most Telegram allows, so nothing a person wrote is cut
+    return v[:4096]
+
+def sender(o, m):
+    sc = m.get("sender_chat")
+    if o is m and isinstance(sc, dict):
+        return sc.get("id", "")
+    f = o.get("from")
+    return f.get("id", "") if isinstance(f, dict) else ""
 
 try:
-    data = json.load(sys.stdin)
+    data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
 except Exception:
     sys.exit(0)
 if not isinstance(data, dict):
@@ -15565,15 +15625,15 @@ for r in data.get("result", []) or []:
         m = m if isinstance(m, dict) else {}
         ch = m.get("chat")
         ch = ch if isinstance(ch, dict) else {}
-        print("%s\tcb\t%s\t%s\t%s\t%s" % (uid, ch.get("id", ""), m.get("message_id", ""),
-                                          cq.get("id", ""), clean(cq.get("data", ""))))
+        print("%s\tcb\t%s\t%s\t%s\t%s\t%s" % (uid, ch.get("id", ""), m.get("message_id", ""),
+                                          cq.get("id", ""), sender(cq, m), clean(cq.get("data", ""))))
     else:
         m = r.get("message")
         m = m if isinstance(m, dict) else {}
         ch = m.get("chat")
         ch = ch if isinstance(ch, dict) else {}
-        print("%s\tmsg\t%s\t%s\t-\t%s" % (uid, ch.get("id", ""), m.get("message_id", ""),
-                                          clean(m.get("text", ""))))
+        print("%s\tmsg\t%s\t%s\t-\t%s\t%s" % (uid, ch.get("id", ""), m.get("message_id", ""),
+                                          sender(m, m), clean(m.get("text", ""))))
 ' 2>/dev/null
 }
 
@@ -15585,13 +15645,38 @@ for r in data.get("result", []) or []:
 # contain both ("tricky \"chat\":{\"id\":999}"). The scanner tracks string and
 # escape state and object/array depth, so embedded JSON in a text field is inert.
 #
-# One documented divergence from the python path: \uXXXX escapes are left as
-# literal text rather than decoded. Command text is ASCII in practice, and a
-# mis-decoded command simply matches nothing.
+# LC_ALL=C makes every awk work on bytes, so that \uXXXX can be written as UTF-8.
 _tg_parse_updates_awk() {
-    awk '
+    LC_ALL=C awk '
     function reset() {
         e_upd=""; e_chat=""; e_msgid=""; e_text=""; e_cbid=""; e_cbdata=""; e_cb=0
+        e_from=""; e_schat=""
+    }
+    # Value of the 4 hex digits at p, or -1
+    function hex4(p,   k, v, d) {
+        v = 0
+        for (k = 0; k < 4; k++) {
+            d = index("0123456789abcdef", tolower(substr(s, p + k, 1)))
+            if (d == 0) return -1
+            v = v * 16 + d - 1
+        }
+        return v
+    }
+    function utf8(v) {
+        if (v < 32)    return sprintf("%c", v == 10 || v == 9 ? v : 32)
+        if (v < 128)   return sprintf("%c", v)
+        if (v < 2048)  return sprintf("%c%c", 192 + int(v / 64), 128 + v % 64)
+        if (v < 65536) return sprintf("%c%c%c", 224 + int(v / 4096), 128 + int(v / 64) % 64, 128 + v % 64)
+        return sprintf("%c%c%c%c", 240 + int(v / 262144), 128 + int(v / 4096) % 64, 128 + int(v / 64) % 64, 128 + v % 64)
+    }
+    # The first 4096 characters
+    function clip(t,   k, c, chars) {
+        if (length(t) <= 4096) return t
+        for (k = 1; k <= length(t); k++) {
+            c = substr(t, k, 1)
+            if (index(contbytes, c) == 0 && ++chars > 4096) return substr(t, 1, k - 1)
+        }
+        return t
     }
     function scalar(k, path, v) {
         if (!inel) return
@@ -15599,22 +15684,25 @@ _tg_parse_updates_awk() {
         else if (k == "message_id" && (path == ".message" || path == ".callback_query.message")) e_msgid = v
         else if (k == "id"         && (path == ".message.chat" || path == ".callback_query.message.chat")) e_chat = v
         else if (k == "text"       && path == ".message")                                 e_text   = v
+        else if (k == "id"         && (path == ".message.from" || path == ".callback_query.from")) e_from = v
+        else if (k == "id"         && path == ".message.sender_chat")                     e_schat  = v
         else if (k == "id"         && path == ".callback_query")                          e_cbid   = v
         else if (k == "data"       && path == ".callback_query")                          e_cbdata = v
     }
-    function flush(   kind, cbid, pay, p) {
+    function flush(   kind, cbid, pay) {
         if (e_upd == "") return
         if (e_cb) { kind = "cb";  cbid = e_cbid; pay = e_cbdata }
         else      { kind = "msg"; cbid = "-";    pay = e_text }
-        p = index(pay, "\n"); if (p > 0) pay = substr(pay, 1, p - 1)
-        gsub(/\r/, "", pay)
+        gsub(/[\r\b\f]/, "", pay)
         gsub(/\t/, " ", pay)
-        if (length(pay) > 512) pay = substr(pay, 1, 512)
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n", e_upd, kind, e_chat, e_msgid, cbid, pay
+        gsub(/\n/, sprintf("%c", 30), pay)
+        if (!e_cb && e_schat != "") e_from = e_schat
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e_upd, kind, e_chat, e_msgid, cbid, e_from, clip(pay)
     }
     { if (NR == 1) s = $0; else s = s "\n" $0; next }
     END {
         n = length(s)
+        for (i = 128; i < 192; i++) contbytes = contbytes sprintf("%c", i)
         depth = 0; instr = 0; esc = 0; intok = 0
         arrdepth = -1; inel = 0; want_result = 0
         curkey = ""; buf = ""; pstk[0] = ""
@@ -15629,7 +15717,18 @@ _tg_parse_updates_awk() {
                     else if (c == "r") buf = buf "\r"
                     else if (c == "b") buf = buf "\b"
                     else if (c == "f") buf = buf "\f"
-                    else if (c == "u") buf = buf "\\u"
+                    else if (c == "u") {
+                        cp = hex4(i + 1)
+                        if (cp < 0) { buf = buf "\\u"; continue }
+                        i += 4
+                        if (cp >= 55296 && cp < 57344) {
+                            # Two halves of one character (emoji); one alone means nothing
+                            low = (cp < 56320 && substr(s, i + 1, 2) == "\\u") ? hex4(i + 3) : -1
+                            if (low >= 56320 && low < 57344) { i += 6; cp = 65536 + (cp - 55296) * 1024 + low - 56320 }
+                            else cp = 65533
+                        }
+                        buf = buf utf8(cp)
+                    }
                     else buf = buf c
                     continue
                 }
@@ -15694,27 +15793,38 @@ _tg_parse_updates_awk() {
 # a pipe: a pipeline would run the dispatchers in a subshell and silently
 # discard every global they set.
 _consume_updates() {
-    local _raw_line _uid _kind _cid _mid _cbid _pay
+    local _raw_line _uid _kind _cid _mid _cbid _from _pay
     while IFS= read -r _raw_line || [ -n "$_raw_line" ]; do
         [ -z "$_raw_line" ] && continue
-        IFS=$'\x1f' read -r _uid _kind _cid _mid _cbid _pay <<< "${_raw_line//$'\t'/$'\x1f'}"
+        IFS=$'\x1f' read -r _uid _kind _cid _mid _cbid _from _pay <<< "${_raw_line//$'\t'/$'\x1f'}"
         [ -z "$_uid" ] && continue
         [[ "$_uid" =~ ^[0-9]+$ ]] || continue
         # Belt and braces: the extractors already strip CR from the payload and
         # pin LF terminators, but a stray one here would silently corrupt every
         # command by appending a character to it.
         _pay="${_pay%$'\r'}"
+        _pay="${_pay//$'\x1e'/$'\n'}"
         # Advance per consumed record, not per batch: a parser failure midway
         # then redelivers the unconsumed tail instead of losing it.
         printf '%s\n' "$(( _uid + 1 ))" > "$OFFSET_FILE"
+        # Who wrote it. In a group an unknown sender (0) has no rights.
+        _TG_FROM="${_from:-0}"
+        [[ "$_cid" == -* ]] && _tg_load_group_admins "$_cid"
         case "$_kind" in
             msg) _process_cmd "$_uid" "$_cid" "$_pay" ;;
             cb)  _process_callback "$_cid" "$_mid" "$_cbid" "$_pay" ;;
         esac
+        _TG_FROM=""
     done < <(if _tg_have_python; then _tg_parse_updates_py "$1"; else _tg_parse_updates_awk "$1"; fi)
 }
 
 process_commands() {
+    # The setup wizard reads the messages itself for a moment. A forgotten mark expires.
+    local _setup; _setup=$(cat "${INSTALL_DIR}/relay_stats/.tg_setup" 2>/dev/null)
+    if [[ "$_setup" =~ ^[1-9][0-9]{0,11}$ ]] && [ $(( $(date +%s) - _setup )) -lt 600 ]; then
+        sleep 2
+        return
+    fi
     local offset=$(cat "$OFFSET_FILE" 2>/dev/null || echo "0")
     [[ "$offset" =~ ^[0-9]+$ ]] || offset="0"
     local updates
@@ -15725,7 +15835,8 @@ process_commands() {
     _consume_updates "$updates"
 }
 
-_check_tg_role() {
+# The role that the settings and admins.conf give to this id (a person or a chat)
+_tg_listed_role() {
     local cid="$1"
     [[ "$cid" =~ ^-?[0-9]+$ ]] || { echo "none"; return; }
     [ "$cid" = "${TELEGRAM_CHAT_ID:-}" ] && { echo "superadmin"; return; }
@@ -15736,6 +15847,46 @@ _check_tg_role() {
     echo "${r:-none}"
 }
 
+# The role of the person who writes in this chat. In a group with a role only two kinds
+# of members have rights: the administrators of the group (Telegram tells who they are)
+# get the role of the group, and people in admins.conf get their own.
+_check_tg_role() {
+    local cid="$1" from="${_TG_FROM:-$1}" role own
+    role=$(_tg_listed_role "$cid")
+    if [[ "$cid" == -* ]] && [ "$from" != "$cid" ] && [ "$role" != "none" ]; then
+        own=$(_tg_listed_role "$from")
+        case " ${_TG_GROUP_ADMINS["$cid"]:-} " in
+            *" ${from} "*) [ "$own" != "superadmin" ] || role="$own" ;;
+            *) role="$own" ;;
+        esac
+    fi
+    echo "$role"
+}
+
+# Ask Telegram for the administrators of a group with a role, at most once a minute.
+# Without an answer the last known list stays; with none, nobody is an administrator.
+_TG_FROM=""
+declare -A _TG_GROUP_ADMINS=() _TG_GROUP_ADMINS_AT=()
+_tg_load_group_admins() {
+    local chat="$1" now resp
+    [ "$(_tg_listed_role "$chat")" != "none" ] || return 0
+    now=$(date +%s)
+    [ $(( now - ${_TG_GROUP_ADMINS_AT["$chat"]:-0} )) -ge 60 ] || return 0
+    resp=$(_tg_post_method getChatAdministrators "chat_id=${chat}")
+    [[ "$resp" == *'"ok":true'* ]] || return 0
+    _TG_GROUP_ADMINS["$chat"]=$(printf '%s' "$resp" | tr -d '[:space:]' | \
+        grep -o '"user":{"id":[0-9]*' | tr -cd '0-9\n' | tr '\n' ' ')
+    _TG_GROUP_ADMINS_AT["$chat"]=$now
+}
+
+# Is "/command@name" meant for this bot? Yes while its own name is not known.
+_TG_BOT_NAME=""
+_tg_is_my_name() {
+    [ -n "$_TG_BOT_NAME" ] || \
+        _TG_BOT_NAME=$(_tg_post_method getMe | sed -n 's/.*"username"[ ]*:[ ]*"\([^"]*\)".*/\1/p')
+    [ -z "$_TG_BOT_NAME" ] || [ "${1,,}" = "${_TG_BOT_NAME,,}" ]
+}
+
 # Record a security event in the shared audit log. The bot daemon is
 # self-contained and never sources the manager, so it cannot call the manager's
 # audit_log() and writes the same line format itself.
@@ -15743,10 +15894,16 @@ _tg_security_log() {
     local cid="$1" action="$2"
     local _log="${INSTALL_DIR}/audit.log"
     mkdir -p "$INSTALL_DIR" 2>/dev/null || true
+    [[ "$cid" != -* ]] || cid="${cid} user:${_TG_FROM:-unknown}"
     printf '%s UTC | telegram:%s | SECURITY: denied %q\n' \
         "$(date -u '+%Y-%m-%d %H:%M:%S')" "$cid" "$action" >> "$_log" 2>/dev/null || true
     chmod 600 "$_log" 2>/dev/null || true
     return 0
+}
+
+# Last value of a key in a "key=value" file of the manager
+_tg_conf_value() {
+    sed -n "s/^${2}=//p" "${INSTALL_DIR}/${1}" 2>/dev/null | tail -1 | tr -d '\r'
 }
 
 _process_cmd() {
@@ -15756,6 +15913,24 @@ _process_cmd() {
     # it positionally.
     local update_id="$1" chat_id="$2" text="$3"
     : "${update_id:=0}"
+
+    # First word, and the text after it with its line breaks
+    local cmd="${text%%[[:space:]]*}" rest
+    case "$cmd" in
+        /*@*)
+            # In a group with several bots only the one that is named answers
+            _tg_is_my_name "${cmd#*@}" || return 0
+            text="${cmd%%@*}${text#"$cmd"}"
+            cmd="${cmd%%@*}"
+            ;;
+    esac
+    rest="${text#"$cmd"}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    # Only free text can have several lines
+    case "$cmd" in
+        /support|/mp_support|/reply|/mp_broadcast) ;;
+        /*) text="${text%%$'\n'*}" ;;
+    esac
 
     local role
     role=$(_check_tg_role "$chat_id")
@@ -15771,16 +15946,26 @@ _process_cmd() {
     # sender, never as whoever armed the prompt.
     _tg_pending_try "$chat_id" "$text" && return
 
+    # The "[server | ip]" prefix of the replies to an administrator
+    local hdr="" _noip="\n\n⚠️ The address of this server is not known, so there is no link. Set it on the server with \`mtproxymax ip <address>\`."
+    [ "$role" = "none" ] || hdr=$(_tg_header)
+    if [ "$text" = "/help" ]; then
+        text="/start"
+        [ "$role" != "superadmin" ] || text="/mp_help"
+    fi
+
     # Public user or unauthenticated commands
     case "$text" in
-        /start|/start@*|/menu|/menu@*)
-            tg_send_to_kb "$chat_id" "🛡️ *Welcome to MTProxyMax Self-Service Portal (${VERSION})*\n\n👋 Hello! You can use this bot to check your proxy status, data limits, and connection links without admin assistance.\n\n📱 *Public Commands Available:*\n  /my_status <label> — Check your data quota & expiration\n  /redeem <code> — Redeem a gift code / voucher\n  /voucher <code> — Alias for /redeem\n  /support <message> — Send a support request to server admins" \
+        /start|/start\ *|/menu|/menu\ *)
+            tg_send_to_kb "$chat_id" "🛡️ *Welcome to MTProxyMax Self-Service Portal (${VERSION})*\n\n👋 Hello! You can use this bot to check your proxy status, data limits, and connection links without admin assistance.\n\n📱 *Public Commands Available:*\n  /my\\_status <label> — Check your data quota & expiration\n  /redeem <code> — Redeem a gift code / voucher\n  /voucher <code> — Alias for /redeem\n  /support <message> — Send a support request to server admins" \
                 "$(_tg_button_bar "$chat_id")"
             return
             ;;
-        /my_status\ *|/my_status@*\ *)
+        /my_status|/my_status\ *)
             local sl_lbl=$(echo "$text" | awk '{print $2}')
-            [ -z "$sl_lbl" ] && { tg_send_to "$chat_id" "❌ Usage: /my_status <your_secret_label>"; return; }
+            # Without a label: the account made from a voucher in this chat
+            [ -n "$sl_lbl" ] || ! grep -q "^tg_${chat_id}|" "$SECRETS_FILE" 2>/dev/null || sl_lbl="tg_${chat_id}"
+            [ -z "$sl_lbl" ] && { tg_send_to "$chat_id" "❌ Usage: /my\\_status <your account label>"; return; }
             [[ "$sl_lbl" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "❌ Invalid label name"; return; }
             if [ -f "$SECRETS_FILE" ] && grep -E -q "^${sl_lbl}\|" "$SECRETS_FILE" 2>/dev/null; then
                 local line; line=$(grep -E "^${sl_lbl}\|" "$SECRETS_FILE" 2>/dev/null | head -1)
@@ -15796,13 +15981,14 @@ _process_cmd() {
             fi
             return
             ;;
-        /voucher\ *|/voucher@*\ *|/redeem\ *|/redeem@*\ *|/mp_redeem\ *|/mp_redeem@*\ *)
+        /voucher|/voucher\ *|/redeem|/redeem\ *|/mp_redeem|/mp_redeem\ *)
             local vcode=$(echo "$text" | awk '{print $2}')
             local vlabel="tg_${chat_id}"
             [ -z "$vcode" ] && { tg_send_to "$chat_id" "❌ Usage: /redeem <code>"; return; }
             if "${INSTALL_DIR}/mtproxymax" voucher redeem "$vcode" "$vlabel" &>/dev/null; then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
+                [ -z "$ip" ] && { tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*! Please ask the support for your connection link."; return; }
                 local ns=$(grep "^${vlabel}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
                 local fs
                 if [ "${MASKING_ENABLED:-true}" != "false" ]; then
@@ -15811,17 +15997,19 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *$(_esc "$vlabel")*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
+                tg_send_to "$chat_id" "🎉 *Voucher Redeemed Successfully!*\n\nWelcome account *${vlabel}*!\n\n🔗 [Connect Now](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\`"
                 send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
                 tg_send_to "$chat_id" "❌ Failed to redeem voucher '$(_esc "$vcode")' — invalid, expired, or already redeemed."
             fi
             return
             ;;
-        /support\ *|/support@*\ *|/mp_support\ *|/mp_support@*\ *)
-            local msg; msg=$(echo "$text" | cut -d' ' -f2-)
-            [ -z "$msg" ] || [ "$msg" = "/support" ] || [ "$msg" = "/mp_support" ] && { tg_send_to "$chat_id" "❌ Usage: /support <your question or issue>"; return; }
-            tg_send "📩 *New Customer Support Ticket*\n\n👤 *User Chat ID*: \`${chat_id}\`\n💬 *Message*:\n$(_esc "$msg")\n\n👉 *To reply*, type: \`/reply ${chat_id} <your answer>\`"
+        /support|/support\ *|/mp_support|/mp_support\ *)
+            [ -z "$rest" ] && { tg_send_to "$chat_id" "❌ Usage: /support <your question or issue>"; return; }
+            if ! tg_send_to "$TELEGRAM_CHAT_ID" "$(_tg_header)📩 *New Customer Support Ticket*\n\n👤 *User Chat ID*: \`${chat_id}\`\n💬 *Message*:\n$(_esc "$rest")\n\n👉 *To reply*, type: \`/reply ${chat_id} <your answer>\`"; then
+                tg_send_to "$chat_id" "❌ Your message could not be delivered. Please try again later."
+                return
+            fi
             tg_send_to "$chat_id" "✅ *Ticket Received!*\n\nYour message has been forwarded to our support team. We will get back to you shortly."
             return
             ;;
@@ -15830,6 +16018,14 @@ _process_cmd() {
 
     # Reject non-admin senders for all administrative commands below
     if [ "$role" = "none" ]; then
+        # An ordinary member of the admin group should know why nothing happens
+        if [[ "$chat_id" == -* && "$cmd" =~ ^/(mp_|reply$) ]] && [ "$(_tg_listed_role "$chat_id")" != "none" ]; then
+            local _why="⛔ Only the administrators of this group can control the proxy."
+            [ -n "${_TG_GROUP_ADMINS["$chat_id"]:-}" ] || \
+                _why="⛔ Only the administrators of this group can control the proxy, and Telegram did not say who they are. Try again in a minute."
+            tg_send_to "$chat_id" "${_why}\n\nIt also works for a person who is added on the server:\n\`mtproxymax admin add ${_TG_FROM:-<user id>} superadmin\`"
+            _tg_security_log "$chat_id" "$text"
+        fi
         return
     fi
 
@@ -15842,7 +16038,7 @@ _process_cmd() {
             ;;
         reseller)
             case "$text" in
-                /mp_voucher|/mp_voucher@*|/mp_voucher\ *|/mp_voucher@*\ *) ;;
+                /mp_voucher|/mp_voucher\ *) ;;
                 *)
                     tg_send_to "$chat_id" "⛔ Permission denied: the reseller role is limited to voucher commands."
                     _tg_security_log "$chat_id" "$text"
@@ -15859,7 +16055,7 @@ _process_cmd() {
 
     # Administrative commands (only superadmins reach this point)
     case "$text" in
-        /mp_voucher\ *|/mp_voucher@*\ *)
+        /mp_voucher|/mp_voucher\ *)
             local sub=$(echo "$text" | awk '{print $2}')
             case "$sub" in
                 create)
@@ -15896,17 +16092,17 @@ _process_cmd() {
         /mp_status|/mp_status@*)
             load_tg_settings
             if ! is_running; then
-                tg_send "📱 *MTProxy Status*\n\n🔴 Status: Stopped"
+                tg_send_to "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🔴 Status: Stopped"
                 return
             fi
             local _si _so _sc; read -r _si _so _sc <<< "$(get_stats)"
             local up=$(get_uptime)
-            tg_send_kb "📱 *MTProxy Status*\n\n🟢 Status: Running\n⏱ Uptime: $(format_duration $up)\n👥 Connections: ${_sc}\n📊 Traffic: ↓ $(format_bytes ${_cum_out:-0}) ↑ $(format_bytes ${_cum_in:-0})\n🔗 Port: ${PROXY_PORT} | Domain: ${PROXY_DOMAIN}" \
+            tg_send_to_kb "$chat_id" "${hdr}📱 *MTProxy Status*\n\n🟢 Status: Running\n⏱ Uptime: $(format_duration $up)\n👥 Connections: ${_sc}\n📊 Traffic: ↓ $(format_bytes ${_cum_out:-0}) ↑ $(format_bytes ${_cum_in:-0})\n🔗 Port: ${PROXY_PORT} | Domain: ${PROXY_DOMAIN}" \
                 "$(_tg_button_bar "$chat_id")"
             ;;
         /mp_secrets|/mp_secrets@*)
             load_tg_settings
-            [ ! -f "$SECRETS_FILE" ] && tg_send "📋 No secrets configured." && return
+            [ ! -f "$SECRETS_FILE" ] && { tg_send_to "$chat_id" "${hdr}📋 No secrets configured."; return; }
             local msg="📋 *Secrets*\n\n"
             # Single awk pass for all user metrics into associative array
             local _sec_metrics
@@ -15927,14 +16123,14 @@ _process_cmd() {
                 local icon="🟢"; [ "$enabled" != "true" ] && icon="🔴"
                 local uc=${_parsed_uc["$label"]:-0}
                 local cui=${_cum_user_in["$label"]:-0} cuo=${_cum_user_out["$label"]:-0}
-                msg+="${icon} *$(_esc "$label")* — ${uc} conn | ↓$(format_bytes $cuo) ↑$(format_bytes $cui)\n"
+                msg+="${icon} *${label}* — ${uc} conn | ↓$(format_bytes $cuo) ↑$(format_bytes $cui)\n"
             done < "$SECRETS_FILE"
-            tg_send_kb "$msg" "$(_tg_button_bar "$chat_id")"
+            tg_send_to_kb "$chat_id" "${hdr}$msg" "$(_tg_button_bar "$chat_id")"
             ;;
         /mp_link|/mp_link@*)
             load_tg_settings
             local ip; ip=$(get_cached_ip)
-            [ -z "$ip" ] && tg_send "❌ Cannot detect server IP" && return
+            [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}❌ Cannot detect server IP"; return; }
             local msg="🔗 *Proxy Details*\n\n"
             local _first_fs="" _dh=""
             [ "${MASKING_ENABLED:-true}" != "false" ] && _dh=$(domain_to_hex "${PROXY_DOMAIN:-cloudflare.com}")
@@ -15945,20 +16141,21 @@ _process_cmd() {
                 local fs
                 [ -n "$_dh" ] && fs="ee${secret}${_dh}" || fs="dd${secret}"
                 [ -z "$_first_fs" ] && _first_fs="$fs"
-                msg+="🏷 *$(_esc "$label")*\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`\n\n"
+                msg+="🏷 *${label}*\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`\n\n"
             done < "$SECRETS_FILE"
-            tg_send "$msg"
+            tg_send_to "$chat_id" "${hdr}$msg"
             # Send QR for first enabled secret
-            [ -n "$_first_fs" ] && send_proxy_qr "$ip" "$PROXY_PORT" "$_first_fs"
+            [ -n "$_first_fs" ] && send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$_first_fs"
             ;;
-        /mp_add\ *|/mp_add@*\ *)
+        /mp_add|/mp_add\ *)
             local label=$(echo "$text" | awk '{print $2}')
-            [ -z "$label" ] && tg_send "❌ Usage: /mp\\_add <label>" && return
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label (use a-z, 0-9, \\_, -)"; return; }
+            [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_add <label>"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label (use a-z, 0-9, \\_, -)"; return; }
             "${INSTALL_DIR}/mtproxymax" secret add "$label" &>/dev/null
             if [ $? -eq 0 ]; then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
+                [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created.${_noip}"; return; }
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
                 local fs
                 if [ "${MASKING_ENABLED:-true}" != "false" ]; then
@@ -15967,43 +16164,44 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send "✅ Secret *$(_esc "$label")* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
-                send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
+                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* created!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
+                send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
-                tg_send "❌ Failed to add secret '$(_esc "$label")' (may already exist)"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to add secret '$(_esc "$label")' (may already exist)"
             fi
             ;;
-        /mp_remove\ *|/mp_remove@*\ *|/mp_revoke\ *|/mp_revoke@*\ *)
-            [ "$role" != "superadmin" ] && { tg_send "⛔ Permission denied: superadmin required."; return; }
+        /mp_remove|/mp_remove\ *|/mp_revoke|/mp_revoke\ *)
+            [ "$role" != "superadmin" ] && { tg_send_to "$chat_id" "${hdr}⛔ Permission denied: superadmin required."; return; }
             local label=$(echo "$text" | awk '{print $2}')
-            [ -z "$label" ] && tg_send "❌ Usage: /mp\\_remove <label>" && return
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label"; return; }
+            [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_remove <label>"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
             if ! grep -q "^${label}|" "$SECRETS_FILE" 2>/dev/null; then
-                tg_send "❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
                 return
             fi
             local _scount
             _scount=$(grep -v '^#' "$SECRETS_FILE" 2>/dev/null | grep -c '|' || true)
             [[ "${_scount:-0}" =~ ^[0-9]+$ ]] || _scount=0
             if [ "${_scount:-0}" -le 1 ]; then
-                tg_send "❌ Cannot remove the last secret"
+                tg_send_to "$chat_id" "${hdr}❌ Cannot remove the last secret"
                 return
             fi
             "${INSTALL_DIR}/mtproxymax" secret remove "$label" &>/dev/null
             if [ $? -eq 0 ]; then
-                tg_send "✅ Secret *$(_esc "$label")* revoked/removed"
+                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* revoked/removed"
             else
-                tg_send "❌ Failed to remove secret '$(_esc "$label")'"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to remove secret '$(_esc "$label")'"
             fi
             ;;
-        /mp_rotate\ *|/mp_rotate@*\ *)
+        /mp_rotate|/mp_rotate\ *)
             local label=$(echo "$text" | awk '{print $2}')
-            [ -z "$label" ] && tg_send "❌ Usage: /mp\\_rotate <label>" && return
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label"; return; }
+            [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_rotate <label>"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
             "${INSTALL_DIR}/mtproxymax" secret rotate "$label" &>/dev/null
             if [ $? -eq 0 ]; then
                 load_tg_settings
                 local ip; ip=$(get_cached_ip)
+                [ -z "$ip" ] && { tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated.${_noip}"; return; }
                 # Re-read the new secret from file
                 local ns=$(grep "^${label}|" "$SECRETS_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
                 local fs
@@ -16013,41 +16211,41 @@ _process_cmd() {
                 else
                     fs="dd${ns}"
                 fi
-                tg_send "🔄 Secret *$(_esc "$label")* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
-                send_proxy_qr "$ip" "$PROXY_PORT" "$fs"
+                tg_send_to "$chat_id" "${hdr}🔄 Secret *${label}* rotated!\n\n🔗 [Connect](https://t.me/proxy?server=${ip}&port=${PROXY_PORT}&secret=${fs})\n📡 \`${ip}:${PROXY_PORT}\` | 🔑 \`${fs}\`"
+                send_proxy_qr_to "$chat_id" "$ip" "$PROXY_PORT" "$fs"
             else
-                tg_send "❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
             fi
             ;;
         /mp_restart|/mp_restart@*)
-            [ "$role" != "superadmin" ] && { tg_send "⛔ Permission denied: superadmin required."; return; }
-            tg_send "🔄 Restarting proxy..."
+            [ "$role" != "superadmin" ] && { tg_send_to "$chat_id" "${hdr}⛔ Permission denied: superadmin required."; return; }
+            tg_send_to "$chat_id" "${hdr}🔄 Restarting proxy..."
             if "${INSTALL_DIR}/mtproxymax" restart &>/dev/null; then
-                tg_send "✅ Proxy restarted successfully"
+                tg_send_to "$chat_id" "${hdr}✅ Proxy restarted successfully"
             else
-                tg_send "❌ Proxy failed to restart"
+                tg_send_to "$chat_id" "${hdr}❌ Proxy failed to restart"
             fi
             ;;
-        /mp_enable\ *|/mp_enable@*\ *)
+        /mp_enable|/mp_enable\ *)
             local label=$(echo "$text" | awk '{print $2}')
-            [ -z "$label" ] && tg_send "❌ Usage: /mp\\_enable <label>" && return
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label"; return; }
+            [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_enable <label>"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
             "${INSTALL_DIR}/mtproxymax" secret enable "$label" &>/dev/null
             if [ $? -eq 0 ]; then
-                tg_send "✅ Secret *$(_esc "$label")* enabled"
+                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* enabled"
             else
-                tg_send "❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
             fi
             ;;
-        /mp_disable\ *|/mp_disable@*\ *)
+        /mp_disable|/mp_disable\ *)
             local label=$(echo "$text" | awk '{print $2}')
-            [ -z "$label" ] && tg_send "❌ Usage: /mp\\_disable <label>" && return
-            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label"; return; }
+            [ -z "$label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_disable <label>"; return; }
+            [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
             "${INSTALL_DIR}/mtproxymax" secret disable "$label" &>/dev/null
             if [ $? -eq 0 ]; then
-                tg_send "✅ Secret *$(_esc "$label")* disabled"
+                tg_send_to "$chat_id" "${hdr}✅ Secret *${label}* disabled"
             else
-                tg_send "❌ Secret '$(_esc "$label")' not found"
+                tg_send_to "$chat_id" "${hdr}❌ Secret '$(_esc "$label")' not found"
             fi
             ;;
         /mp_health|/mp_health@*)
@@ -16064,7 +16262,7 @@ _process_cmd() {
                         done <<< "$(printf '%s' "$health_out" | head -15)")
                 [ -z "$hbody" ] && hbody=$'\n⚠️ No output from the health check.'
             fi
-            tg_send_kb "🩺 *Health Check*${hbody}" "$(_tg_button_bar "$chat_id")"
+            tg_send_to_kb "$chat_id" "${hdr}🩺 *Health Check*${hbody}" "$(_tg_button_bar "$chat_id")"
             ;;
         /mp_traffic|/mp_traffic@*)
             load_tg_settings
@@ -16078,29 +16276,20 @@ _process_cmd() {
                 local cum_u; cum_u=$(get_cum_user_traffic "$label")
                 local cui; cui=$(echo "$cum_u" | awk '{print $1}')
                 local cuo; cuo=$(echo "$cum_u" | awk '{print $2}')
-                msg+="👤 *$(_esc "$label")*: ↓ $(format_bytes $cuo) ↑ $(format_bytes $cui)\n"
+                msg+="👤 *${label}*: ↓ $(format_bytes $cuo) ↑ $(format_bytes $cui)\n"
             done < "$SECRETS_FILE"
-            tg_send_kb "$msg" "$(_tg_button_bar "$chat_id")"
+            tg_send_to_kb "$chat_id" "${hdr}$msg" "$(_tg_button_bar "$chat_id")"
             ;;
         /mp_update|/mp_update@*)
-            [ "$role" != "superadmin" ] && { tg_send "⛔ Permission denied: superadmin required."; return; }
-            tg_send "🔍 Checking for updates..."
-            local update_out
-            update_out=$("${INSTALL_DIR}/mtproxymax" update </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tail -5)
-            if [ -n "$update_out" ]; then
-                local ubody=""
-                while IFS= read -r _l; do
-                    [ -z "$_l" ] && continue
-                    ubody+="\n• $(_esc "$_l")"
-                done <<< "$update_out"
-                tg_send "📋 *Update check*${ubody}"
-            else
-                tg_send "✅ Script is up to date"
-            fi
+            [ "$role" != "superadmin" ] && { tg_send_to "$chat_id" "${hdr}⛔ Permission denied: superadmin required."; return; }
+            tg_send_to "$chat_id" "${hdr}🔍 Checking for updates..."
+            _UI_ROLE="$role"
+            _tg_update_card "" "$(_tg_check_update)"
+            tg_send_to_kb "$chat_id" "${hdr}${_TG_CARD}" "$(_kb_json)"
             ;;
         /mp_limits|/mp_limits@*)
             load_tg_settings
-            [ ! -f "$SECRETS_FILE" ] && tg_send "📋 No secrets configured." && return
+            [ ! -f "$SECRETS_FILE" ] && { tg_send_to "$chat_id" "${hdr}📋 No secrets configured."; return; }
             local msg="📋 *User Limits*\n\n"
             while IFS='|' read -r label secret created enabled max_conns max_ips quota expires _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
@@ -16110,19 +16299,15 @@ _process_cmd() {
                 local ips_fmt="∞"; [ "$max_ips" != "0" ] && ips_fmt="$max_ips"
                 local quota_fmt="∞"; [ "$quota" != "0" ] && quota_fmt="$(format_bytes $quota)"
                 local exp_fmt="never"; [ "$expires" != "0" ] && exp_fmt="${expires%%T*}"
-                msg+="👤 *$(_esc "$label")*\n  Conns: ${conns_fmt} | IPs: ${ips_fmt} | Quota: ${quota_fmt} | Exp: ${exp_fmt}\n"
+                msg+="👤 *${label}*\n  Conns: ${conns_fmt} | IPs: ${ips_fmt} | Quota: ${quota_fmt} | Exp: ${exp_fmt}\n"
             done < "$SECRETS_FILE"
-            tg_send "$msg"
+            tg_send_to "$chat_id" "${hdr}$msg"
             ;;
-        /mp_setlimit\ *|/mp_setlimit@*\ *)
-            local args=$(echo "$text" | awk '{$1=""; print $0}' | xargs)
-            local sl_label=$(echo "$args" | awk '{print $1}')
-            local sl_conns=$(echo "$args" | awk '{print $2}')
-            local sl_ips=$(echo "$args" | awk '{print $3}')
-            local sl_quota=$(echo "$args" | awk '{print $4}')
-            local sl_exp=$(echo "$args" | awk '{print $5}')
-            [ -z "$sl_label" ] && tg_send "❌ Usage: /mp\\_setlimit <label> <conns> <ips> <quota> [expires]\nExample: /mp\\_setlimit alice 100 5 5G 2026-12-31\n_Leave a field out to keep it as it is._" && return
-            [[ "$sl_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send "❌ Invalid label"; return; }
+        /mp_setlimit|/mp_setlimit\ *)
+            local sl_label sl_conns sl_ips sl_quota sl_exp
+            read -r sl_label sl_conns sl_ips sl_quota sl_exp _ <<< "$rest"
+            [ -z "$sl_label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_setlimit <label> <conns> <ips> <quota> [expires]\nExample: /mp\\_setlimit alice 100 5 5G 2026-12-31\n_Leave a field out to keep it as it is._"; return; }
+            [[ "$sl_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
 
             # Only the fields actually given are written. `secret setlimits`
             # cannot express that: it reads an empty argument as 0, and
@@ -16135,7 +16320,7 @@ _process_cmd() {
             [ -n "$sl_quota" ] && _sl_changes+=("quota:$sl_quota")
             [ -n "$sl_exp" ]   && _sl_changes+=("expires:$sl_exp")
             if [ "${#_sl_changes[@]}" -eq 0 ]; then
-                tg_send "❌ Nothing to change — give at least one of conns, ips, quota or expires."
+                tg_send_to "$chat_id" "${hdr}❌ Nothing to change — give at least one of conns, ips, quota or expires."
                 return
             fi
 
@@ -16150,40 +16335,21 @@ _process_cmd() {
             done
             if [ "$_ok" -eq 1 ]; then
                 local _shown="" _c
-                for _c in "${_sl_changes[@]}"; do _shown+="${_shown:+ · }${_c/:/ = }"; done
-                tg_send "✅ Limits updated for *$(_esc "$sl_label")*\n${_shown}"
+                for _c in "${_sl_changes[@]}"; do _shown+="${_shown:+ · }$(_esc "${_c/:/ = }")"; done
+                tg_send_to "$chat_id" "${hdr}✅ Limits updated for *${sl_label}*\n${_shown}"
             else
-                tg_send "❌ Failed to set limits for *$(_esc "$sl_label")* — check the value and that the label exists"
+                tg_send_to "$chat_id" "${hdr}❌ Failed to set limits for *${sl_label}* — check the value and that the label exists"
             fi
             ;;
         /mp_fleet|/mp_fleet@*)
-            local fleet_out; fleet_out=$("${INSTALL_DIR}/mtproxymax" fleet status 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
-            if [ -z "$fleet_out" ]; then
-                tg_send "🌐 *Fleet*\n\n_No multi-server fleet telemetry collected yet._"
-                return
-            fi
-            # One block per node. The CLI aligns this with printf padding, which
-            # only reads as columns inside a fence; per-node lines carry the same
-            # data and survive a proportional font.
-            local _f _msg="🌐 *Fleet*" _n=0 _h _ip _users _traffic _load
-            while IFS= read -r _f; do
-                case "$_f" in ""|HOSTNAME*|*"---"*) continue ;; esac
-                read -r _h _ip _users _traffic _load _ <<< "$_f"
-                [ -z "$_h" ] && continue
-                _msg+="\n🟢 *$(_esc "$_h")*"
-                [ -n "$_ip" ] && _msg+=" — \`$(_esc "$_ip")\`"
-                [ -n "$_users" ] && _msg+=" · 👥 ${_users}"
-                [ -n "$_traffic" ] && _msg+=" · 📊 ${_traffic}"
-                _n=$(( _n + 1 ))
-            done <<< "$fleet_out"
-            [ "$_n" -eq 0 ] && _msg+="\n\n_No nodes reported._"
-            tg_send "$_msg"
+            local _nodes; _nodes=$(_tg_fleet_lines)
+            tg_send_to "$chat_id" "${hdr}🌐 *Fleet*${_nodes:-\n\n_No multi-server fleet telemetry collected yet._}"
             ;;
         /mp_upstreams|/mp_upstreams@*)
             load_tg_settings
             local uf="${INSTALL_DIR}/upstreams.conf"
             if [ ! -f "$uf" ]; then
-                tg_send "📋 *Upstreams*\n\n🟢 direct (weight: 10)"
+                tg_send_to "$chat_id" "${hdr}📋 *Upstreams*\n\n🟢 direct (weight: 10)"
                 return
             fi
             local msg="📋 *Upstreams*\n\n"
@@ -16195,29 +16361,29 @@ _process_cmd() {
                     enabled="$iface"; iface=""
                 fi
                 local icon="🟢"; [ "$enabled" != "true" ] && icon="🔴"
-                local addr_info=""; [ -n "$addr" ] && addr_info=" — ${addr}"
-                [ -n "$iface" ] && addr_info+=" [${iface}]"
-                msg+="${icon} *$(_esc "$name")* (${type}${addr_info}) w:${weight}\n"
+                local addr_info=""; [ -n "$addr" ] && addr_info=" — $(_esc "$addr")"
+                [ -n "$iface" ] && addr_info+=" $(_esc "[${iface}]")"
+                msg+="${icon} *${name}* (${type}${addr_info}) w:${weight}\n"
             done < "$uf"
-            tg_send "$msg"
+            tg_send_to "$chat_id" "${hdr}$msg"
             ;;
-        /mp_lockdown|/mp_lockdown@*|/mp_lockdown\ *|/mp_lockdown@*\ *)
-            [ "$role" != "superadmin" ] && { tg_send "⛔ Permission denied: superadmin required."; return; }
+        /mp_lockdown|/mp_lockdown\ *)
+            [ "$role" != "superadmin" ] && { tg_send_to "$chat_id" "${hdr}⛔ Permission denied: superadmin required."; return; }
             local sub=$(echo "$text" | awk '{print $2}')
             sub="${sub:-status}"
             case "$sub" in
                 on|enable)
-                    "${INSTALL_DIR}/mtproxymax" lockdown on &>/dev/null
-                    tg_send "🚨 *EMERGENCY LOCKDOWN ACTIVATED*\nKernel SYN Shield: ACTIVE\nStealth Preset: ULTRA\nMSS Clamping: ACTIVE"
+                    "${INSTALL_DIR}/mtproxymax" lockdown on &>/dev/null || { tg_send_to "$chat_id" "${hdr}❌ Lockdown could not be activated — check the server."; return; }
+                    tg_send_to "$chat_id" "${hdr}🚨 *EMERGENCY LOCKDOWN ACTIVATED*\nKernel SYN Shield: ACTIVE\nStealth Preset: ULTRA\nMSS Clamping: ACTIVE"
                     ;;
                 off|disable)
-                    "${INSTALL_DIR}/mtproxymax" lockdown off &>/dev/null
-                    tg_send "✅ *Lockdown Deactivated*\nServer restored to normal operating posture."
+                    "${INSTALL_DIR}/mtproxymax" lockdown off &>/dev/null || { tg_send_to "$chat_id" "${hdr}❌ Lockdown could not be lifted — check the server."; return; }
+                    tg_send_to "$chat_id" "${hdr}✅ *Lockdown Deactivated*\nServer restored to normal operating posture."
                     ;;
                 *)
                     load_tg_settings
                     local st="🟢 NORMAL"; [ "${LOCKDOWN_MODE:-false}" = "true" ] && st="🔴 LOCKDOWN ACTIVE"
-                    tg_send "🔒 *Emergency Lockdown Mode*: ${st}\n\n• /mp\\_lockdown on — Activate Emergency Shield\n• /mp\\_lockdown off — Return to Normal"
+                    tg_send_to "$chat_id" "${hdr}🔒 *Emergency Lockdown Mode*: ${st}\n\n• /mp\\_lockdown on — Activate Emergency Shield\n• /mp\\_lockdown off — Return to Normal"
                     ;;
             esac
             ;;
@@ -16243,34 +16409,35 @@ _process_cmd() {
 🏎 *QoS Shaping*: ${qos_st}
 🕒 *Happy Hours*: ${hh_st}
 📈 *Total Traffic*: $(format_human_bytes ${_cum_out:-0}) DL / $(format_human_bytes ${_cum_in:-0}) UL"
-            # v1.4 LTS digest additions
-            load_ssl_config 2>/dev/null || true
-            local ssl_d="Off"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_d="Active (${SSL_DOMAIN})"
+            # v1.4 LTS digest additions, read from the files of the manager
+            local ssl_d="Off" _rules
+            [ "$(_tg_conf_value ssl.conf enabled)" = "true" ] && ssl_d="Active ($(_esc "$(_tg_conf_value ssl.conf domain)"))"
             msg+="\n🔐 *SSL Shield*: ${ssl_d}"
-            load_speed_limits 2>/dev/null || true
-            [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && msg+="\n🚀 *HTB QoS*: ${#SPEED_LIMIT_TARGETS[@]} rule(s)"
-            load_cloud_backup_config 2>/dev/null || true
-            [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && msg+="\n☁️ *Cloud Backup*: ${CLOUD_BACKUP_MODE:-telegram}"
-            tg_send "$msg"
+            _rules=$(grep -cE '^[^#|]+\|' "${INSTALL_DIR}/speed_limits.conf" 2>/dev/null)
+            [ "${_rules:-0}" -gt 0 ] && msg+="\n🚀 *HTB QoS*: ${_rules} rule(s)"
+            [ "$(_tg_conf_value cloud_backup.conf enabled)" = "true" ] && msg+="\n☁️ *Cloud Backup*: $(_esc "$(_tg_conf_value cloud_backup.conf mode)")"
+            tg_send_to "$chat_id" "${hdr}$msg"
             ;;
-        /reply\ *|/reply@*\ *)
-            local target_cid; target_cid=$(echo "$text" | awk '{print $2}')
-            local ans; ans=$(echo "$text" | cut -d' ' -f3-)
+        /reply|/reply\ *)
+            local target_cid="${rest%%[[:space:]]*}"
+            local ans="${rest#"$target_cid"}"
+            ans="${ans#"${ans%%[![:space:]]*}"}"
             if [ -z "$target_cid" ] || [ -z "$ans" ] || ! [[ "$target_cid" =~ ^-?[0-9]+$ ]]; then
-                tg_send "❌ Usage: /reply <chat_id> <message>"
+                tg_send_to "$chat_id" "${hdr}❌ Usage: /reply <chat\\_id> <message>"
                 return
             fi
-            tg_send_to "$target_cid" "💬 *Support Team Reply*:\n\n$(_esc "$ans")\n\n👉 *To reply back*, use \`/support <message>\`"
-            tg_send "✅ Reply sent to user \`${target_cid}\`."
+            if ! tg_send_to "$target_cid" "💬 *Support Team Reply*:\n\n$(_esc "$ans")\n\n👉 *To reply back*, use \`/support <message>\`"; then
+                tg_send_to "$chat_id" "${hdr}❌ The reply could not be delivered to \`${target_cid}\`. The chat id is wrong or the person blocked the bot."
+                return
+            fi
+            tg_send_to "$chat_id" "${hdr}✅ Reply sent to user \`${target_cid}\`."
             ;;
-        /mp_broadcast\ *|/mp_broadcast@*\ *)
-            local bmsg; bmsg=$(echo "$text" | cut -d' ' -f2-)
-            [ -z "$bmsg" ] || [ "$bmsg" = "/mp_broadcast" ] && { tg_send "❌ Usage: /mp_broadcast <message>"; return; }
-            "${INSTALL_DIR}/mtproxymax" broadcast "$bmsg" &>/dev/null
-            tg_send "📢 Broadcast dispatched to all users."
+        /mp_broadcast|/mp_broadcast\ *)
+            [ -z "$rest" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_broadcast <message>"; return; }
+            _tg_broadcast "$chat_id" "$rest"
             ;;
         /mp_help|/mp_help@*)
-            tg_send_kb "📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
+            tg_send_to_kb "$chat_id" "${hdr}📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
             ;;
     esac
 }
@@ -16283,9 +16450,10 @@ _process_cmd() {
 #
 # Inline buttons cannot collect typed text, so a flow that needs a value arms a
 # prompt for that chat and the next plain message from it is taken as the
-# answer. State is one line per chat:
+# answer. State is one line per chat; in a group one per person, so that nobody
+# answers the prompt of somebody else:
 #
-#   <chat_id>|<verb>|<target>|<expires_epoch>
+#   <chat_id>[/<sender_id>]|<verb>|<target>|<expires_epoch>
 #
 # This daemon is the only reader AND the only writer (one shell, one loop), so
 # the rewrite needs no lock — the same reasoning the history appenders use.
@@ -16296,8 +16464,13 @@ _process_cmd() {
 _TG_PENDING_TTL=300
 _tg_pending_file() { printf '%s' "${INSTALL_DIR}/relay_stats/.tg_pending"; }
 
+_tg_pending_key() {
+    case "$1" in -*) printf '%s/%s' "$1" "${_TG_FROM:-0}" ;; *) printf '%s' "$1" ;; esac
+}
+
 _tg_pending_set() {
-    local chat="$1" verb="$2" target="${3:--}"
+    local chat; chat=$(_tg_pending_key "$1")
+    local verb="$2" target="${3:--}"
     local f now exp tmp
     f=$(_tg_pending_file)
     # An empty path would make the temp file below land in the CURRENT
@@ -16321,7 +16494,8 @@ _tg_pending_set() {
 
 # Read-and-clear. Prints "<verb>|<target>"; non-zero when nothing was armed.
 _tg_pending_take() {
-    local chat="$1" f now tmp out="" matched=1
+    local chat; chat=$(_tg_pending_key "$1")
+    local f now tmp out="" matched=1
     f=$(_tg_pending_file)
     [ -n "$f" ] || return 1
     [ -f "$f" ] || return 1
@@ -16346,7 +16520,8 @@ _tg_pending_take() {
 }
 
 _tg_pending_clear() {
-    local chat="$1" f tmp
+    local chat; chat=$(_tg_pending_key "$1")
+    local f tmp
     f=$(_tg_pending_file)
     [ -n "$f" ] || return 0
     [ -f "$f" ] || return 0
@@ -16365,7 +16540,10 @@ _tg_pending_prompt() {
     _UI_ROLE="$(_check_tg_role "$chat")"
     _kb_reset
     _kb_row "❌ Cancel|p:x"
-    tg_send_to_kb "$chat" "${text}\n\n_Send it as a normal message. Any /command cancels._" "$(_kb_json)"
+    local how="Send it as a normal message."
+    # With privacy mode on, Telegram shows a bot in a group only commands and replies to it
+    [[ "$chat" != -* ]] || how="Send it as a reply to this message."
+    tg_send_to_kb "$chat" "${text}\n\n_${how} Any /command cancels._" "$(_kb_json)"
     return 0
 }
 
@@ -16377,6 +16555,8 @@ _tg_pending_try() {
         /*) _tg_pending_clear "$chat"; return 1 ;;
     esac
     v=$(_tg_pending_take "$chat") || return 1
+    # Every answer but a broadcast is one line
+    [ "${v%%|*}" = broadcast ] || text="${text//$'\n'/ }"
     _tg_pending_run "$chat" "${v%%|*}" "${v#*|}" "$text"
     return 0
 }
@@ -16397,14 +16577,14 @@ _tg_pending_run() {
     case "$verb" in
         add)
             if ! _cb_label_ok "$value"; then
-                tg_send_to "$chat" "❌ Invalid label — letters, digits, '_' and '-' only, max 32 characters."
+                tg_send_to "$chat" "❌ Invalid label — letters, digits, '\\_' and '-' only, max 32 characters."
                 return 1
             fi
             if ! "${INSTALL_DIR}/mtproxymax" secret add "$value" &>/dev/null; then
-                tg_send_to "$chat" "❌ Could not add *$(_esc "$value")* — it may already exist."
+                tg_send_to "$chat" "❌ Could not add *${value}* — it may already exist."
                 return 1
             fi
-            tg_send_to "$chat" "✅ Secret *$(_esc "$value")* created.$(_tg_new_secret_link "$value")"
+            tg_send_to "$chat" "✅ Secret *${value}* created.$(_tg_new_secret_link "$value")"
             ;;
         note|adtag)
             # target is the label, read back out of a file on disk, so it is
@@ -16422,7 +16602,7 @@ _tg_pending_run() {
                 fi
             fi
             if "${INSTALL_DIR}/mtproxymax" secret "$verb" "$target" "$value" &>/dev/null; then
-                tg_send_to "$chat" "✅ ${verb} updated for *$(_esc "$target")*."
+                tg_send_to "$chat" "✅ ${verb} updated for *${target}*."
             else
                 tg_send_to "$chat" "❌ Could not update the ${verb}."
                 return 1
@@ -16435,11 +16615,11 @@ _tg_pending_run() {
             local _nm _c _i _q _e
             read -r _nm _c _i _q _e <<< "$value"
             if ! _cb_label_ok "$_nm"; then
-                tg_send_to "$chat" "❌ Use letters, digits, '_' and '-' only, max 32 characters."
+                tg_send_to "$chat" "❌ Use letters, digits, '\\_' and '-' only, max 32 characters."
                 return 1
             fi
             if "${INSTALL_DIR}/mtproxymax" template save "$_nm" "${_c:-0}" "${_i:-0}" "${_q:-0}" "${_e:-0}" "" &>/dev/null; then
-                tg_send_to "$chat" "✅ Template *$(_esc "$_nm")* saved. Open *Templates* to tune each field."
+                tg_send_to "$chat" "✅ Template *${_nm}* saved. Open *Templates* to tune each field."
             else
                 tg_send_to "$chat" "❌ Could not save the template."
                 return 1
@@ -16450,20 +16630,18 @@ _tg_pending_run() {
                 tg_send_to "$chat" "❌ That template no longer exists."
                 return 1
             fi
-            [ "$verb" = "tplnotes" ] && _cb_tpl_set "$target" notes "$value" || _cb_tpl_set "$target" expires "$value"
-            tg_send_to "$chat" "✅ Template *$(_esc "$target")* updated."
+            if ! _cb_tpl_set "$target" "${verb#tpl}" "$value"; then
+                tg_send_to "$chat" "❌ Not saved — check the value."
+                return 1
+            fi
+            tg_send_to "$chat" "✅ Template *${target}* updated."
             ;;
         broadcast)
             if [ -z "$value" ]; then
                 tg_send_to "$chat" "❌ Nothing to broadcast."
                 return 1
             fi
-            if "${INSTALL_DIR}/mtproxymax" broadcast "$value" &>/dev/null; then
-                tg_send_to "$chat" "📢 Broadcast dispatched."
-            else
-                tg_send_to "$chat" "❌ Broadcast failed."
-                return 1
-            fi
+            _tg_broadcast "$chat" "$value"
             ;;
         setq|setc|seti|setx|setr)
             # target is the label. It came out of a file on disk, so it is
@@ -16474,7 +16652,7 @@ _tg_pending_run() {
             fi
             _CB_TOAST=""
             if _cb_apply_limit "$verb" "$target" "$value"; then
-                tg_send_to "$chat" "✅ *$(_esc "$target")*: ${_CB_TOAST}"
+                tg_send_to "$chat" "✅ *${target}*: ${_CB_TOAST}"
             else
                 tg_send_to "$chat" "❌ ${_CB_TOAST}"
                 return 1
@@ -16505,7 +16683,7 @@ _tg_pending_run() {
                 return 1
             fi
             if _cb_apply_web_limit "${verb#web-}" "$target" "$value"; then
-                tg_send_to "$chat" "✅ *$(_esc "$target")*: ${_CB_TOAST}"
+                tg_send_to "$chat" "✅ *${target}*: ${_CB_TOAST}"
             else
                 tg_send_to "$chat" "❌ ${_CB_TOAST}"
                 return 1
@@ -16517,6 +16695,20 @@ _tg_pending_run() {
             ;;
     esac
     return 0
+}
+
+# Send a broadcast in the background: with many recipients it takes minutes, and the bot
+# has to keep answering. The result is reported when it is done.
+_tg_broadcast() {
+    local chat="$1" text="$2"
+    tg_send_to "$chat" "📢 Broadcast started. You get the result here."
+    (
+        # The lock of the daemon must not stay with this process
+        exec 7>&-
+        _res=$("${INSTALL_DIR}/mtproxymax" broadcast "$text" </dev/null 2>&1) && _icon="📢" || _icon="❌"
+        _res=$(printf '%s' "$_res" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//' | tail -1)
+        tg_send_to "$chat" "${_icon} $(_esc "${_res:-No answer from the broadcast command.}")"
+    ) >/dev/null 2>&1 &
 }
 
 # The connect block for a just-created secret, or "" if it cannot be built.
@@ -16729,12 +16921,18 @@ _cb_secret_exists() {
 
 # ── Views ───────────────────────────────────────────────────────────────────
 _cb_render_hub() {
-    local _up _msg
-    _up=$(get_uptime)
+    local _msg
     _msg="🛡️ *MTProxyMax* — $(_esc "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")"
-    _msg+="\n\n🟢 Running · ⏱ $(format_duration "${_up:-0}")"
-    _msg+="\n👥 $(get_active_connections) live connections"
-    _msg+="\n\nChoose a view:"
+    if [ "$(_tg_role_rank "${_UI_ROLE:-none}")" -lt 2 ]; then
+        # The figures of the server are for its administrators
+        _msg+="\n\n/my\\_status — your data quota and expiry\n/redeem <code> — redeem a voucher\n/support <message> — ask the administrators"
+    elif is_running; then
+        _msg+="\n\n🟢 Running · ⏱ $(format_duration "$(get_uptime)")"
+        _msg+="\n👥 $(get_active_connections) live connections"
+        _msg+="\n\nChoose a view:"
+    else
+        _msg+="\n\n🔴 Stopped\n\nChoose a view:"
+    fi
     _kb_reset
     _kb_row "$(_cb_can u l && printf '👥 Users|u:l:0')" "$(_cb_can t && printf '📈 Traffic|t')"
     _kb_row "$(_cb_can y && printf '🖥 Server|y')"     "$(_cb_can k && printf '🧩 Templates|k')"
@@ -16759,7 +16957,7 @@ _cb_render_help() {
     out=$("${INSTALL_DIR}/mtproxymax" telegram commands "$_case" 2>/dev/null)
     # An underscore in a command name is Markdown emphasis, so the leading slash
     # has to be escaped or "/mp_status" renders as "/mp" + italic "status".
-    out=$(printf '%s' "$out" | sed 's|^|/|; s|_|\\_|g')
+    out=$(printf '%s' "$out" | sed 's/^/\//; s/|/ — /; s/_/\\_/g')
 
     local _msg="📋 *Commands*"
     if [ -n "$out" ]; then
@@ -16858,7 +17056,7 @@ _cb_render_user_detail() {
     local _icon="🟢 active" ; [ "$_en" != "true" ] && _icon="🔴 disabled"
 
     local _msg="${note:+${note}\n\n}"
-    _msg+="👤 *$(_esc "$label")*\n"
+    _msg+="👤 *${label}*\n"
     _msg+="🔌 ${_icon} · 📡 ${_conns} conn / ${_ips} IP\n"
     _msg+="📊 since reset: ↓ $(format_bytes "$_out") ↑ $(format_bytes "$_in")\n"
     if [ -n "$_q" ] && [ "$_q" -gt 0 ] 2>/dev/null; then
@@ -16929,7 +17127,7 @@ _cb_render_user_manage() {
 
     local _reset; _reset=$(_cb_quota_reset_day "$label")
 
-    local _msg="⚙️ *Manage $(_esc "$label")*\n\n"
+    local _msg="⚙️ *Manage ${label}*\n\n"
     if [ -n "$_q" ] && [ "$_q" -gt 0 ] 2>/dev/null; then
         _msg+="🧮 Quota: $(format_bytes "$_q")\n"
     else
@@ -16974,12 +17172,12 @@ _cb_render_limits() {
         *) _CB_TOAST="Unknown field"; return 1 ;;
     esac
 
-    local _msg="🧮 *${title} — $(_esc "$label")*\n\n"
+    local _msg="🧮 *${title} — ${label}*\n\n"
     case "$field" in
         q) _msg+="_Pick a cap, or ∞ for no limit._" ;;
         c) _msg+="_Telegram opens ~3 connections per device, so a cap under 5 will break a single client._" ;;
         i) _msg+="_An IP cap is a weak anti-sharing measure: mobile clients roam between cells._" ;;
-        x) _msg+="_Relative presets extend from today. 'never' clears the date._" ;;
+        x) _msg+="_Presets add days to the current expiry date, or to today if there is none or it has passed. 'never' clears the date._" ;;
         r) _msg+="_Resets the traffic counter on that day of each month._" ;;
     esac
 
@@ -17065,16 +17263,19 @@ _cb_render_tpl_list() {
             # A name outside the callback charset cannot be a button. Say so in
             # the body rather than letting _kb_spec drop it without a trace.
             if ! _cb_label_ok "$_t"; then _skipped+="${_t} "; continue; fi
-            _kb_row "$(_kb_spec "📋 $_t" "k" "e" "$_t" "0")"
             _n=$(( _n + 1 ))
+            # Telegram allows 100 buttons in a message
+            [ "$_n" -le 90 ] || continue
+            _kb_row "$(_kb_spec "📋 $_t" "k" "e" "$_t" "0")"
         done < "$f"
     fi
     if [ -n "$_skipped" ]; then
-        _msg+="\n_Not shown (name has characters a button cannot carry): ${_skipped}_"
+        _msg+="\nNot shown (name has characters a button cannot carry): $(_esc "$_skipped")"
     fi
     if [ "$_n" -eq 0 ]; then
         _msg+="\n_Nothing saved yet._"
     fi
+    [ "$_n" -le 90 ] || _msg+="\n$(( _n - 90 )) more: \`mtproxymax template list\`"
     _msg+="\n\n_A template is a named bundle of limits you can apply to any secret._"
     _kb_row "$(_cb_can k n && printf '➕ New template|k:n')"
     _kb_row "🏠 Menu|m"
@@ -17088,7 +17289,7 @@ _cb_render_tpl_edit() {
     _q=$(_cb_tpl_get "$name" 4); _e=$(_cb_tpl_get "$name" 5)
     _notes=$(_cb_tpl_get "$name" 6)
 
-    local _msg="🧩 *$(_esc "$name")*\n\n"
+    local _msg="🧩 *${name}*\n\n"
     _msg+="🔌 Max connections: $([ -n "$_c" ] && [ "$_c" != "0" ] && printf '%s' "$_c" || printf 'unlimited')\n"
     _msg+="🌐 Max IPs: $([ -n "$_i" ] && [ "$_i" != "0" ] && printf '%s' "$_i" || printf 'unlimited')\n"
     _msg+="🧮 Quota: $([ -n "$_q" ] && [ "$_q" != "0" ] && printf '%s' "$(format_bytes "$_q")" || printf 'unlimited')\n"
@@ -17126,18 +17327,18 @@ _cb_render_tpl_field() {
     if [ "$field" = "n" ]; then
         # Notes has no useful presets, so it goes straight to a typed prompt.
         _tg_pending_prompt "$_CB_CHAT" "tplnotes" "$name" \
-            "📝 *Notes for template $(_esc "$name")*\n\nSend the text to store."
+            "📝 *Notes for template ${name}*\n\nSend the text to store."
         _CB_TOAST="Send the note"
         return 0
     fi
     if [ "$field" = "x" ]; then
         _tg_pending_prompt "$_CB_CHAT" "tplexpires" "$name" \
-            "⏳ *Expiry for template $(_esc "$name")*\n\nSend a date as YYYY-MM-DD, or 0 for none."
+            "⏳ *Expiry for template ${name}*\n\nSend a date as YYYY-MM-DD, or 0 for none."
         _CB_TOAST="Send the date"
         return 0
     fi
 
-    local _msg="🧩 *${title} — $(_esc "$name")*\n\n_${hint}_"
+    local _msg="🧩 *${title} — ${name}*\n\n_${hint}_"
     _kb_reset
     local -a _specs=()
     local _v _spec
@@ -17152,19 +17353,35 @@ _cb_render_tpl_field() {
 }
 
 _cb_render_tpl_apply_picker() {
-    local name="$1" page="${2:-0}" _t
+    local name="$1" page="${2:-0}" per=20
     ! _cb_tpl_exists "$name" && { _CB_TOAST="Template '$name' not found"; return 1; }
+    [[ "$page" =~ ^(0|[1-9][0-9]{0,4})$ ]] || page=0
 
-    local _msg="✨ *Apply $(_esc "$name") to…*\n" _n=0
-    _kb_reset
-    while IFS='|' read -r _l _rest; do
+    local _msg="✨ *Apply ${name} to…*\n" _l _rest _spec _cli="" _i
+    local -a _labels=()
+    while IFS='|' read -r _l _rest || [ -n "$_l" ]; do
         [[ "$_l" =~ ^# ]] && continue
-        [ -z "$_l" ] && continue
-        _cb_label_ok "$_l" || continue
-        _kb_row "$(_kb_spec "👤 $_l" "c" "tpl" "$_l" "$name")"
-        _n=$(( _n + 1 ))
+        _cb_label_ok "$_l" && _labels+=("$_l")
     done < "$SECRETS_FILE"
-    [ "$_n" -eq 0 ] && _msg+="\n_No secrets to apply it to._"
+    local _total=${#_labels[@]} _prev="" _next=""
+    local _pages=$(( (_total + per - 1) / per ))
+    [ "$_pages" -ge 1 ] || _pages=1
+    [ "$page" -lt "$_pages" ] || page=$(( _pages - 1 ))
+
+    _kb_reset
+    for (( _i = page * per; _i < _total && _i < (page + 1) * per; _i++ )); do
+        _l="${_labels[$_i]}"
+        _spec=$(_kb_spec "👤 $_l" "c" "tpl" "$_l" "$name")
+        # Two long names do not fit into the 64 bytes of a button
+        if [ -n "$_spec" ]; then _kb_row "$_spec"; else _cli+="\n\`mtproxymax template apply ${name} ${_l}\`"; fi
+    done
+    [ -z "$_cli" ] || _msg+="\nNo room for a button, use the command on the server:${_cli}"
+    [ "$_total" -gt 0 ] || _msg+="\n_No secrets to apply it to._"
+    if [ "$_pages" -gt 1 ]; then
+        [ "$page" -gt 0 ] && _prev="◀ Prev|k:s:${name}:$(( page - 1 ))"
+        [ $(( page + 1 )) -lt "$_pages" ] && _next="Next ▶|k:s:${name}:$(( page + 1 ))"
+        _kb_row "$_prev" "$(( page + 1 ))/${_pages}|n" "$_next"
+    fi
     _kb_row "◀ Back|k:e:${name}:0"
     _cb_edit "$_msg" "$(_kb_json)"
 }
@@ -17178,19 +17395,23 @@ _cb_render_tpl_picker() {
     ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
     [[ "$page" =~ ^[0-9]+$ ]] || page=0
 
-    local _msg="🧩 *Apply a template to $(_esc "$label")*\n\n"
+    local _msg="🧩 *Apply a template to ${label}*\n\n"
     _kb_reset
-    local _n=0 _skipped=""
+    local _n=0 _skipped="" _spec _cli=""
     if [ -f "$f" ]; then
         while IFS='|' read -r _t _rest; do
             [ -z "$_t" ] && continue
             if ! _cb_label_ok "$_t"; then _skipped+="${_t} "; continue; fi
-            _kb_row "$(_kb_spec "📋 $_t" "c" "tpl" "$label" "$_t")"
             _n=$(( _n + 1 ))
+            _spec=$(_kb_spec "📋 $_t" "c" "tpl" "$label" "$_t")
+            # Telegram allows 64 bytes in a button and 100 buttons in a message
+            if [ -n "$_spec" ] && [ "$_n" -le 90 ]; then _kb_row "$_spec"
+            else _cli+="\`mtproxymax template apply ${_t} ${label}\`\n"; fi
         done < "$f"
     fi
+    [ -z "$_cli" ] || _msg+="No room for a button, use the command on the server:\n${_cli}\n"
     if [ -n "$_skipped" ]; then
-        _msg+="_Not shown (name has characters a button cannot carry): ${_skipped}_\n\n"
+        _msg+="Not shown (name has characters a button cannot carry): $(_esc "$_skipped")\n\n"
     fi
     if [ "$_n" -eq 0 ]; then
         _msg+="_Nothing to apply. Save one with_ \`mtproxymax template save <name> <conns> <ips> <quota> <expires>\`_._\n"
@@ -17220,7 +17441,7 @@ _cb_render_user_traffic() {
 
     local _now _w
     _now=$(date +%s)
-    local _msg="📊 *Traffic — $(_esc "$label")*\n"
+    local _msg="📊 *Traffic — ${label}*\n"
     local _in _out
     for _w in 86400 604800 2592000; do
         # history_users already does the windowed sum in one pass; reuse it
@@ -17331,7 +17552,7 @@ _cb_render_confirm() {
         remove) _extra="\n\nThe key stops working immediately and cannot be restored." ;;
         rotate) _extra="\n\nEvery client using this key must reconnect." ;;
     esac
-    local _msg="⚠️ *${pretty} $(_esc "$label")?*${_extra}"
+    local _msg="⚠️ *${pretty} ${label}?*${_extra}"
     _kb_reset
     _kb_row "✅ Yes, ${pretty,,}|c:${verb}:${callback_target}" "❌ Cancel|${cancel_data}"
     _cb_edit "$_msg" "$(_kb_json)"
@@ -17341,18 +17562,18 @@ _cb_render_confirm() {
 # store is the same one the preset commits through, so the typed value lands on
 # exactly the same validated path — the prompt is not a second, laxer way in.
 _cb_prompt_custom_limit() {
-    local label="$1" field="$2" act="" title=""
+    local label="$1" field="$2" act="" title="" name=""
     ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
     case "$field" in
-        q) act="setq"; title="quota (e.g. 250M, 2G, or 0 for unlimited)" ;;
-        c) act="setc"; title="maximum connections (a whole number, 0 for unlimited)" ;;
-        i) act="seti"; title="maximum unique IPs (a whole number, 0 for unlimited)" ;;
-        x) act="setx"; title="expiry as days from today (0 for never) or YYYY-MM-DD" ;;
-        r) act="setr"; title="quota reset day (1-28, or 'off')" ;;
+        q) act="setq"; name="quota"; title="quota (e.g. 250M, 2G, or 0 for unlimited)" ;;
+        c) act="setc"; name="connection limit"; title="maximum connections (a whole number, 0 for unlimited)" ;;
+        i) act="seti"; name="IP limit"; title="maximum unique IPs (a whole number, 0 for unlimited)" ;;
+        x) act="setx"; name="expiry"; title="days to add to the current expiry date (to today if there is none or it has passed), YYYY-MM-DD, or 0 for never" ;;
+        r) act="setr"; name="quota reset day"; title="quota reset day (1-28, or 'off')" ;;
         *) _CB_TOAST="Unknown field"; return 1 ;;
     esac
     _tg_pending_prompt "$_CB_CHAT" "$act" "$label" \
-        "✏️ *Custom ${act#set} for $(_esc "$label")*\n\nSend the value as a normal message — ${title}."
+        "✏️ *Custom ${name} for ${label}*\n\nSend the value as a normal message — ${title}."
     _CB_TOAST="Send the value"
 }
 
@@ -17426,7 +17647,7 @@ _cb_exec_tplset() {
         q) [[ "$value" =~ ^[0-9]+[KMGTkmgt]?$ ]] || { _CB_TOAST="Enter a size like 250M or 2G"; return 1; }
            _cb_tpl_set "$name" quota "$value" ;;
         *) _CB_TOAST="Unknown field"; return 1 ;;
-    esac
+    esac || { _CB_TOAST="${_CB_TOAST:-Failed — check the server log}"; return 1; }
     _CB_TOAST="Saved"
     return 0
 }
@@ -17453,9 +17674,21 @@ _cb_exec_global() {
             _cb_render_tools
             ;;
         update)
-            out=$("${INSTALL_DIR}/mtproxymax" update </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tail -5)
-            _CB_TOAST="Update finished"
-            _cb_render_update "$out"
+            local _before _rc=0
+            _before=$(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)
+            out=$("${INSTALL_DIR}/mtproxymax" update --yes </dev/null 2>&1) || _rc=1
+            out=$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | tail -5)
+            if [ "$_rc" -ne 0 ]; then
+                _CB_TOAST="Update failed"
+            elif [ "$_before" = "$(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" ]; then
+                _CB_TOAST="No new script version"
+            else
+                _CB_TOAST="Update installed"
+                # This process still runs the old code. The sweep replaces it: let the
+                # main loop start one now, after this answer has been sent.
+                _last_enforcement=0
+            fi
+            _cb_render_update "*${_CB_TOAST}*" "$out"
             ;;
         lockdown)
             case "$arg" in
@@ -17563,10 +17796,10 @@ _cb_exec_action() {
     if [ "$verb" = "remove" ]; then
         if out=$("${INSTALL_DIR}/mtproxymax" secret remove "$label" 2>&1); then
             _CB_TOAST="Removed"
-            _cb_render_user_list "$page" "🗑 Removed *$(_esc "$label")*"
+            _cb_render_user_list "$page" "🗑 Removed *${label}*"
         else
             _CB_TOAST="Failed"
-            _cb_render_user_detail "$label" "$page" "❌ Could not remove *$(_esc "$label")*"
+            _cb_render_user_detail "$label" "$page" "❌ Could not remove *${label}*"
         fi
         return 0
     fi
@@ -17682,7 +17915,7 @@ _cb_render_digest() {
     done < "$SECRETS_FILE"
 
     _msg="📊 *Digest*\n\n"
-    _msg+="🖥 Server: \`$(_esc "${_ip:-unknown}")\` (port ${PROXY_PORT:-?})\n"
+    _msg+="🖥 Server: \`${_ip:-unknown}\` (port ${PROXY_PORT:-?})\n"
     _msg+="⚡️ Posture: ${_st}\n"
     _msg+="⏱ Uptime: $(format_duration "${_up:-0}")\n"
     _msg+="🔌 Connections: ${_rc} live\n"
@@ -17707,9 +17940,9 @@ _cb_render_upstreams() {
             # Backward compat: the old 7-column layout kept `enabled` in field 7.
             if [ "$iface" = "true" ] || [ "$iface" = "false" ]; then enabled="$iface"; iface=""; fi
             icon="🟢"; [ "$enabled" != "true" ] && icon="🔴"
-            _msg+="\n${icon} *$(_esc "$name")* — ${type}"
-            [ -n "$addr" ] && _msg+=" \`$(_esc "$addr")\`"
-            [ -n "$iface" ] && _msg+=" [${iface}]"
+            _msg+="\n${icon} *${name}* — ${type}"
+            [ -n "$addr" ] && _msg+=" \`${addr}\`"
+            [ -n "$iface" ] && _msg+=" $(_esc "[${iface}]")"
             _msg+=" · weight ${weight:-?}"
         done < "$uf"
     fi
@@ -17719,22 +17952,8 @@ _cb_render_upstreams() {
 }
 
 _cb_render_fleet() {
-    local out
-    out=$("${INSTALL_DIR}/mtproxymax" fleet status 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
-    local _msg="🛰 *Fleet*" _n=0 _f _h _ip _users _traffic _load
-    if [ -n "$out" ]; then
-        while IFS= read -r _f; do
-            case "$_f" in ""|HOSTNAME*|*"---"*) continue ;; esac
-            read -r _h _ip _users _traffic _load _ <<< "$_f"
-            [ -z "$_h" ] && continue
-            _msg+="\n🟢 *$(_esc "$_h")*"
-            [ -n "$_ip" ] && _msg+=" — \`$(_esc "$_ip")\`"
-            [ -n "$_users" ] && _msg+=" · 👥 ${_users}"
-            [ -n "$_traffic" ] && _msg+=" · 📊 ${_traffic}"
-            _n=$(( _n + 1 ))
-        done <<< "$out"
-    fi
-    [ "$_n" -eq 0 ] && _msg+="\n\n_No multi-server telemetry collected yet._"
+    local _msg; _msg=$(_tg_fleet_lines)
+    _msg="🛰 *Fleet*${_msg:-\n\n_No multi-server telemetry collected yet._}"
     _kb_reset
     _kb_row "◀ Back|y" "🏠 Menu|m"
     _cb_edit "$_msg" "$(_kb_json)"
@@ -17744,6 +17963,9 @@ _cb_render_vouchers() {
     local body _msg
     body=$(_tg_voucher_lines)
     if [ -n "$body" ]; then
+        # A card cannot be longer than one message
+        local _n; _n=$(_tg_voucher_count)
+        [ "$_n" -le 50 ] || body="$(printf '%s' "$body" | sed -n '1,51p')\n\n$(( _n - 50 )) more: /mp\\_voucher list"
         _msg="🎟 *Active vouchers*${body}"
     else
         _msg="🎟 *Active vouchers*\n\n_None yet. Create them from the CLI with_ \`mtproxymax voucher create\`_._"
@@ -17755,19 +17977,28 @@ _cb_render_vouchers() {
 
 # The update check is read-only; applying it is a separate, confirmed action.
 _cb_render_update() {
-    local out="$1" _msg="⬆️ *Updates*" _l
-    if [ -n "$out" ]; then
-        while IFS= read -r _l; do
-            [ -z "$_l" ] && continue
-            _msg+="\n• $(_esc "$_l")"
-        done <<< "$out"
-    else
-        _msg+="\n\n_No output from the update check._"
-    fi
+    _tg_update_card "$1" "$2"
+    _cb_edit "$_TG_CARD" "$(_kb_json)"
+}
+
+# What an update would do. Changes nothing.
+_tg_check_update() {
+    printf 'Installed version: %s\n' "$VERSION"
+    "${INSTALL_DIR}/mtproxymax" update --check </dev/null 2>&1 | \
+        sed 's/\x1b\[[0-9;]*m//g; /Checking for/d' | tail -3
+}
+
+# Text in _TG_CARD, buttons in _TG_KB. $1 is an optional headline (Markdown), $2 output of
+# the manager.
+_tg_update_card() {
+    local _l
+    _TG_CARD="⬆️ *Updates*${1:+\n\n$1}"
+    while IFS= read -r _l; do
+        [ -z "$_l" ] || _TG_CARD+="\n• $(_esc "$_l")"
+    done <<< "$(printf '%s' "$2" | sed 's/^ *\[[^]]*\] *//')"
     _kb_reset
     _kb_row "$(_cb_can a update && printf '⬆️ Apply update|a:update:_')"
     _kb_row "◀ Back|y" "🏠 Menu|m"
-    _cb_edit "$_msg" "$(_kb_json)"
 }
 
 # Everything that needs typed input, plus the three global verbs. The global
@@ -17793,7 +18024,7 @@ _cb_render_tools() {
 _cb_render_settings() {
     local _msg="⚙️ *Settings*\n\n"
     _msg+="🔌 Port: \`${PROXY_PORT:-?}\`\n"
-    _msg+="🌐 Domain: \`$(_esc "${PROXY_DOMAIN:-?}")\`\n"
+    _msg+="🌐 Domain: \`${PROXY_DOMAIN:-?}\`\n"
     _msg+="📊 Metrics port: \`${PROXY_METRICS_PORT:-?}\`\n"
     _msg+="⏱ Report interval: ${TELEGRAM_INTERVAL:-6}h\n"
     _kb_reset
@@ -17896,13 +18127,13 @@ _cb_render_web_profile() {
 
     _kb_reset
     if [ "$view" = m ]; then
-        msg="⚙️ *Manage $(_esc "$label")* · WEB\\n\\n"
+        msg="⚙️ *Manage ${label}* · WEB\\n\\n"
         _kb_row "🧮 Quota|w:q:${label}:${page}" "🌐 IPs|w:i:${label}:${page}"
         _kb_row "⏳ Expiry|w:x:${label}:${page}"
         _kb_row "🔑 Rotate key|w:ask-rotate:${label}:${page}" "🗑 Remove|w:ask-remove:${label}:${page}"
         _kb_row "◀ Back|w:s:${label}:${page}"
     else
-        msg="👤 *$(_esc "$label")* · WEB\\n"
+        msg="👤 *${label}* · WEB\\n"
         if [ "$enabled" = true ]; then
             msg+="🔌 🟢 active"
             _kb_row "⏸ Disable|w:ask-disable:${label}:${page}"
@@ -17944,7 +18175,7 @@ _cb_web_limit_picker() {
     done
     _kb_row "${buttons[@]}"
     _kb_row "✏️ Custom…|w:z:${label}:${field}" "◀ Back|w:m:${label}:${page}"
-    local msg="🧮 *${title} — $(_esc "$label")*"
+    local msg="🧮 *${title} — ${label}*"
     [ "$field" = i ] && msg+="\\n_∞ uses the server default._"
     _cb_edit "$msg" "$(_kb_json)"
 }
@@ -18059,6 +18290,12 @@ _cb_dispatch() {
     fi
     need=$(_tg_cap_rank "$cap")
     have=$(_tg_role_rank "$role")
+    # A tap changes the card for everyone, so in an administrator group a member's does nothing
+    if [ "$role" = "none" ] && [[ "$_CB_CHAT" == -* ]] && [ "$(_tg_listed_role "$_CB_CHAT")" != "none" ]; then
+        _CB_TOAST="Only the administrators of this group can use these buttons."
+        _CB_ALERT="true"
+        return 1
+    fi
     if [ "$have" -lt "$need" ]; then
         if [ "$role" = "none" ]; then
             # Unauthenticated: answer, change nothing, log nothing — the same
@@ -18105,10 +18342,10 @@ _cb_dispatch() {
                 t) _cb_render_tpl_picker "$_CB_TGT" "${_CB_PAGE:-0}" ;;
                 n) ! _cb_secret_exists "$_CB_TGT" && { _CB_TOAST="Secret not found"; } || \
                    _tg_pending_prompt "$_CB_CHAT" "note" "$_CB_TGT" \
-                       "📝 *Note for $(_esc "$_CB_TGT")*\n\nSend the text to store. Send \`-\` to clear it." ;;
+                       "📝 *Note for ${_CB_TGT}*\n\nSend the text to store. Send \`-\` to clear it." ;;
                 a) ! _cb_secret_exists "$_CB_TGT" && { _CB_TOAST="Secret not found"; } || \
                    _tg_pending_prompt "$_CB_CHAT" "adtag" "$_CB_TGT" \
-                       "🏷 *Ad-tag for $(_esc "$_CB_TGT")*\n\nSend the 32-hex tag from \@MTProxybot, or \`clear\` to fall back to the global tag." ;;
+                       "🏷 *Ad-tag for ${_CB_TGT}*\n\nSend the 32-hex tag from @MTProxybot, or \`clear\` to fall back to the global tag." ;;
                 *) _CB_TOAST="Unknown action" ;;
             esac
             ;;
@@ -18137,7 +18374,7 @@ _cb_dispatch() {
                 s)   _cb_render_tpl_apply_picker "$_CB_TGT" "${_CB_PAGE:-0}" ;;
                 a)   _cb_render_tpl_apply_picker "$_CB_TGT" "${_CB_PAGE:-0}" ;;
                 d)   _cb_render_confirm "tpldel" "$_CB_TGT" "${_CB_PAGE:-0}" ;;
-                n)   _tg_pending_prompt "$_CB_CHAT" "tplnew" "-" "🧩 *New template*\n\nSend a name (letters, digits, '_', '-'), and optionally the values on the same line: \`name conns ips quota expires\`." ;;
+                n)   _tg_pending_prompt "$_CB_CHAT" "tplnew" "-" "🧩 *New template*\n\nSend a name (letters, digits, '\\_', '-'), and optionally the values on the same line: \`name conns ips quota expires\`." ;;
                 *)   _CB_TOAST="Unknown action" ;;
             esac
             ;;
@@ -18149,9 +18386,8 @@ _cb_dispatch() {
                 p)   _cb_render_upstreams ;;
                 f)   _cb_render_fleet ;;
                 v)   _cb_render_vouchers ;;
-                # Read-only: the CLI's `update` APPLIES the update, so the check
-                # only reports what is installed and offers the apply button.
-                u)   _cb_render_update "Installed version: ${VERSION}" ;;
+                # Only a check; the button on the card asks before it installs
+                u)   _cb_render_update "" "$(_tg_check_update)" ;;
                 *)   _CB_TOAST="Unknown action" ;;
             esac
             ;;
@@ -18198,17 +18434,30 @@ _tg_kv_lines() {
         # Trim the padding printf added between the key and the colon.
         _k="${_k%"${_k##*[![:space:]]}"}"
         [ -z "$_k" ] && continue
-        case "$_v" in
-            *fail*|*Fail*|*FAIL*|*error*|*Error*|*down*|*Down*|*stopped*|*not\ running*)
+        case "${_v,,}" in
+            *fail*|*error*|*down*|*stopped*|*crash*|*not\ running*|*not\ available*|*not\ listening*|*not\ installed*)
                 _icon="❌" ;;
-            *warn*|*Warn*|*WARN*|*degraded*|*slow*)
+            *warn*|*degraded*|*slow*|*starting*|*disabled*|available)
                 _icon="⚠️" ;;
             *) _icon="✅" ;;
         esac
-        printf '\n%s *%s*: %s' "$_icon" "$(_esc "$_k")" "$(_esc "$_v")"
+        printf '\n%s *%s*: %s' "$_icon" "${_k//\*/}" "$(_esc "$_v")"
         _n=$(( _n + 1 ))
     done
     [ "$_n" -gt 0 ]
+}
+
+# One line per server of the fleet, "" when there is none
+_tg_fleet_lines() {
+    local _h _ip _users _bytes _load _age _icon
+    while IFS='|' read -r _h _ip _users _bytes _load _age; do
+        [ -n "$_h" ] || continue
+        # Older data than this comes from a server that no longer answers
+        _icon="🟢"; [ "${_age:-0}" -le 300 ] 2>/dev/null || _icon="🟡"
+        [ "${_age:-0}" -le 600 ] 2>/dev/null || _icon="🔴"
+        printf '\n%s *%s* — `%s` · 👥 %s · 📊 %s · ⚙️ %s' "$_icon" "${_h//\*/}" "${_ip//\`/}" \
+            "${_users:-0}" "$(format_bytes "${_bytes:-0}")" "${_load:-0}"
+    done < <("${INSTALL_DIR}/mtproxymax" fleet nodes 2>/dev/null)
 }
 
 # Active vouchers as one line each, read from vouchers.conf rather than parsed
@@ -18538,7 +18787,7 @@ _tg_periodic_report() {
         return 0
     fi
 
-    local _msg="📊 *Report — $(_esc "$_label")*\n\n"
+    local _msg="📊 *Report — ${_label}*\n\n"
     _msg+="🟢 Running · ⏱ $(format_duration "${_up:-0}") · 👥 ${_live} live\n"
     _msg+="📈 24h ↓ $(format_bytes "$_co") ↑ $(format_bytes "$_ci")$(_tg_pct_str "$_pct")\n"
     _msg+="⚡ Peak $(format_bytes "$_peak")/s · Avg $(format_bytes "$_avg")/s\n"
