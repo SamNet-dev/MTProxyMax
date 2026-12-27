@@ -792,6 +792,27 @@ _valid_expiry() {
 # Dates checked before: the user list is read and written out several times per command
 declare -A _VALID_EXPIRIES=()
 
+# v1.4.2 imported expiry dates without checking them. Accepts other ways to write a date that
+# can mean only one day: 2027/5/1, 2027.05.01 10:00, 13.05.2027. In 01.05.2027 the month
+# is a guess, so it is refused. A time without a zone is UTC, as everywhere here.
+_clear_old_expiry() {
+    local _v="$1" _y _m _d _t="23:59:59"
+    _VALID_VALUE=""
+    if [[ "$_v" =~ ^[[:space:]]*([0-9]{4})([-/.])([0-9]{1,2})([-/.])([0-9]{1,2})([T[:space:]]+([0-9]{2}:[0-9]{2})(:[0-9]{2})?Z?)?[[:space:]]*$ ]]; then
+        _y="${BASH_REMATCH[1]}" _m="${BASH_REMATCH[3]}" _d="${BASH_REMATCH[5]}"
+        [ -z "${BASH_REMATCH[7]}" ] || _t="${BASH_REMATCH[7]}${BASH_REMATCH[8]:-:00}"
+    elif [[ "$_v" =~ ^[[:space:]]*([0-9]{1,2})([-/.])([0-9]{1,2})([-/.])([0-9]{4})[[:space:]]*$ ]]; then
+        _d="${BASH_REMATCH[1]}" _m="${BASH_REMATCH[3]}" _y="${BASH_REMATCH[5]}"
+        if [ "$((10#$_m))" -gt 12 ]; then _d="${BASH_REMATCH[3]}" _m="${BASH_REMATCH[1]}"
+        elif [ "$((10#$_d))" -le 12 ] && [ "$((10#$_d))" -ne "$((10#$_m))" ]; then return 1; fi
+    else
+        return 1
+    fi
+    [ "${BASH_REMATCH[2]}" = "${BASH_REMATCH[4]}" ] || return 1
+    printf -v _v '%s-%02d-%02dT%sZ' "$_y" "$((10#$_m))" "$((10#$_d))" "$_t"
+    _valid_expiry "$_v"
+}
+
 # Validate a domain name or comma-separated domain pool
 validate_domain() {
     local d="$1"
@@ -1146,6 +1167,7 @@ load_settings() {
         printf -v "$_sv" '%s' "${_SETTINGS_FILE_NOW[$_sv]}"
         _SETTINGS_DISK["$_sv"]="${_SETTINGS_FILE_NOW[$_sv]}"
     done
+    _normalise_settings
     # Up to v1.5-LTS, "qos set 8" let 64 Mbit/s through. The number in such a file is
     # corrected instead of the speed, so an update does not make a server 8 times slower.
     if [ -z "${_SETTINGS_FILE_NOW[QOS_UNIT]:-}" ]; then
@@ -1154,7 +1176,6 @@ load_settings() {
             QOS_LIMIT_MBPS=$((QOS_LIMIT_MBPS * 8)) QOS_UNIT="mbit-x8"
         fi
     fi
-    _normalise_settings
     _remember_settings
 }
 
@@ -1179,6 +1200,14 @@ _normalise_settings() {
     [[ "$UNKNOWN_SNI_ACTION" == "drop" ]] || UNKNOWN_SNI_ACTION="mask"
     _valid_uint_limit "$TELEGRAM_INTERVAL" 100000 && [ "$_VALID_VALUE" != 0 ] || _VALID_VALUE=6
     TELEGRAM_INTERVAL="$_VALID_VALUE"
+    # Old versions stored "08" as it was typed, and bash arithmetic stops at such a number
+    local _num _def
+    for _num in QOS_LIMIT_MBPS=0 SECRET_AUTO_ROTATE_DAYS=0 BACKUP_RETENTION_DAYS=30 TELEGRAM_HISTORY_INTERVAL_MIN=5 \
+        TELEGRAM_HISTORY_RETENTION_DAYS=7 REPLICATION_SYNC_INTERVAL=60 REPLICATION_SSH_PORT=22; do
+        _def="${_num#*=}" _num="${_num%%=*}"
+        _valid_uint_limit "${!_num:-}" || _VALID_VALUE="$_def"
+        printf -v "$_num" '%s' "$_VALID_VALUE"
+    done
     [[ "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]] || TELEGRAM_CHAT_ID=""
 
     # Replication validation
@@ -1399,6 +1428,10 @@ declare -a SECRETS_AD_TAGS=()
 declare -a _DB_LABELS=() _DB_ROWS=() _ROW=()
 # The file content that _DB_LABELS/_DB_ROWS came from, plus an x
 _DB_TEXT=""
+# Found while reading the file: was an expiry date converted, and which users have one that
+# cannot be read (with the on/off state in the file)?
+_OLD_EXPIRY_FOUND=false
+declare -A _UNREADABLE_EXPIRY=()
 declare -A _SECRETS_BASE=()
 _WEB_RESTORE_LOCK_HELD=false
 
@@ -1419,7 +1452,7 @@ _read_secrets_file() {
     # database cannot overwrite variables (label, quota, created, etc.) in a
     # caller such as voucher_redeem.
     local label secret created enabled max_conns max_ips quota expires notes ad_tag
-    local _max="9223372036854775807" _n _text
+    local _max="9223372036854775807" _n _text _raw
     local -A _known=()
 
     if [ ! -e "$SECRETS_FILE" ]; then
@@ -1461,14 +1494,19 @@ _read_secrets_file() {
         [ "$enabled" != "true" ] && [ "$enabled" != "false" ] && enabled="true"
         [[ "$created" =~ ^[0-9]+$ ]] || created=$(date +%s)
 
+        _raw="$expires"
         expires="${expires//[$' \t\r']/}"
         if [ -z "$expires" ] || [ "$expires" = "0" ]; then
             expires=0
         elif _valid_expiry "$expires"; then
             expires="$_VALID_VALUE"
+        elif _clear_old_expiry "$_raw"; then
+            expires="$_VALID_VALUE"
+            _OLD_EXPIRY_FOUND=true
         else
             # Not a real date. Keep it visible and turn the user off: nobody can tell
             # whether the access was meant to be over, and the engine rejects the config.
+            _UNREADABLE_EXPIRY["$label"]="$enabled"
             enabled="false"
         fi
 
@@ -1994,7 +2032,7 @@ TOML_EOF
         label="${SECRETS_LABELS[$i]}"
         value="${SECRETS_EXPIRES[$i]:-0}"
         if ! _valid_expiry "$value"; then
-            log_warn "User '${label}' is off: its expiry date '${value}' does not exist. Set a real one (mtproxymax secret setlimit ${label} expires YYYY-MM-DD), then run: mtproxymax secret enable ${label}"
+            log_warn "User '${label}' is off: its expiry date '${value}' cannot be read. Set a new one (mtproxymax secret setlimit ${label} expires YYYY-MM-DD), then run: mtproxymax secret enable ${label}"
             continue
         fi
         [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
@@ -2868,7 +2906,7 @@ _turn_on_if_allowed() {
             _TURNED_ON+=("$_l"); _clear+=("$_l" "")
         else
             [ "$_HIT" = "${_OFF_REASON["$_l"]:-}" ] || _clear+=("$_l" "$_HIT")
-            log_warn "'${_l}' stays off: $(_limit_text "$_HIT")"
+            log_warn "'${_l}' stays off: $(_limit_text "$_HIT" "${SECRETS_EXPIRES[$_i]:-0}")"
         fi
     done
     [ ${#_TURNED_ON[@]} -eq 0 ] || save_secrets || return 1
@@ -2879,9 +2917,13 @@ _turn_on_if_allowed() {
     }
 }
 
+# $2 is the expiry date
 _limit_text() {
     case "$1" in
-        expiry) echo "its expiry date has passed" ;;
+        expiry)
+            if _valid_expiry "${2:-0}"; then echo "its expiry date has passed"
+            else echo "its expiry date '${2}' cannot be read"; fi
+            ;;
         quota) echo "its data quota is used up" ;;
         pool) echo "its shared quota pool is used up" ;;
     esac
@@ -3485,7 +3527,7 @@ secret_list() {
             case "$_WHY" in
                 quota) status_text="${RED}quota hit${NC}" ;;
                 pool) status_text="${RED}pool used${NC}" ;;
-                expiry) status_text="${RED}expired${NC}" ;;
+                expiry) _valid_expiry "${SECRETS_EXPIRES[$i]:-0}" && status_text="${RED}expired${NC}" || status_text="${RED}bad date${NC}" ;;
                 *) status_text="${RED}disabled${NC}" ;;
             esac
         fi
@@ -3493,7 +3535,9 @@ secret_list() {
         # Expiry warning
         local expiry_info=""
         _days_left "${SECRETS_EXPIRES[$i]:-0}" "$now_epoch"
-        if [ -z "$_DAYS_LEFT" ]; then :
+        if [ -z "$_DAYS_LEFT" ]; then
+            _valid_expiry "${SECRETS_EXPIRES[$i]:-0}" ||
+                expiry_info=" ${RED}(expiry date '${SECRETS_EXPIRES[$i]}' cannot be read)${NC}"
         elif [ "$_DAYS_LEFT" -lt 0 ]; then
             expiry_info=" ${RED}(expired)${NC}"
         elif [ "$_DAYS_LEFT" -le 3 ]; then
@@ -3647,7 +3691,7 @@ secret_toggle() {
 # A user with an impossible expiry date stays off until the date is fixed. $1 is an index.
 _check_expiry_is_real() {
     _valid_expiry "${SECRETS_EXPIRES[$1]:-0}" && return 0
-    log_error "The expiry date of '${SECRETS_LABELS[$1]}' (${SECRETS_EXPIRES[$1]}) does not exist. Set a real one first: mtproxymax secret setlimit ${SECRETS_LABELS[$1]} expires YYYY-MM-DD"
+    log_error "The expiry date of '${SECRETS_LABELS[$1]}' (${SECRETS_EXPIRES[$1]}) cannot be read. Set a new one first: mtproxymax secret setlimit ${SECRETS_LABELS[$1]} expires YYYY-MM-DD"
     return 1
 }
 
@@ -4141,7 +4185,7 @@ secret_bulk_extend() {
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
         if ! _valid_expiry "$exp"; then
-            log_warn "Skipped '${SECRETS_LABELS[$i]}': its expiry date '${exp}' does not exist"
+            log_warn "Skipped '${SECRETS_LABELS[$i]}': its expiry date '${exp}' cannot be read"
             continue
         fi
 
@@ -4774,7 +4818,7 @@ secret_info() {
     if [ "$enabled" != "true" ]; then
         _load_limit_state
         _why_off "$idx"
-        if [ "$_WHY" = admin ]; then _reason=" (turned off by hand)"; else _reason=" ($(_limit_text "$_WHY"))"; fi
+        if [ "$_WHY" = admin ]; then _reason=" (turned off by hand)"; else _reason=" ($(_limit_text "$_WHY" "$exp"))"; fi
     fi
 
     echo ""
@@ -4794,7 +4838,9 @@ secret_info() {
     echo -e "    Connections: $([ "$conns" = "0" ] && echo "unlimited" || echo "$conns")"
     echo -e "    IPs:         $([ "$ips" = "0" ] && echo "unlimited" || echo "$ips")"
     echo -e "    Quota:       $([ "$quota" = "0" ] && echo "unlimited" || echo "$(format_bytes "$quota")")"
-    if [ "$exp" != "0" ]; then
+    if ! _valid_expiry "$exp"; then
+        echo -e "    Expires:     ${RED}'${exp}' cannot be read${NC}. Set a new date: mtproxymax secret setlimit ${label} expires YYYY-MM-DD"
+    elif [ "$exp" != "0" ]; then
         local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp")
         local now_epoch; now_epoch=$(date +%s)
         local days_left=$(( (exp_epoch - now_epoch) / 86400 ))
@@ -7563,11 +7609,11 @@ _apply_firewall_rules_locked() {
         fi
         [ "$_mss_ok" = "true" ] || _rc=1
     fi
-    apply_qos_rules || _rc=1
-    apply_port_pool_rules || _rc=1
-    apply_port_hop_rules || _rc=1
-    apply_anti_dpi_rules || _rc=1
-    apply_scanner_shield_rules || _rc=1
+    # Each in its own subshell: a bash error in one step must not skip the others
+    local _step
+    for _step in apply_qos_rules apply_port_pool_rules apply_port_hop_rules apply_anti_dpi_rules apply_scanner_shield_rules; do
+        ( "$_step" ) || _rc=1
+    done
     return "$_rc"
 }
 
@@ -13117,7 +13163,8 @@ apply_engine_settings() {
 # Parse ISO 8601 timestamp to epoch (portable: GNU date, busybox date, Python fallback)
 _iso_to_epoch() {
     local ts="$1"
-    [ -z "$ts" ] && { echo "0"; return; }
+    # Without the year first, date(1) guesses: 01/05/2027 is 5 January for it
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]] || { echo "0"; return; }
     # Strip sub-second precision only, keep Z for UTC (e.g. 2026-03-03T10:00:00.123456789Z -> 2026-03-03T10:00:00Z)
     local ts_clean="${ts%%.*}"
     [[ "$ts_clean" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts_clean="${ts_clean}T23:59:59Z"
@@ -13943,14 +13990,22 @@ _self_update_locked() {
 
 # Second half of an update, run by the script that is now installed
 _finish_update() {
-    if telegram_service_running || ensure_background_service; then
+    local _rc=0 _ready=true
+    # Not migrated (full disk): the bot script on the disk is still the old one
+    [[ "$(cat "${INSTALL_DIR}/.migrate.lock" 2>/dev/null)" == *"${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" ]] || _ready=false
+    if _started_by_background_service; then
+        # The bot started this update: _post_update_migrate leaves the restart to its next sweep
+        log_info "The bot restarts with the new version in a moment"
+    elif { [ "$_ready" = true ] && _wait_background_service; } || { ensure_background_service && _wait_background_service; }; then
         log_success "Background service is running"
     else
         log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
     fi
-    # The bot started this update: _post_update_migrate leaves the restart to its next sweep
-    ! _started_by_background_service || log_info "The bot restarts with the new version in a moment"
-    _update_engine
+    _update_engine || _rc=$?
+    if is_proxy_running && _engine_restart_pending; then
+        log_warn "The proxy still runs with its old configuration. Restart it when a short break is fine: mtproxymax restart"
+    fi
+    return "$_rc"
 }
 
 # Is the engine another one than this script needs? A newer release than the pinned one
@@ -14181,6 +14236,50 @@ _renew_account() {
     if [ "$expires" = 0 ]; then _RENEWED+=", no expiry"; else _RENEWED+=", valid until ${expires%%T*}"; fi
 }
 
+# Up to v1.5-LTS a used code could stay ACTIVE, for example with a speed limit set. The
+# account made from it proves the use: its note is "Voucher <code>", or it has the code as
+# its name. Mark such codes as used. Codes applied to an existing account left no trace and
+# are not touched. The caller holds the voucher lock. Returns 1 when the file was not saved.
+_repair_used_vouchers() {
+    local _code _created _note _f _l _rest _line _text="" _changed=false
+    local -a _v
+    local -A _active=() _owner=() _used=()
+    [ -s "$VOUCHERS_FILE" ] || return 0
+    while IFS='|' read -r _code _ _ _ _ _ _rest _created _ || [ -n "$_code" ]; do
+        [ -n "$_code" ] && [ "$_rest" = ACTIVE ] && [[ "$_created" =~ ^[0-9]{4}(-[0-9]{2}){2}\ [0-9:]{8}\ UTC$ ]] || continue
+        _active["$_code"]="$_created"
+    done < "$VOUCHERS_FILE"
+    [ ${#_active[@]} -gt 0 ] || return 0
+    for _f in "$SECRETS_FILE" "${INSTALL_DIR}/secrets_archive.conf"; do
+        [ -f "$_f" ] || continue
+        while IFS='|' read -r _l _ _created _ _ _ _ _ _note _ || [ -n "$_l" ]; do
+            _code="MTP-${_l#v_}"
+            [[ "$_l" == v_* ]] && [ -n "${_active["$_code"]:-}" ] || _code="${_note#Voucher }"
+            [ -n "$_code" ] && [ -n "${_active["$_code"]:-}" ] || continue
+            [ "$_l" = "v_${_code#MTP-}" ] || [ "$_note" = "Voucher ${_code}" ] || continue
+            # An account older than the code was not made from it
+            _created=$(_utc_from_epoch "$_created" '+%Y-%m-%d %H:%M:%S UTC') || continue
+            [[ ! "$_created" < "${_active["$_code"]}" ]] || continue
+            # "secret clone" copies the note: with two accounts the owner is unknown
+            [ "${_owner["$_code"]:-$_l}" = "$_l" ] || _l="-"
+            _owner["$_code"]="$_l" _used["$_code"]="$_created"
+        done < "$_f"
+    done
+    [ ${#_owner[@]} -gt 0 ] || return 0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        IFS='|' read -ra _v <<< "$_line"
+        if [ "${_v[6]:-}" = ACTIVE ] && [ -n "${_owner["${_v[0]:--}"]:-}" ]; then
+            _code="${_v[0]}"
+            _line="${_code}|${_v[1]}|${_v[2]}|${_v[3]}|${_v[4]}|${_v[5]}|REDEEMED|${_v[7]}|${_owner["$_code"]}|${_used["$_code"]}"
+            _changed=true
+        fi
+        _text+="${_line}"$'\n'
+    done < "$VOUCHERS_FILE"
+    [ "$_changed" = true ] || return 0
+    _replace_file_checked "$VOUCHERS_FILE" "$_text" || return 1
+    audit_log "voucher: marked as used: ${!_owner[*]}" || true
+}
+
 voucher_redeem() {
     local target="$1" label="${2:-}"
     [ -z "$target" ] && { log_error "Usage: voucher redeem <code> [label]"; return 1; }
@@ -14193,6 +14292,11 @@ voucher_redeem() {
         return 1
     fi
 
+    if ! _repair_used_vouchers; then
+        exec 8>&-
+        log_error "Could not write ${VOUCHERS_FILE}; the voucher was not used"
+        return 1
+    fi
     local line; line=$(awk -F'|' -v c="$target" '$1==c {print; exit}' "$VOUCHERS_FILE" 2>/dev/null)
     if [ -z "$line" ]; then
         exec 8>&-
@@ -14491,14 +14595,14 @@ _web_server_pid() {
 # Stop the server of PID file $1 ($2 as above). Returns 1 when it was not running.
 _web_server_kill() {
     local _pid _i=0 _file="$1"
-    if ! _pid=$(_web_server_pid "$_file" "$2"); then rm -f "${_file:?}"; return 1; fi
+    if ! _pid=$(_web_server_pid "$_file" "$2"); then [ "${3:-}" = keep ] || rm -f "${_file:?}"; return 1; fi
     kill "$_pid" 2>/dev/null || true
     while [ "$_i" -lt 15 ] && kill -0 "$_pid" 2>/dev/null; do
         sleep 0.2 2>/dev/null || sleep 1
         _i=$((_i + 1))
     done
     ! _web_server_pid "$_file" "$2" >/dev/null || kill -9 "$_pid" 2>/dev/null || true
-    rm -f "${_file:?}"
+    [ "${3:-}" = keep ] || rm -f "${_file:?}"
 }
 
 # Wait up to 10 seconds until the server of PID file $1 ($2 as above) listens on port $3
@@ -17626,7 +17730,8 @@ get_stats() {
 
 _iso_to_epoch() {
     local ts="$1"
-    [ -z "$ts" ] && { echo "0"; return; }
+    # Without the year first, date(1) guesses: 01/05/2027 is 5 January for it
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]] || { echo "0"; return; }
     local ts_clean="${ts%%.*}"
     [[ "$ts_clean" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && ts_clean="${ts_clean}T23:59:59Z"
     [[ "$ts" == *Z && "$ts_clean" != *Z ]] && ts_clean="${ts_clean}Z"
@@ -19498,6 +19603,8 @@ _cb_render_user_detail() {
             _days=$(( (_exp_e - $(date +%s)) / 86400 ))
             if [ "$_days" -lt 0 ]; then _msg+="⏳ expired on ${_ex}\n"
             else _msg+="⏳ expires in ${_days}d (${_ex})\n"; fi
+        else
+            _msg+="⏳ off: the expiry date $(_esc "$_ex") cannot be read\n"
         fi
     else
         _msg+="⏳ no expiry\n"
@@ -21487,6 +21594,43 @@ telegram_service_running() {
     esac
 }
 
+# Does the daemon run the bot script that is on the disk now? Bash keeps its script open,
+# and telegram_generate_service_script always makes a new file, so an older daemon has
+# another one open.
+_background_service_current() {
+    local _pid="" _f
+    read -r _pid 2>/dev/null < "${INSTALL_DIR}/mtproxymax-telegram.pid" || true
+    [[ "$_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    for _f in "/proc/${_pid}/fd/"*; do
+        [ "$_f" -ef "${INSTALL_DIR}/mtproxymax-telegram.sh" ] || continue
+        telegram_service_running
+        return
+    done
+    return 1
+}
+
+# The same, for a service that was started a moment ago
+_wait_background_service() {
+    local _try
+    for _try in 1 2 3 4 5 6 7 8 9 10; do
+        ! _background_service_current || return 0
+        case "$(detect_init_system)" in none) return 1 ;; esac
+        sleep 0.5 2>/dev/null || sleep 1
+    done
+    return 1
+}
+
+# Is it installed completely, and does it start at boot?
+_background_service_enabled() {
+    case "$(detect_init_system)" in
+        systemd)
+            grep -c '^WantedBy=' "${SYSTEMD_DIR}/mtproxymax-telegram.service" >/dev/null 2>&1 &&
+                systemctl is-enabled --quiet mtproxymax-telegram.service 2>/dev/null ;;
+        openrc) [ -x "${INITD_DIR}/mtproxymax-telegram" ] && [ -e "${RUNLEVELS_DIR}/default/mtproxymax-telegram" ] ;;
+        *) return 1 ;;
+    esac
+}
+
 # Quotas, expiry dates, traffic counting and the periodic tasks run in the same service as
 # the bot, so every install needs it, with Telegram off too (the service then never
 # contacts Telegram). Installs, enables and (re)starts it without output. Returns 1 when
@@ -21497,10 +21641,12 @@ ensure_background_service() {
 
 # --detached: ask the init system for the restart and do not wait, for callers that the
 # restart may stop because the service itself started them
+# --no-restart: the right code runs already, only install and enable the service
 setup_telegram_service() {
-    local _detached=false
+    local _detached=false _restart=true
     [ "${1:-}" != "--detached" ] || _detached=true
-    telegram_generate_service_script || return 1
+    [ "${1:-}" != "--no-restart" ] || _restart=false
+    [ "$_restart" = false ] || telegram_generate_service_script || return 1
 
     local init_system
     init_system=$(detect_init_system)
@@ -21527,7 +21673,9 @@ SERVICE_EOF
 
         systemctl daemon-reload
         systemctl enable mtproxymax-telegram.service 2>/dev/null
-        if [ "$_detached" = true ]; then
+        if [ "$_restart" = false ]; then
+            return 0
+        elif [ "$_detached" = true ]; then
             systemctl restart --no-block mtproxymax-telegram.service 2>/dev/null || return 1
         elif systemctl restart mtproxymax-telegram.service 2>/dev/null; then
             log_success "Telegram bot service started (systemd)"
@@ -21592,7 +21740,9 @@ OPENRC_EOF
         if ! openrc_enable_service mtproxymax-telegram default; then
             log_warn "Could not enable the bot service for boot — run: rc-update add mtproxymax-telegram default"
         fi
-        if [ "$_detached" = true ]; then
+        if [ "$_restart" = false ]; then
+            return 0
+        elif [ "$_detached" = true ]; then
             setsid rc-service mtproxymax-telegram restart </dev/null >/dev/null 2>&1 &
         elif rc-service mtproxymax-telegram restart 2>/dev/null; then
             log_success "Telegram bot service started (OpenRC)"
@@ -24187,6 +24337,19 @@ show_status() {
     draw_box_line "  ${BOLD}Secrets:${NC} ${active} active / ${disabled} disabled" "$w"
 
     draw_box_bottom "$w"
+    local _bad="" _n_bad=0
+    for i in "${!SECRETS_LABELS[@]}"; do
+        [ "${SECRETS_ENABLED[$i]}" != "true" ] && ! _valid_expiry "${SECRETS_EXPIRES[$i]:-0}" || continue
+        [ "$_n_bad" -gt 0 ] || _load_off_reasons
+        [ "${_OFF_REASON["${SECRETS_LABELS[$i]}"]:-}" != admin ] || continue
+        _n_bad=$((_n_bad + 1))
+        [ "$_n_bad" -gt 5 ] || _bad+="${_bad:+, }${SECRETS_LABELS[$i]} (${SECRETS_EXPIRES[$i]})"
+    done
+    if [ "$_n_bad" -gt 0 ]; then
+        [ "$_n_bad" -le 5 ] || _bad+=", ..."
+        echo -e "  ${RED}Off, because the expiry date cannot be read:${NC} ${_bad}"
+        echo -e "  ${DIM}Set a new date: mtproxymax secret setlimit <label> expires YYYY-MM-DD${NC}"
+    fi
     if [ "$state" = restarting ]; then
         local _err; _err=$(_engine_last_error)
         echo -e "  ${RED}The engine keeps crashing; nobody can connect.${NC}${_err:+ ${DIM}${_err}${NC}}"
@@ -30036,10 +30199,11 @@ _started_by_background_service() {
 }
 
 # Restart the portal and the Web UI with the new code. Those started by an old version, or
-# lost at a reboot, become services. Their PID file is deleted only when somebody stops them.
+# lost at a reboot, become services. Their PID file is deleted only when somebody stops them,
+# so it stays here too: an interruption between stop and start is repaired the next time.
 _web_services_migrate() {
     if [ "${WEBUI_ENABLED:-false}" = true ] && [ -f "$WEBUI_PID_FILE" ]; then
-        _web_server_kill "$WEBUI_PID_FILE" "webui_server.py" || true
+        _web_server_kill "$WEBUI_PID_FILE" "webui_server.py" keep || true
         _web_service_start webui "Admin Web UI" || true
     fi
     if [ "${PORTAL_ENABLED:-false}" = true ] && [ -f "$PORTAL_PID_FILE" ]; then
@@ -30049,22 +30213,59 @@ _web_services_migrate() {
             _port=$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null | sed -n 's/.*http\.server \([0-9]*\).*/\1/p')
         fi
         if [ -n "$_port" ] && [ "$_port" != "$PORTAL_PORT" ]; then PORTAL_PORT="$_port"; save_settings || return 1; fi
-        _web_server_kill "$PORTAL_PID_FILE" "http.server" || true
+        _web_server_kill "$PORTAL_PID_FILE" "http.server" keep || true
         _web_service_start portal "Self-Service Portal" || true
     fi
 }
 
+# One-time repairs of what older versions stored
+_migrate_old_data() {
+    local _rc=0
+    # The engine reads most settings only at start. No note about them: an old version
+    # wrote the config that it runs with now. Shown until the next restart.
+    local _state="${STATS_DIR}/.engine_config_state"
+    if [ -f "${CONFIG_DIR}/config.toml" ] && [ ! -e "$_state" ]; then
+        mkdir -p "$STATS_DIR" || return 1
+        _replace_file_checked "$_state" "$(_config_cold_signature < "${CONFIG_DIR}/config.toml") $(date +%s)"$'\n' || return 1
+    fi
+    if [ -s "$VOUCHERS_FILE" ]; then
+        exec 8>"${VOUCHERS_FILE}.lock" || return 1
+        _lock_fd 8 5 && _repair_used_vouchers || _rc=1
+        exec 8>&-
+        [ "$_rc" -eq 0 ] || return 1
+    fi
+    # The bot reads the user list itself. A slave gets it from its master.
+    load_secrets
+    if [ ${#_UNREADABLE_EXPIRY[@]} -gt 0 ]; then
+        # These are off now. With a new date they come back, except those an admin turned off.
+        local _l
+        local -a _why=()
+        _load_off_reasons
+        for _l in "${!_UNREADABLE_EXPIRY[@]}"; do
+            [ -z "${_OFF_REASON["$_l"]:-}" ] || continue
+            if [ "${_UNREADABLE_EXPIRY["$_l"]}" = true ]; then _why+=("$_l" expiry); else _why+=("$_l" admin); fi
+        done
+        _set_off_reasons "${_why[@]}" || return 1
+    fi
+    [ "$_OLD_EXPIRY_FOUND" = false ] && [ ${#_UNREADABLE_EXPIRY[@]} -eq 0 ] || save_secrets || true
+}
+
 # The script file was replaced (self-update, replication, by hand): bring the generated
 # bot and sync scripts and the background service up to date with it. The old version
-# cannot do this, because its update step still runs the old code. Runs once per script
-# file, for the first root command of the installed script; without output; never touches
-# the proxy. The lock file also holds the checksum of the script that was handled, because
-# replication never copies *.lock files.
+# cannot do this, because its update step still runs the old code. Started by every root
+# command of the installed script until all of it is done; without output; never touches
+# the proxy. It can be interrupted anywhere. .migrate.lock (replication never copies *.lock
+# files) holds how far it is for the script with this checksum:
+#   <version checksum>                 done: the service is enabled and runs the new code
+#   restart <time> <version checksum>  only the service is left. Its restart was asked for at
+#                                      <time> (0: not yet) and is tried again after 30 s.
+#                                      Without systemd and OpenRC it stays like this.
+#   anything else                      nothing is certain: do every step
 _post_update_migrate() {
     [ -f "$SETTINGS_FILE" ] && [ "${BASH_SOURCE[0]}" -ef "${INSTALL_DIR}/mtproxymax" ] || return 0
     [ "$(id -u)" -eq 0 ] || return 0
     case "${1:-}" in install|uninstall|stop|_run-*) return 0 ;; esac
-    local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false
+    local _lock="${INSTALL_DIR}/.migrate.lock" _new _fd _from_service=false _restarted=false
     _new="${VERSION} $(cksum < "${INSTALL_DIR}/mtproxymax" 2>/dev/null)" || return 0
     [ "$(cat "$_lock" 2>/dev/null)" != "$_new" ] || return 0
     if _started_by_background_service; then
@@ -30074,36 +30275,64 @@ _post_update_migrate() {
     fi
     { exec {_fd}>>"$_lock"; } 2>/dev/null || return 0
     chmod 600 "$_lock" 2>/dev/null || true
-    if { command -v flock >/dev/null 2>&1 && ! flock -n "$_fd"; } || [ "$(cat "$_lock" 2>/dev/null)" = "$_new" ]; then
+    if command -v flock >/dev/null 2>&1 && ! flock -n "$_fd"; then
         exec {_fd}>&-
         return 0
     fi
-    (
-        load_settings || exit 1
-        # Some old values are converted when they are loaded; the bot reads the file itself
-        save_settings || exit 1
-        [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
-        # Units of old versions did not come back after Docker was stopped and started
-        if systemctl is-enabled --quiet mtproxymax.service; then
-            systemctl add-wants docker.service mtproxymax.service || true
+    # Success means: the service was told to restart
+    if (
+        # Nothing that keeps running may inherit the lock, hence the inner subshells
+        _state=$(cat "$_lock" 2>/dev/null)
+        case "$_state" in
+        "$_new") exit 1 ;;
+        "restart "*" ${_new}") ;;
+        *)
+            load_settings || exit 1
+            # Some old values are converted when they are loaded; the bot reads the file itself
+            save_settings || exit 1
+            [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
+            _migrate_old_data || exit 1
+            # Units of old versions did not come back after Docker was stopped and started
+            if systemctl is-enabled --quiet mtproxymax.service; then
+                systemctl add-wants docker.service mtproxymax.service || true
+            fi
+            # Full disk: try again at the next command
+            telegram_generate_service_script || exit 1
+            # Only our own command: the link that old versions made, or the copy
+            if [ "$BIN_FILE" -ef "${INSTALL_DIR}/mtproxymax" ] ||
+               grep -q '^GITHUB_REPO="SamNet-dev/MTProxyMax"' "$BIN_FILE" 2>/dev/null; then
+                _install_command
+            fi
+            ( exec {_fd}>&-; _web_services_migrate ) || true
+            _state="restart 0 ${_new}"
+            printf '%s\n' "$_state" > "$_lock" || exit 1
+            ;;
+        esac
+        [ "$(detect_init_system)" != none ] || exit 1
+        _current=false
+        if _background_service_current; then
+            _current=true
+            if _background_service_enabled; then
+                printf '%s\n' "$_new" > "$_lock"
+                exit 1
+            fi
         fi
-        # Full disk: try again at the next command
-        telegram_generate_service_script || exit 1
-        # Only our own command: the link that old versions made, or the copy
-        if [ "$BIN_FILE" -ef "${INSTALL_DIR}/mtproxymax" ] ||
-           grep -q '^GITHUB_REPO="SamNet-dev/MTProxyMax"' "$BIN_FILE" 2>/dev/null; then
-            _install_command
+        # It may still be starting
+        read -r _ _asked _ <<< "$_state"
+        _now=$(date +%s)
+        [ "$_now" -lt "$_asked" ] || [ $((_now - _asked)) -ge 30 ] || exit 1
+        _rc=1
+        if [ "$_current" = true ]; then
+            ( exec {_fd}>&-; ensure_background_service --no-restart ) || true
+        else
+            ( exec {_fd}>&-; ensure_background_service --detached ) && _rc=0
         fi
-        # First, so that a restart which stops this process cannot repeat itself
-        printf '%s\n' "$_new" > "$_lock" || exit 1
-        # The lock must not be inherited by the service
-        exec {_fd}>&-
-        _web_services_migrate || true
-        ensure_background_service --detached
-    ) </dev/null >/dev/null 2>&1 || true
+        printf 'restart %s %s\n' "$_now" "$_new" > "$_lock"
+        exit "$_rc"
+    ) </dev/null >/dev/null 2>&1; then _restarted=true; fi
     exec {_fd}>&-
     # The restarted service sweeps again in a moment
-    [ "$_from_service" = false ] || exit 0
+    [ "$_from_service" = false ] || [ "$_restarted" = false ] || exit 0
 }
 
 main() {
