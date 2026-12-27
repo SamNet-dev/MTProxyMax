@@ -3743,8 +3743,9 @@ show_connections() {
         echo -e "  ${DIM}$(_repeat '─' 68)${NC}"
         while IFS='|' read -r _ uname ucur utot uips urx utx; do
             [ -z "$uname" ] && continue
-            local down="${_batch_cum_in["$uname"]:-$urx}"
-            local up="${_batch_cum_out["$uname"]:-$utx}"
+            # The user's view: down is what the proxy sent to the client
+            local down="${_batch_cum_out["$uname"]:-$utx}"
+            local up="${_batch_cum_in["$uname"]:-$urx}"
             printf "  %-16s %8s %8s %6s %12s %12s\n" "$uname" "$ucur" "$utot" "$uips" "$(format_bytes "$down")" "$(format_bytes "$up")"
         done <<< "$user_lines"
     else
@@ -4214,7 +4215,7 @@ secret_info() {
         echo ""
         echo -e "  ${BOLD}Live:${NC}"
         echo -e "    Active conns: ${lc}   IPs: ${lip}"
-        echo -e "    Traffic:      ${SYM_DOWN} $(format_bytes "$lrx")  ${SYM_UP} $(format_bytes "$ltx")"
+        echo -e "    Traffic:      ${SYM_DOWN} $(format_bytes "$ltx")  ${SYM_UP} $(format_bytes "$lrx")"
     fi
 
     # Link
@@ -4443,7 +4444,7 @@ secret_top() {
             echo ""
             echo "$parsed" | awk -F'|' '{printf "%s|%.0f\n", $0, $3+$4}' | sort -t'|' -k5 -rn | head -n "$count" | \
             while IFS='|' read -r uname conns rx tx total; do
-                printf "  %-16s  ${SYM_DOWN} %-10s  ${SYM_UP} %-10s  (total: %s)\n" "$uname" "$(format_bytes "$rx")" "$(format_bytes "$tx")" "$(format_bytes "$total")"
+                printf "  %-16s  ${SYM_DOWN} %-10s  ${SYM_UP} %-10s  (total: %s)\n" "$uname" "$(format_bytes "$tx")" "$(format_bytes "$rx")" "$(format_bytes "$total")"
             done
             ;;
         conns|c)
@@ -4607,7 +4608,7 @@ show_uptime_oneliner() {
     local up_secs; up_secs=$(get_proxy_uptime 2>/dev/null) || up_secs=0
     local t_in t_out conns
     read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats 2>/dev/null)" || true
-    echo "$(format_duration "$up_secs") | ${conns:-0} conns | ${SYM_DOWN} $(format_bytes "${t_in:-0}") ${SYM_UP} $(format_bytes "${t_out:-0}")"
+    echo "$(format_duration "$up_secs") | ${conns:-0} conns | ${SYM_DOWN} $(format_bytes "${t_out:-0}") ${SYM_UP} $(format_bytes "${t_in:-0}")"
 }
 
 # Send custom notification via Telegram
@@ -6284,7 +6285,7 @@ run_digest() {
     echo -e "  ${BOLD}Proxy Status:${NC}   $(draw_status "$_pstatus")  (Uptime: ${uptime_str})"
     echo -e "  ${BOLD}Active Sockets:${NC} ${connections}"
     echo -e "  ${BOLD}Config Users:${NC}   ${active} active / ${disabled} disabled"
-    echo -e "  ${BOLD}Total Traffic:${NC}  ${SYM_DOWN} $(format_bytes "$traffic_in")  ${SYM_UP} $(format_bytes "$traffic_out")"
+    echo -e "  ${BOLD}Total Traffic:${NC}  ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")"
     echo -e "  ${BOLD}Telegram Bot:${NC}   ${bot_str}"
     echo -e "  ${BOLD}Geo-Blocking:${NC}   ${GEOBLOCK_MODE:-off}"
     echo ""
@@ -7281,13 +7282,13 @@ run_abuse_watch() {
             local hum_in hum_out
             hum_in=$(format_human_bytes "$_in")
             hum_out=$(format_human_bytes "$_out")
-            printf "  %-20s %-15s %-15s ${RED}FLAGGED (>50GB)${NC}\n" "${_lbl}" "${hum_in}" "${hum_out}"
+            printf "  %-20s %-15s %-15s ${RED}FLAGGED (>50GB)${NC}\n" "${_lbl}" "${hum_out}" "${hum_in}"
             total_flagged=$((total_flagged + 1))
         else
             local hum_in hum_out
             hum_in=$(format_human_bytes "$_in")
             hum_out=$(format_human_bytes "$_out")
-            printf "  %-20s %-15s %-15s ${GREEN}NORMAL${NC}\n" "${_lbl}" "${hum_in}" "${hum_out}"
+            printf "  %-20s %-15s %-15s ${GREEN}NORMAL${NC}\n" "${_lbl}" "${hum_out}" "${hum_in}"
         fi
     done < "$_utf"
     echo ""
@@ -21032,7 +21033,7 @@ show_metrics() {
     if [ -n "$user_lines" ]; then
         echo -e "  ${BOLD}Users${NC}"
         while IFS='|' read -r _ uname ucur utot urx utx uips; do
-            echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${uname}${NC}  active: ${ucur}  total: ${utot}  ${SYM_DOWN} $(format_bytes "$urx")  ${SYM_UP} $(format_bytes "$utx")  IPs: ${uips}"
+            echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${uname}${NC}  active: ${ucur}  total: ${utot}  ${SYM_DOWN} $(format_bytes "$utx")  ${SYM_UP} $(format_bytes "$urx")  IPs: ${uips}"
         done <<< "$user_lines"
         echo ""
     fi
@@ -21083,7 +21084,7 @@ show_status() {
     draw_box_line "  ${BOLD}Engine:${NC} telemt v$(get_telemt_version)  ${BOLD}Status:${NC} ${status_str}" "$w"
     draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
     draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
-    draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_in")  ${SYM_UP} $(format_bytes "$traffic_out")" "$w"
+    draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")" "$w"
     draw_box_line "  ${BOLD}Connections:${NC} ${connections}" "$w"
 
     # Count secrets
@@ -22325,7 +22326,7 @@ cli_main() {
                     # Batch-load all user stats
                     _load_all_cumulative_user_stats 2>/dev/null
                     echo ""
-                    echo -e "  ${BOLD}Total:${NC} ${SYM_DOWN} $(format_bytes "$t_in")  ${SYM_UP} $(format_bytes "$t_out")  ${BOLD}Connections:${NC} ${conns}"
+                    echo -e "  ${BOLD}Total:${NC} ${SYM_DOWN} $(format_bytes "$t_out")  ${SYM_UP} $(format_bytes "$t_in")  ${BOLD}Connections:${NC} ${conns}"
                     echo ""
 
                     # Per-user breakdown
@@ -22335,7 +22336,7 @@ cli_main() {
                         local u_in=${_batch_cum_in["$label"]:-0}
                         local u_out=${_batch_cum_out["$label"]:-0}
                         local u_conns=${_batch_cum_conns["$label"]:-0}
-                        echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${label}${NC}: ${SYM_DOWN} $(format_bytes "$u_in")  ${SYM_UP} $(format_bytes "$u_out")  conns: ${u_conns}"
+                        echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${label}${NC}: ${SYM_DOWN} $(format_bytes "$u_out")  ${SYM_UP} $(format_bytes "$u_in")  conns: ${u_conns}"
                     done
                     if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
                         local web_listing label enabled u_in u_out u_conns
@@ -22345,7 +22346,7 @@ cli_main() {
                                 u_in=${_batch_cum_in["$label"]:-0}
                                 u_out=${_batch_cum_out["$label"]:-0}
                                 u_conns=${_batch_cum_conns["$label"]:-0}
-                                echo -e "  ${BOLD}${label}${NC} [WEB, ${enabled}]: ${SYM_DOWN} $(format_bytes "$u_in")  ${SYM_UP} $(format_bytes "$u_out")  conns: ${u_conns}"
+                                echo -e "  ${BOLD}${label}${NC} [WEB, ${enabled}]: ${SYM_DOWN} $(format_bytes "$u_out")  ${SYM_UP} $(format_bytes "$u_in")  conns: ${u_conns}"
                             done <<< "$web_listing"
                         else
                             log_warn "WEB traffic unavailable. Check mtproxymax web users."
@@ -23769,7 +23770,7 @@ show_main_menu() {
         draw_box_line "  ${BOLD}Engine:${NC} telemt v${_cached_telemt_ver}  ${BOLD}Status:${NC} ${status_str}" "$w"
         draw_box_line "  ${BOLD}Port:${NC}   ${PROXY_PORT}            ${BOLD}Uptime:${NC} ${uptime_str}" "$w"
         draw_box_line "  ${BOLD}Domain:${NC} ${PROXY_DOMAIN}" "$w"
-        draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_in")  ${SYM_UP} $(format_bytes "$traffic_out")  ${BOLD}Conns:${NC} ${connections}" "$w"
+        draw_box_line "  ${BOLD}Traffic:${NC} ${SYM_DOWN} $(format_bytes "$traffic_out")  ${SYM_UP} $(format_bytes "$traffic_in")  ${BOLD}Conns:${NC} ${connections}" "$w"
         draw_box_line "  ${BOLD}Secrets:${NC} ${active} active / ${disabled} disabled" "$w"
 
         draw_box_sep "$w"
@@ -25745,8 +25746,8 @@ show_traffic_menu() {
 
     echo ""
     echo -e "  ${BOLD}Total Traffic${NC}"
-    echo -e "  ${SYM_DOWN} Download: $(format_bytes "$t_in")"
-    echo -e "  ${SYM_UP} Upload:   $(format_bytes "$t_out")"
+    echo -e "  ${SYM_DOWN} Download: $(format_bytes "$t_out")"
+    echo -e "  ${SYM_UP} Upload:   $(format_bytes "$t_in")"
     echo -e "  ${BOLD}Active Connections:${NC} ${conns}"
     echo ""
 
@@ -25761,7 +25762,7 @@ show_traffic_menu() {
         local u_out=${_batch_cum_out["$label"]:-0}
         local u_conns=${_batch_cum_conns["$label"]:-0}
         echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${label}${NC}"
-        echo -e "    ${SYM_DOWN} $(format_bytes "$u_in")  ${SYM_UP} $(format_bytes "$u_out")  conns: ${u_conns}"
+        echo -e "    ${SYM_DOWN} $(format_bytes "$u_out")  ${SYM_UP} $(format_bytes "$u_in")  conns: ${u_conns}"
     done
 
     echo ""
