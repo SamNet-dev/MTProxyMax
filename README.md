@@ -1088,8 +1088,8 @@ mtproxymax telegram sync-commands
 |---------|-------------|
 | `/start` | Self-service onboarding |
 | `/my_status <label>` | Your data quota and expiry |
-| `/redeem <code> [label]` | Redeem a voucher |
-| `/voucher <code> [label]` | Alias for `/redeem` |
+| `/redeem <code>` | Redeem a voucher |
+| `/voucher <code>` | Alias for `/redeem` |
 | `/support <message>` | Send a ticket to the admins |
 
 **Admin Control Plane** (`admin` and above):
