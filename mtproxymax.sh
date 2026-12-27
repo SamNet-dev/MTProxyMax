@@ -915,6 +915,77 @@ _replace_file_checked() {
     fi
 }
 
+# Replace files that belong together: file, text, file, text ... All new texts are on the
+# disk before the first file is swapped, so a full disk changes none of them. Returns 1
+# then. The background service gets a copy of this function.
+_replace_files_checked() {
+    local _i _t _ok=true
+    local -a _targets=() _temps=()
+    while [ "$#" -ge 2 ]; do
+        _t=$(mktemp "${1%/*}/.mtproxymax.XXXXXX" 2>/dev/null) || { _ok=false; break; }
+        _targets+=("$1") _temps+=("$_t")
+        chmod 600 "$_t" && _write_file_checked "$_t" "$2" || { _ok=false; break; }
+        shift 2
+    done
+    if [ "$_ok" = true ]; then
+        for _i in "${!_temps[@]}"; do mv -f "${_temps[$_i]}" "${_targets[$_i]}" || _ok=false; done
+    fi
+    [ "$_ok" = false ] || return 0
+    rm -f "${_temps[@]}"
+    return 1
+}
+
+# Change one of the small state files (tags, pools, templates, reset days, vouchers ...).
+# $1 is the file. The other arguments are a command that reads the content on stdin and
+# prints the new one. The file stays locked meanwhile, so commands that run at the same
+# time keep each other's changes. Returns 1, with a message and the old file, when that did
+# not work. A command that returns 3 or more changes nothing, and that is the result here.
+_change_file() {
+    local _file="$1" _in="$1" _lock _text _rc=0
+    shift
+    mkdir -p "$(dirname "$_file")"
+    _take_file_lock "${_file}.lock" || {
+        log_error "${_file} is in use by another command. Nothing was changed. Try again."
+        return 1
+    }
+    _lock="$_LOCK_FD"
+    [ -e "$_file" ] || _in=/dev/null
+    _text=$("$@" < "$_in") || _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+        [ -z "$_text" ] || _text+=$'\n'
+        if [ "${_text}x" != "$(cat "$_in"; echo x)" ] && ! _replace_file_checked "$_file" "$_text"; then
+            log_error "Could not write ${_file} (is the disk full?). Nothing was changed."
+            _rc=1
+        fi
+    elif [ "$_rc" -lt 3 ]; then
+        log_error "Could not read ${_file}. Nothing was changed."
+        _rc=1
+    fi
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
+
+# For _change_file: take out the rows of $1 (the first field) and add the row $2, if any,
+# at the end. The "" makes awk compare text; as numbers, 7 and 007 would be the same name.
+_put_row() {
+    KEY="$1" ROW="${2:-}" awk -F'|' '
+        $0 != "" && ($1 "") != (ENVIRON["KEY"] "")
+        END { if (ENVIRON["ROW"] != "") print ENVIRON["ROW"] }'
+}
+
+# Print the first row of $2 (the first field) in file $1
+_get_row() {
+    [ -f "$1" ] || return 0
+    KEY="$2" awk -F'|' '!found && ($1 "") == (ENVIRON["KEY"] "") { print; found = 1 }' "$1"
+}
+
+# For _change_file: replace the last line that is exactly $1 with $2 (empty: delete it)
+_swap_line() {
+    OLD="$1" NEW="${2:-}" awk '
+        { line[NR] = $0; if (($0 "") == (ENVIRON["OLD"] "")) last = NR }
+        END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; else if (ENVIRON["NEW"] != "") print ENVIRON["NEW"] }'
+}
+
 # Open lock file $1 and lock it, waiting up to $2 seconds (default 15). Sets _LOCK_FD,
 # which the caller copies to a local and passes to _release_file_lock. Never fd 7, 8 or 9.
 _take_file_lock() {
@@ -1205,12 +1276,19 @@ _normalise_settings() {
 # order is kept. With --replace the arrays replace the file (a fresh install). Returns 1,
 # with the old file untouched and the arrays reloaded, when nothing could be saved; check
 # it before you report success. Lock order: .secrets.lock, then .config.lock.
+# Before saving a renamed user set _RENAMED_FROM[new label]=old label; otherwise the row
+# counts as a new user and undoes what others did to the old one. After a save,
+# _REMOVED_ROWS has the rows it took out (label -> stored row) and _SAVE_CLASH the new
+# users (" a b") whose name somebody else had just taken.
+declare -A _RENAMED_FROM=() _REMOVED_ROWS=()
+_SAVE_CLASH=""
 save_secrets() {
     local _replace=false _lock="" _rc=0
     [ "${1:-}" != "--replace" ] || _replace=true
     mkdir -p "$INSTALL_DIR"
     # A slave without any user can still create its first one
     if [ "$_replace" != true ] && grep -c '^[^#]' "$SECRETS_FILE" >/dev/null 2>&1 && _refuse_on_slave; then
+        _RENAMED_FROM=()
         load_secrets
         return 1
     fi
@@ -1219,6 +1297,7 @@ save_secrets() {
     if [ "$_WEB_RESTORE_LOCK_HELD" != true ]; then
         _take_file_lock "${INSTALL_DIR}/.secrets.lock" || {
             log_error "The user list is in use by another command. Nothing was saved. Try again."
+            _RENAMED_FROM=()
             load_secrets
             return 1
         }
@@ -1226,6 +1305,7 @@ save_secrets() {
     fi
     _save_secrets_locked "$_replace" || _rc=1
     _release_file_lock "$_lock"
+    _RENAMED_FROM=()
     # Never leave changes in memory that are not on the disk.
     if [ "$_rc" -eq 0 ]; then _refresh_portal; else load_secrets; fi
     return "$_rc"
@@ -1243,9 +1323,9 @@ _split_secret_row() {
 # Merge the arrays with what the file holds now, then replace the file in one step.
 # The caller holds .secrets.lock.
 _save_secrets_locked() {
-    local _replace="$1" _i _j _l _f _row _base _disk _text _note tmp
+    local _replace="$1" _i _j _l _f _from _row _base _disk _text _note tmp
     local _changed=false _clash="" _gone=""
-    local -A _at=() _seen=()
+    local -A _at=() _seen=() _left=()
     local -a _rows=() _labels=() _mine=() _theirs=() _was=()
 
     if [ "$_replace" = true ]; then
@@ -1253,7 +1333,9 @@ _save_secrets_locked() {
     else
         _read_secrets_file || { log_error "Cannot read ${SECRETS_FILE}. Nothing was saved."; return 1; }
     fi
+    _REMOVED_ROWS=() _SAVE_CLASH=""
     for _j in "${!_DB_LABELS[@]}"; do _at["${_DB_LABELS[$_j]}"]="$_j"; done
+    for _l in "${!_RENAMED_FROM[@]}"; do _left["${_RENAMED_FROM[$_l]}"]=1; done
 
     for _i in "${!SECRETS_LABELS[@]}"; do
         _l="${SECRETS_LABELS[$_i]}"
@@ -1264,16 +1346,22 @@ _save_secrets_locked() {
         _note="${_note//$'\r'/}"
         _note="${_note//$'\n'/ }"
         _row="${SECRETS_KEYS[$_i]}|${SECRETS_CREATED[$_i]}|${SECRETS_ENABLED[$_i]}|${SECRETS_MAX_CONNS[$_i]:-0}|${SECRETS_MAX_IPS[$_i]:-0}|${SECRETS_QUOTA[$_i]:-0}|${SECRETS_EXPIRES[$_i]:-0}|${_note}|${SECRETS_AD_TAGS[$_i]:-}"
-        _base="${_SECRETS_BASE[$_l]:-}"
-        _j="${_at[$_l]:-}"
+        _from="${_RENAMED_FROM[$_l]:-$_l}"
+        _base="${_SECRETS_BASE[$_from]:-}"
+        _j="${_at[$_from]:-}"
+        if [ "$_from" != "$_l" ] && [ -n "${_at[$_l]:-}" ] && [ -z "${_left[$_l]:-}" ]; then
+            log_error "Another command just added a user with the name '${_l}'. Nothing was changed."
+            return 1
+        fi
         if [ -z "$_j" ]; then
             if [ -n "$_base" ]; then
                 # Removed by another command. A revoked key must not come back.
-                [ "$_row" = "$_base" ] || _gone+=" ${_l}"
+                [ "$_from" = "$_l" ] && [ "$_row" = "$_base" ] || _gone+=" ${_from}"
                 continue
             fi
             _changed=true
         else
+            [ "$_from" = "$_l" ] || _changed=true
             _disk="${_DB_ROWS[$_j]}"
             if [ "$_row" = "$_disk" ] || [ "$_row" = "$_base" ]; then
                 _row="$_disk"
@@ -1305,12 +1393,14 @@ _save_secrets_locked() {
         [ -z "${_seen[$_l]:-}" ] || continue
         if [ -n "${_SECRETS_BASE[$_l]:-}" ]; then
             _changed=true
+            _REMOVED_ROWS["$_l"]="${_DB_ROWS[$_j]}"
             continue
         fi
         _labels+=("$_l")
         _rows+=("${_DB_ROWS[$_j]}")
     done
 
+    _SAVE_CLASH="$_clash"
     [ -z "$_clash" ] || log_error "Another command just added a user with this name:${_clash}. It was kept, and yours was not saved."
     [ -z "$_gone" ] || log_error "Another command removed this user in the meantime:${_gone}. Your change to it was not saved."
     if [ -n "${_clash}${_gone}" ] && [ "$_changed" = false ]; then return 1; fi
@@ -1832,6 +1922,9 @@ generate_telemt_config() {
             # Warnings about users were shown for the primary config already
             log_warn() { :; }
             PROXY_PORT="$port" PROXY_METRICS_PORT="$mport"
+            # The engine of an extra instance counts only its own traffic, so it cannot know
+            # what is left of a quota. The regular check of all ports does that.
+            QUOTA_ENFORCEMENT_MODE=manager
         fi
         if [ -f "$SECRETS_FILE" ]; then load_secrets; fi
 
@@ -2301,6 +2394,121 @@ _fetch_metrics() {
     return 1
 }
 
+# The same, followed by the metrics of the extra instances. Only for sums of what is live;
+# for the traffic totals see _read_instance_traffic.
+_fetch_all_metrics() {
+    _fetch_metrics || return 1
+    _instance_metrics | grep -vF "$_PLACEHOLDER_USER" || true
+}
+
+# ── Traffic of the extra instances ──
+# Every extra port has an engine of its own, which counts from 0 when its container starts.
+# instance_traffic_snapshot says how much of that is in the totals already:
+#   port|@|start time of the container      port|label|in|out
+# The first time (after an update from a version without this file) an instance that runs
+# already is only noted: its earlier traffic was never counted and is not billed now.
+# The background service gets copies of the next three functions (declare -f).
+declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
+_XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
+
+# Print the metrics of all extra instances that answer
+_instance_metrics() {
+    local _p _m _conf="${INSTANCES_FILE:-${INSTALL_DIR}/instances.conf}"
+    [ -s "$_conf" ] || return 0
+    while IFS='|' read -r _p _m _ || [ -n "$_p" ]; do
+        [[ "$_p" =~ ^[0-9]+$ ]] || continue
+        curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${_m:-9091}/metrics" 2>/dev/null </dev/null || true
+        echo
+    done < "$_conf"
+}
+
+# Read the counters of the extra instances. Sets, per user, the traffic since the snapshot
+# (_XD_IN, _XD_OUT) and the connections (_XC), the sums _XD_TOTAL_IN and _XD_TOTAL_OUT, and
+# the new snapshot in memory; _XS_CHANGED=true means there is one. Writes nothing: whoever
+# adds the numbers to the totals writes both under .traffic.lock (_instance_snapshot_text).
+_read_instance_traffic() {
+    local _file="${INSTALL_DIR}/relay_stats/instance_traffic_snapshot"
+    local _conf="${INSTANCES_FILE:-${INSTALL_DIR}/instances.conf}"
+    local _fmt='{{.Name}}|{{.State.Running}}|{{.State.StartedAt}}'
+    local _p _l _i _o _c _k _r _s _pi _po _after _first=false _same
+    local -a _names=()
+    local -A _ports=() _start=() _text=() _ni=() _no=()
+    _XD_IN=() _XD_OUT=() _XC=() _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0 _XS_CHANGED=false
+    [ -s "$_conf" ] || return 0
+    while IFS='|' read -r _p _i _ || [ -n "$_p" ]; do
+        [[ "$_p" =~ ^[0-9]+$ ]] || continue
+        _ports["$_p"]="${_i:-9091}"
+        _names+=("mtproxymax-${_p}")
+    done < "$_conf"
+    [ ${#_names[@]} -gt 0 ] || return 0
+
+    # The service keeps its own copy as long as it could not write it
+    if [ "$_XS_UNSAVED" != true ]; then
+        _XS_START=() _XS_IN=() _XS_OUT=()
+        if [ -f "$_file" ]; then
+            while IFS='|' read -r _p _l _i _o; do
+                [[ "$_p" =~ ^[0-9]+$ ]] || continue
+                if [ "$_l" = "@" ]; then _XS_START["$_p"]="$_i"; continue; fi
+                [[ "$_i" =~ ^[0-9]+$ ]] && [[ "$_o" =~ ^[0-9]+$ ]] || continue
+                _XS_IN["${_p}|${_l}"]="$_i" _XS_OUT["${_p}|${_l}"]="$_o"
+            done < "$_file"
+        else
+            _first=true
+        fi
+    fi
+
+    # Only counters that surely belong to the container that ran before and after
+    while IFS='|' read -r _p _r _s; do
+        _p="${_p#/mtproxymax-}"
+        [ "$_r" = true ] && [ -n "$_s" ] && [ -n "${_ports[$_p]:-}" ] || continue
+        _k=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${_ports[$_p]}/metrics" 2>/dev/null) || continue
+        [[ "$_k" == *telemt_uptime_seconds* ]] || continue
+        _start["$_p"]="$_s" _text["$_p"]="$_k"
+    done < <(docker inspect -f "$_fmt" "${_names[@]}" 2>/dev/null)
+    [ ${#_start[@]} -gt 0 ] || return 0
+    _after=$'\n'$(docker inspect -f "$_fmt" "${_names[@]}" 2>/dev/null)$'\n' || true
+
+    for _p in "${!_start[@]}"; do
+        [[ "$_after" == *$'\n'"/mtproxymax-${_p}|true|${_start[$_p]}"$'\n'* ]] || continue
+        _same=false
+        [ "${_XS_START[$_p]:-}" != "${_start[$_p]}" ] || _same=true
+        _ni=() _no=()
+        while IFS='|' read -r _l _i _o _c; do
+            [[ "$_l" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+            _k="${_p}|${_l}" _pi=0 _po=0
+            _ni["$_k"]="$_i" _no["$_k"]="$_o"
+            _XC["$_l"]=$((${_XC["$_l"]:-0} + _c))
+            [ "$_first" = false ] || continue
+            # A new container starts at 0; so does a user whom the engine had forgotten
+            if [ "$_same" = true ]; then _pi="${_XS_IN["$_k"]:-0}" _po="${_XS_OUT["$_k"]:-0}"; fi
+            [ "$_i" -lt "$_pi" ] || _i=$((_i - _pi))
+            [ "$_o" -lt "$_po" ] || _o=$((_o - _po))
+            _XD_IN["$_l"]=$((${_XD_IN["$_l"]:-0} + _i))
+            _XD_OUT["$_l"]=$((${_XD_OUT["$_l"]:-0} + _o))
+            _XD_TOTAL_IN=$((_XD_TOTAL_IN + _i)) _XD_TOTAL_OUT=$((_XD_TOTAL_OUT + _o))
+        done < <(printf '%s\n' "${_text[$_p]}" | awk '
+            function user(s,  p, q) { p = index(s, "user=\""); if (!p) return ""; s = substr(s, p + 6); q = index(s, "\""); return q ? substr(s, 1, q - 1) : "" }
+            /^telemt_user_octets_from_client_total\{/ { u = user($0); a[u] = 1; i[u] += $NF }
+            /^telemt_user_octets_to_client_total\{/ { u = user($0); a[u] = 1; o[u] += $NF }
+            /^telemt_user_connections_current\{/ { u = user($0); a[u] = 1; c[u] += $NF }
+            END { for (u in a) printf "%s|%.0f|%.0f|%.0f\n", u, i[u], o[u], c[u] }')
+        for _k in "${!_XS_IN[@]}"; do
+            [ "${_k%%|*}" != "$_p" ] || unset "_XS_IN[$_k]" "_XS_OUT[$_k]"
+        done
+        for _k in "${!_ni[@]}"; do _XS_IN["$_k"]="${_ni[$_k]}" _XS_OUT["$_k"]="${_no[$_k]}"; done
+        _XS_START["$_p"]="${_start[$_p]}"
+        _XS_CHANGED=true
+    done
+}
+
+# Put the snapshot in memory into _XS_TEXT, as text for its file
+_instance_snapshot_text() {
+    local _k
+    _XS_TEXT=""
+    for _k in "${!_XS_START[@]}"; do _XS_TEXT+="${_k}|@|${_XS_START[$_k]}"$'\n'; done
+    for _k in "${!_XS_IN[@]}"; do _XS_TEXT+="${_k}|${_XS_IN[$_k]}|${_XS_OUT[$_k]}"$'\n'; done
+}
+
 # Set up iptables tracking rules (fallback when Prometheus unavailable)
 # Idempotent — safe to call repeatedly, auto-handles port changes
 traffic_tracking_setup() {
@@ -2342,7 +2550,8 @@ traffic_tracking_teardown() {
 }
 
 # Read current traffic counters
-# Returns: bytes_in bytes_out connections
+# Returns: bytes_in bytes_out connections (bytes of the primary engine since its start,
+# connections of all ports)
 get_proxy_stats() {
     if ! is_proxy_running; then
         echo "0 0 0"
@@ -2355,7 +2564,7 @@ get_proxy_stats() {
         local bi bo conns
         bi=$(echo "$m" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         bo=$(echo "$m" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
-        conns=$(echo "$m" | awk '/^telemt_user_connections_current\{/{s+=$NF}END{printf "%.0f",s}')
+        conns=$({ echo "$m"; _instance_metrics; } | awk '/^telemt_user_connections_current\{/{s+=$NF}END{printf "%.0f",s}')
         echo "${bi:-0} ${bo:-0} ${conns:-0}"
         return
     fi
@@ -2419,7 +2628,8 @@ get_cumulative_proxy_stats() {
     [ "$delta_in" -lt 0 ] 2>/dev/null && delta_in=$live_in
     [ "$delta_out" -lt 0 ] 2>/dev/null && delta_out=$live_out
 
-    echo "$(( saved_in + delta_in )) $(( saved_out + delta_out )) ${conns}"
+    _read_instance_traffic || true
+    echo "$(( saved_in + delta_in + _XD_TOTAL_IN )) $(( saved_out + delta_out + _XD_TOTAL_OUT )) ${conns}"
 }
 
 # Get per-user stats from Prometheus
@@ -2478,11 +2688,12 @@ _load_all_cumulative_user_stats() {
     _m=$(_fetch_metrics 2>/dev/null) || true
 
     # Extract all per-user stats in a single awk pass
+    # Traffic of free hours that is not on the disk yet does not count either
+    local _free=false
+    ! _in_free_window || _free=true
     if [ -n "$_m" ]; then
-        local _li _lo _free=false
+        local _li _lo
         _batch_live_ok=true
-        # Traffic of free hours that is not on the disk yet does not count either
-        ! _in_free_window || _free=true
         while IFS='|' read -r _l _li _lo _lc; do
             _batch_live["$_l"]=$((_li + _lo))
             local si=${_snap_in["$_l"]:-0} so=${_snap_out["$_l"]:-0}
@@ -2528,6 +2739,17 @@ _load_all_cumulative_user_stats() {
             _batch_cum_out["$_l"]=${_saved_out["$_l"]:-0}
             _batch_cum_conns["$_l"]=0
         fi
+    done
+
+    # What the extra instances have counted and is not in the files yet
+    _read_instance_traffic || true
+    for _l in "${!_XC[@]}"; do
+        _batch_cum_conns["$_l"]=$(( ${_batch_cum_conns["$_l"]:-0} + ${_XC["$_l"]} ))
+    done
+    [ "$_free" = false ] || return 0
+    for _l in "${!_XD_IN[@]}"; do
+        _batch_cum_in["$_l"]=$(( ${_batch_cum_in["$_l"]:-0} + ${_XD_IN["$_l"]} ))
+        _batch_cum_out["$_l"]=$(( ${_batch_cum_out["$_l"]:-0} + ${_XD_OUT["$_l"]} ))
     done
 }
 
@@ -2631,16 +2853,19 @@ flush_traffic_to_disk() {
     local _metrics _have_metrics=false
     _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
     [ -n "$_metrics" ] && _have_metrics=true
+    _read_instance_traffic || true
     # Nothing new to add. The snapshots must stay as they are: with zeros in them, an
     # engine that only did not answer for a moment would have all its traffic added again.
-    if ! $_have_metrics; then
+    if ! $_have_metrics && [ "$_XS_CHANGED" != true ]; then
         exec 9>&-
         return 0
     fi
 
+    local cur_gin="$snap_gin" cur_gout="$snap_gout" in_happy="false" transport _i _o
+    local -A _live_in=() _live_out=() _known=()
+    ! _in_free_window || in_happy="true"
     if $_have_metrics; then
         # Global traffic delta
-        local cur_gin cur_gout
         cur_gin=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         cur_gout=$(echo "$_metrics" | awk '/^telemt_user_octets_to_client_total\{/{s+=$NF}END{printf "%.0f",s}')
         cur_gin=${cur_gin:-0}; cur_gout=${cur_gout:-0}
@@ -2650,12 +2875,7 @@ flush_traffic_to_disk() {
         cum_in=$((cum_in + gd_in))
         cum_out=$((cum_out + gd_out))
 
-        # Per-user traffic delta
-        local in_happy="false"
-        ! _in_free_window || in_happy="true"
         # One pass over the metrics: an awk per user took seconds with 300 users
-        local transport _i _o
-        local -A _live_in=() _live_out=()
         while IFS='|' read -r label _i _o; do
             _live_in["$label"]="$_i"; _live_out["$label"]="$_o"
         done < <(printf '%s\n' "$_metrics" | awk '
@@ -2663,61 +2883,71 @@ flush_traffic_to_disk() {
             /^telemt_user_octets_from_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; i[u]+=$NF}}
             /^telemt_user_octets_to_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; o[u]+=$NF}}
             END {for(u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u]}')
-        while IFS='|' read -r label transport; do
-            [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
-            # Somebody who is off counts as long as the engine still knows the traffic
-            [ "$transport" != off ] || [ -n "${_live_in[$label]:-}" ] || continue
-            local ui uo
-            ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
-            [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
-            [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
-            local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
-            local di=$((ui - si)) doo=$((uo - so))
-            [ "$di" -lt 0 ] 2>/dev/null && di=$ui
-            [ "$doo" -lt 0 ] 2>/dev/null && doo=$uo
-            if [ "$in_happy" != "true" ]; then
-                _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
-                _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
-            fi
-            _fu_snap_in["$label"]=$ui
-            _fu_snap_out["$label"]=$uo
-        done < <(
-            if [ -f "$SECRETS_FILE" ]; then
-                awk -F'|' '$2 != "" {print $1 "|" ($4 == "true" ? "native" : "off")}' "$SECRETS_FILE"
-            fi
-            if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
-                list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
-            fi
-        )
     fi
 
-    # Write cumulative traffic
-    local _tmp
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    echo "${cum_in}|${cum_out}" > "$_tmp"
-    mv "$_tmp" "$_tf" 2>/dev/null || { rm -f "$_tmp"; exec 9>&-; return; }
+    # Per-user traffic delta
+    while IFS='|' read -r label transport; do
+        [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        _known["$label"]=1
+        $_have_metrics || continue
+        # Somebody who is off counts as long as the engine still knows the traffic
+        [ "$transport" != off ] || [ -n "${_live_in[$label]:-}" ] || continue
+        local ui uo
+        ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
+        [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
+        [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
+        local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
+        local di=$((ui - si)) doo=$((uo - so))
+        [ "$di" -lt 0 ] 2>/dev/null && di=$ui
+        [ "$doo" -lt 0 ] 2>/dev/null && doo=$uo
+        if [ "$in_happy" != "true" ]; then
+            _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + di ))
+            _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + doo ))
+        fi
+        _fu_snap_in["$label"]=$ui
+        _fu_snap_out["$label"]=$uo
+    done < <(
+        if [ -f "$SECRETS_FILE" ]; then
+            awk -F'|' '$2 != "" {print $1 "|" ($4 == "true" ? "native" : "off")}' "$SECRETS_FILE"
+        fi
+        if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+            list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
+        fi
+    )
 
-    # Write per-user cumulative
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    for _l in "${!_fu_cum_in[@]}"; do
-        echo "${_l}|${_fu_cum_in[$_l]}|${_fu_cum_out[$_l]}" >> "$_tmp"
+    # The extra instances
+    cum_in=$((cum_in + _XD_TOTAL_IN)) cum_out=$((cum_out + _XD_TOTAL_OUT))
+    for label in "${!_XD_IN[@]}"; do
+        [ -n "${_known[$label]:-}" ] && [ "$in_happy" != true ] || continue
+        _fu_cum_in["$label"]=$(( ${_fu_cum_in["$label"]:-0} + ${_XD_IN["$label"]} ))
+        _fu_cum_out["$label"]=$(( ${_fu_cum_out["$label"]:-0} + ${_XD_OUT["$label"]} ))
     done
-    mv "$_tmp" "$_utf" 2>/dev/null || rm -f "$_tmp"
 
-    # Write per-user snapshot
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    for _l in "${!_fu_snap_in[@]}"; do
-        echo "${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}" >> "$_tmp"
-    done
-    mv "$_tmp" "$_snap" 2>/dev/null || rm -f "$_tmp"
-
-    # Write global snapshot
-    _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    echo "${cur_gin}|${cur_gout}" > "$_tmp"
-    mv "$_tmp" "${_stats_dir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    # Totals and snapshots change together or not at all: one without the other would lose
+    # traffic or count it twice.
+    local _users="" _snaps=""
+    for _l in "${!_fu_cum_in[@]}"; do _users+="${_l}|${_fu_cum_in[$_l]}|${_fu_cum_out[$_l]}"$'\n'; done
+    for _l in "${!_fu_snap_in[@]}"; do _snaps+="${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}"$'\n'; done
     # The files now include every reset before this flush, so one entry is enough
-    echo "flush" > "${_stats_dir}/.traffic_reset_pending"
+    local -a _files=("${_stats_dir}/.traffic_reset_pending" $'flush\n'
+        "$_tf" "${cum_in}|${cum_out}"$'\n' "$_utf" "$_users" "$_snap" "$_snaps"
+        "${_stats_dir}/global_traffic_snapshot" "${cur_gin}|${cur_gout}"$'\n')
+    if [ "$_XS_CHANGED" = true ]; then
+        _instance_snapshot_text
+        _files+=("${_stats_dir}/instance_traffic_snapshot" "$_XS_TEXT")
+    fi
+    if ! _replace_files_checked "${_files[@]}"; then
+        echo "mtproxymax: could not write the traffic counters (is the disk full?), kept the old ones" >&2
+        exec 9>&-
+        return 1
+    fi
     exec 9>&-  # Release lock
+}
+
+# Before something that needs all counters on the disk. Without extra instances the
+# callers handle the primary engine themselves.
+_flush_instance_traffic() {
+    [ ! -s "$INSTANCES_FILE" ] || flush_traffic_to_disk 2>/dev/null || true
 }
 
 # ── Who is turned off, and why ──
@@ -2743,8 +2973,7 @@ _load_off_reasons() {
 _set_off_reasons() {
     local _file="${INSTALL_DIR}/secrets_disabled.conf" _lock _l _text="" _rc=0
     [ "$#" -ge 2 ] || return 0
-    mkdir -p "$STATS_DIR" 2>/dev/null || true
-    _take_file_lock "${STATS_DIR}/.secrets_disabled.lock" || return 1
+    _take_file_lock "${_file}.lock" || return 1
     _lock="$_LOCK_FD"
     _load_off_reasons
     while [ "$#" -ge 2 ]; do
@@ -3025,11 +3254,49 @@ secret_enforce_limits() {
 }
 
 # ── Data that belongs to a label ──
-# Usage, reset day, tags and so on are stored by label. $1 has one "old|new" line per
-# renamed user, or "old|" for a user that is gone or whose name is used anew.
+# Usage, reset day, tags and so on are stored by label. In the lists below, one line
+# "old|new" is a renamed user, "old|" one that is gone or whose name is used anew.
+
+# For _change_file: apply list $1 to rows that start with a label
+_rename_rows() {
+    { printf '%s\n\n' "${1%$'\n'}"; cat; } | awk '
+        !body { if ($0 == "") { body = 1; next } p = index($0, "|"); if (p) { l = substr($0, 1, p - 1); to[l] = substr($0, p + 1); if (to[l] != "") taken[to[l]] = 1 } next }
+        # .expiry_alerts_sent separates with a colon
+        { match($0, /^[A-Za-z0-9_-]*/); l = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1) }
+        l in to { if (to[l] != "") print to[l] rest; next }
+        l in taken { next }
+        { print }'
+}
+
+# For _change_file: apply list $1 to the members of the pools
+_rename_pool_members() {
+    { printf '%s\n\n' "${1%$'\n'}"; cat; } | awk -F'|' '
+        BEGIN { OFS = "|" }
+        !body { if ($0 == "") { body = 1; next } p = index($0, "|"); if (p) to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
+        { n = split($3, m, ","); s = ""
+          for (i = 1; i <= n; i++) { x = (m[i] in to) ? to[m[i]] : m[i]; if (x != "") s = s (s == "" ? "" : ",") x }
+          $3 = s; print }'
+}
+
+# For _change_file: the owner of a voucher follows a rename (list $1), so the customer
+# still finds the account. The record of a removed user stays: it says who used the code.
+_rename_voucher_owners() {
+    { printf '%s\n\n' "${1%$'\n'}"; cat; } | awk -F'|' '
+        BEGIN { OFS = "|" }
+        !body { if ($0 == "") { body = 1; next } p = index($0, "|"); if (p && substr($0, p + 1) != "") to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
+        $9 in to { $9 = to[$9] }
+        { print }'
+}
+
+# Move or delete everything stored for the users in list $1. Call it after save_secrets,
+# and only for users that were really changed.
 _move_user_data() {
-    local _map="$1" _f _tmp _metrics _live=""
+    local _map="$1" _f _text _metrics _live="" _rc=0
+    local -a _files=()
+    [ -n "$_map" ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null || true
+    # Later the traffic of an extra port could count for another user of the same name
+    _flush_instance_traffic
     _metrics=$(_fetch_metrics 2>/dev/null) || _metrics=""
     # The engine keeps counting under a name it has seen; what it counted so far is not
     # traffic of the user that has this name now.
@@ -3040,68 +3307,41 @@ _move_user_data() {
         END { for (u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u] }')
 
     exec 9>"${STATS_DIR}/.traffic.lock"
-    if ! _lock_fd 9 15; then
-        exec 9>&-
-        log_warn "Traffic data is in use; the counters of the changed user were not moved"
-        return 1
-    fi
-    for _f in "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$_TAGS_FILE" \
-        "${INSTALL_DIR}/secrets_disabled.conf" "${STATS_DIR}/user_traffic" \
-        "${STATS_DIR}/user_traffic_snapshot" "${STATS_DIR}/.quota_alerts_sent" \
-        "${STATS_DIR}/.engine_quota_seen" "${STATS_DIR}/.expiry_alerts_sent"; do
-        [ -s "$_f" ] || continue
-        _tmp=$(_mktemp "$(dirname "$_f")") || continue
-        # .expiry_alerts_sent separates with a colon
-        if awk '
-            NR == FNR { p = index($0, "|"); if (p) { l = substr($0, 1, p - 1); to[l] = substr($0, p + 1); if (to[l] != "") taken[to[l]] = 1 } next }
-            { match($0, /^[A-Za-z0-9_-]*/); l = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1) }
-            l in to { if (to[l] != "") print to[l] rest; next }
-            l in taken { next }
-            { print }
-        ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then
-            mv -f "$_tmp" "$_f"
-        else
-            rm -f "$_tmp"
-        fi
-    done
-    # Start both names at what the engine has counted under them
-    _f="${STATS_DIR}/user_traffic_snapshot"
-    if _tmp=$(_mktemp "$STATS_DIR"); then
-        printf '%s\n%s\n' "$_map" "$_live" | awk -F'|' -v snap="$_f" '
+    if _lock_fd 9 15; then
+        # The files hold the whole truth afterwards; the service reads them again
+        _files=("${STATS_DIR}/.traffic_reset_pending" $'flush\n')
+        for _f in "${STATS_DIR}/user_traffic" "${STATS_DIR}/.quota_alerts_sent" \
+            "${STATS_DIR}/.engine_quota_seen" "${STATS_DIR}/.expiry_alerts_sent"; do
+            [ -s "$_f" ] && _text=$(_rename_rows "$_map" < "$_f") || continue
+            _files+=("$_f" "${_text}${_text:+$'\n'}")
+        done
+        # Start both names at what the engine has counted under them
+        _f="${STATS_DIR}/user_traffic_snapshot"
+        _text=$(printf '%s\n%s\n' "$_map" "$_live" | awk -F'|' -v snap="$_f" '
             NF == 2 && $1 != "" { mine[$1] = 1; if ($2 != "") mine[$2] = 1; next }
-            NF == 3 && ($1 in mine) { print; done[$1] = 1 }
-            END { while ((getline line < snap) > 0) { split(line, p, "|"); if (!(p[1] in mine)) print line } }
-        ' > "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+            NF == 3 && ($1 in mine) { print }
+            END { while ((getline line < snap) > 0) { split(line, p, "|"); if (!(p[1] in mine)) print line } }')
+        _files+=("$_f" "${_text}${_text:+$'\n'}")
+        _replace_files_checked "${_files[@]}" || {
+            log_warn "The traffic counters of the changed user were not updated (is the disk full?)"
+            _rc=1
+        }
+    else
+        log_warn "Traffic data is in use; the counters of the changed user were not moved"
+        _rc=1
     fi
-    # The files hold the whole truth now; the service reads them again
-    echo flush > "${STATS_DIR}/.traffic_reset_pending"
     exec 9>&-
 
+    for _f in "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$_TAGS_FILE" \
+        "${INSTALL_DIR}/secrets_disabled.conf"; do
+        [ ! -s "$_f" ] || _change_file "$_f" _rename_rows "$_map" || _rc=1
+    done
     _f="${INSTALL_DIR}/pools.conf"
-    if [ -s "$_f" ] && _tmp=$(_mktemp "$INSTALL_DIR"); then
-        if awk -F'|' '
-            NR == FNR { p = index($0, "|"); if (p) to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
-            BEGIN { OFS = "|" }
-            { n = split($3, m, ","); s = ""
-              for (i = 1; i <= n; i++) { x = (m[i] in to) ? to[m[i]] : m[i]; if (x != "") s = s (s == "" ? "" : ",") x }
-              $3 = s; print }
-        ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then mv -f "$_tmp" "$_f"; else rm -f "$_tmp"; fi
+    [ ! -s "$_f" ] || _change_file "$_f" _rename_pool_members "$_map" || _rc=1
+    if [ -s "$VOUCHERS_FILE" ] && [[ $'\n'"$_map"$'\n' =~ \|[A-Za-z0-9_-] ]]; then
+        _change_file "$VOUCHERS_FILE" _rename_voucher_owners "$_map" || _rc=1
     fi
-    # The owner of a voucher follows a rename, so the customer still finds the account.
-    # The record of a removed user stays: it says who used the code.
-    _f="$VOUCHERS_FILE"
-    if [ -s "$_f" ] && [[ $'\n'"$_map"$'\n' =~ \|[A-Za-z0-9_-] ]] && _take_file_lock "${_f}.lock" 15; then
-        local _lock="$_LOCK_FD"
-        _tmp=$(_mktemp "$INSTALL_DIR") &&
-            if awk -F'|' '
-                NR == FNR { p = index($0, "|"); if (p && substr($0, p + 1) != "") to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
-                BEGIN { OFS = "|" }
-                $9 in to { $9 = to[$9] }
-                { print }
-            ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then mv -f "$_tmp" "$_f"; else rm -f "$_tmp"; fi
-        _release_file_lock "$_lock"
-    fi
-    return 0
+    return "$_rc"
 }
 
 # ── Engine quota mode ──
@@ -3257,11 +3497,11 @@ secret_add() {
     SECRETS_NOTES+=("$note")
     SECRETS_AD_TAGS+=("")
 
-    # Usage, tags and reset day of an earlier user with this name are not this user's
-    [ "${_ADD_KEEPS_OLD_DATA:-false}" = true ] || _move_user_data "${label}|" || true
-
     # Save
     save_secrets || return 1
+
+    # Usage, tags and reset day of an earlier user with this name are not this user's
+    [ "${_ADD_KEEPS_OLD_DATA:-false}" = true ] || _move_user_data "${label}|" || true
 
     # Hot-reload config (no restart, no dropped connections)
     if [ "$no_restart" != "true" ]; then
@@ -3379,20 +3619,17 @@ secret_add_batch() {
         return 1
     fi
 
-    local added=0 failed=0 label _names _ADD_KEEPS_OLD_DATA=false
-    _names=$(printf '%s|\n' "${labels[@]}")
-    if [ "$(printf '%s\n' "${labels[@]}" "${SECRETS_LABELS[@]}" | LC_ALL=C sort | uniq -d | wc -l)" -eq 0 ]; then
-        # All of them are new: clear old data once, not once per user
-        _move_user_data "$_names" || true
-        _ADD_KEEPS_OLD_DATA=true
-    fi
+    # Old data of these names is cleared once, not once per user
+    local added=0 failed=0 label _names="" _ADD_KEEPS_OLD_DATA=true
     for label in "${labels[@]}"; do
         if secret_add "$label" "" "true"; then
             added=$((added + 1))
+            _names+="${label}|"$'\n'
         else
             failed=$((failed + 1))
         fi
     done
+    [ -z "$_names" ] || _move_user_data "$_names" || true
 
     # Single hot-reload after all additions
     if [ "$no_restart" != "true" ] && [ "${added:-0}" -gt 0 ]; then
@@ -3889,9 +4126,12 @@ secret_reenable() {
 _reset_users_traffic() {
     local _ut="${STATS_DIR}/user_traffic" _snap="${STATS_DIR}/user_traffic_snapshot"
     local _qa="${STATS_DIR}/.quota_alerts_sent" _pending="${STATS_DIR}/.traffic_reset_pending"
-    local _metrics _base _f _tmp _names
+    local _metrics _base _f _text _names
+    local -a _files=()
     [ "$#" -gt 0 ] || return 0
     mkdir -p "$STATS_DIR" 2>/dev/null
+    # What the extra instances counted so far belongs to the time before the reset
+    _flush_instance_traffic
     if ! _metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_metrics" ]; then
         log_error "Cannot reset traffic: live metrics are unavailable."
         return 1
@@ -3914,15 +4154,20 @@ _reset_users_traffic() {
         /^telemt_user_octets_from_client_total\{/ { i[user($0)] += $NF }
         /^telemt_user_octets_to_client_total\{/ { o[user($0)] += $NF }
         END { for (k = 1; k <= n; k++) printf "%s|%.0f|%.0f\n", order[k], i[order[k]], o[order[k]] }')
-    for _f in "$_ut" "$_qa" "$_snap"; do
-        [ -f "$_f" ] || continue
-        _tmp=$(_mktemp "$STATS_DIR") || continue
-        awk -F'|' 'NR == FNR { mine[$1] = 1; next } !($1 in mine)' - "$_f" > "$_tmp" <<< "$_names" &&
-            mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+    _names=$(printf '%s|\n' "$@")
+    _text=$(cat "$_pending" 2>/dev/null || true)
+    _files=("$_pending" "${_text}${_text:+$'\n'}$(printf '%s\n' "$_base" | sed 's/^/user|/')"$'\n')
+    for _f in "$_ut" "$_qa"; do
+        [ -f "$_f" ] && _text=$(_rename_rows "$_names" < "$_f") || continue
+        _files+=("$_f" "${_text}${_text:+$'\n'}")
     done
-    printf '%s\n' "$_base" >> "$_snap"
-    printf '%s\n' "$_base" | sed 's/^/user|/' >> "$_pending"
-    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    _text=$(_rename_rows "$_names" 2>/dev/null < "$_snap" || true)
+    _files+=("$_snap" "${_text}${_text:+$'\n'}${_base}"$'\n')
+    if ! _replace_files_checked "${_files[@]}"; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     exec 9>&-
 }
 
@@ -3957,6 +4202,7 @@ secret_reset_traffic() {
     local _pending="${STATS_DIR}/.traffic_reset_pending"
     mkdir -p "${STATS_DIR}" 2>/dev/null
 
+    _flush_instance_traffic
     # A reset needs a live baseline. Without it the engine's lifetime
     # Prometheus counters would appear as newly consumed traffic immediately.
     local _reset_metrics
@@ -3975,10 +4221,9 @@ secret_reset_traffic() {
         return 1
     fi
 
-    : > "$_ut" 2>/dev/null || true
-    : > "$_qa" 2>/dev/null || true
-    # Update snapshot with current live Prometheus values so delta becomes 0 right now
-    echo "$_reset_metrics" | awk '
+    # The snapshot gets the live values, so what the engine counted so far is over
+    local _live _marks
+    _live=$(echo "$_reset_metrics" | awk '
         function get_user(s,   p,q) {
             p = index(s, "user=\"")
             if (!p) return ""
@@ -3993,9 +4238,14 @@ secret_reset_traffic() {
                 printf "%s|%.0f|%.0f\n", u, in_oct[u], out_oct[u]
             }
         }
-    ' > "$_snap" 2>/dev/null || : > "$_snap"
-    printf 'users-all\n' >> "$_pending"
-    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    ')
+    _marks=$(cat "$_pending" 2>/dev/null || true)
+    if ! _replace_files_checked "$_pending" "${_marks}${_marks:+$'\n'}users-all"$'\n' \
+        "$_ut" "" "$_qa" "" "$_snap" "${_live}${_live:+$'\n'}"; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     log_success "Traffic counters reset for all users"
     audit_log "secret reset-traffic all"
 
@@ -4086,6 +4336,7 @@ secret_rename() {
     done
 
     SECRETS_LABELS[$idx]="$new_label"
+    _RENAMED_FROM["$new_label"]="$old_label"
     # Usage, reset day, tags and pool membership move with the user
     flush_traffic_to_disk 2>/dev/null || true
     save_secrets || return 1
@@ -4128,8 +4379,8 @@ secret_clone() {
     SECRETS_NOTES+=("${SECRETS_NOTES[$idx]:-}")
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
-    _move_user_data "${new_label}|" || true
     save_secrets || return 1
+    _move_user_data "${new_label}|" || true
     audit_log "secret clone ${src_label} → ${new_label}"
     reload_proxy_config || return 1
 
@@ -4290,8 +4541,17 @@ secret_import() {
     ' "$file" 2>/dev/null)
 
     if [ "${added:-0}" -gt 0 ]; then
-        _move_user_data "$_names" || true
         save_secrets || return 1
+        # Somebody else added these at the same moment: theirs were kept, with their data
+        local -a _clash=()
+        read -ra _clash <<< "$_SAVE_CLASH"
+        for label in "${_clash[@]}"; do
+            _names=$'\n'"$_names"
+            _names="${_names/$'\n'"${label}|"$'\n'/$'\n'}"
+            _names="${_names#$'\n'}"
+            added=$((added - 1)) skipped=$((skipped + 1))
+        done
+        _move_user_data "$_names" || true
         reload_proxy_config || return 1
     fi
     [ "$invalid" -eq 0 ] || log_warn "${invalid} row(s) could not be read and were not imported (see above)"
@@ -4302,7 +4562,7 @@ secret_import() {
 # Show live active connections per user
 show_connections() {
     local m
-    if ! m=$(_fetch_metrics 2>/dev/null); then
+    if ! m=$(_fetch_all_metrics 2>/dev/null); then
         log_error "Metrics endpoint unavailable — is the proxy running?"
         return 1
     fi
@@ -4442,7 +4702,7 @@ secret_extend() {
 # Compact per-user stats
 secret_stats() {
     local m
-    m=$(_fetch_metrics 2>/dev/null) || true
+    m=$(_fetch_all_metrics 2>/dev/null) || true
 
     # Parse live metrics in one awk pass
     local parsed=""
@@ -4955,7 +5215,11 @@ secret_archive() {
 
     local archived_row="${SECRETS_LABELS[$idx]}|${SECRETS_KEYS[$idx]}|${SECRETS_CREATED[$idx]}|${SECRETS_ENABLED[$idx]}|${SECRETS_MAX_CONNS[$idx]:-0}|${SECRETS_MAX_IPS[$idx]:-0}|${SECRETS_QUOTA[$idx]:-0}|${SECRETS_EXPIRES[$idx]:-0}|${SECRETS_NOTES[$idx]:-}|${SECRETS_AD_TAGS[$idx]:-}"
 
-    # Remove from active arrays first and persist so WEB conflicts leave archive clean
+    # First into the archive: with a full disk the user must not be gone from both files
+    local archive_file="${INSTALL_DIR}/secrets_archive.conf" removed
+    _change_file "$archive_file" _put_row "" "$archived_row" || return 1
+
+    # Remove from the active arrays and save. A WEB conflict leaves the archive clean.
     local -a _new=() _nk=() _nc=() _ne=() _nmc=() _nmi=() _nq=() _nex=() _nn=() _nat=()
     local j
     for j in "${!SECRETS_LABELS[@]}"; do
@@ -4969,12 +5233,18 @@ secret_archive() {
     SECRETS_ENABLED=("${_ne[@]}"); SECRETS_MAX_CONNS=("${_nmc[@]}"); SECRETS_MAX_IPS=("${_nmi[@]}")
     SECRETS_QUOTA=("${_nq[@]}"); SECRETS_EXPIRES=("${_nex[@]}"); SECRETS_NOTES=("${_nn[@]}")
     SECRETS_AD_TAGS=("${_nat[@]}")
-    save_secrets || return 1
+    if ! save_secrets; then
+        _change_file "$archive_file" _swap_line "$archived_row" || true
+        return 1
+    fi
+    # What counts is the row on the disk: another command can have changed or removed it
+    removed="${_REMOVED_ROWS[$label]:-}"
+    if [ "${removed:+${label}|}${removed}" != "$archived_row" ]; then
+        _change_file "$archive_file" _swap_line "$archived_row" "${removed:+${label}|}${removed}" ||
+            log_warn "The archive has the state of '${label}' before the last change by another command"
+    fi
+    [ -n "$removed" ] || { log_error "Another command removed '${label}' in the meantime. It was not archived."; return 1; }
     audit_log "secret archive ${label}"
-
-    local archive_file="${INSTALL_DIR}/secrets_archive.conf"
-    echo "$archived_row" >> "$archive_file"
-    chmod 600 "$archive_file"
     reload_proxy_config || return 1
     log_success "Secret '${label}' archived (restore with: mtproxymax secret unarchive ${label})"
 }
@@ -4989,7 +5259,7 @@ secret_unarchive() {
     [ -f "$archive_file" ] || { log_error "No archived secrets"; return 1; }
 
     # The same name can be archived more than once; the latest comes back first
-    local line; line=$(awk -F'|' -v l="$label" '$1 == l {row = $0} END {print row}' "$archive_file" 2>/dev/null || true)
+    local line; line=$(awk -F'|' -v l="$label" '($1 "") == (l "") {row = $0} END {print row}' "$archive_file" 2>/dev/null || true)
     [ -z "$line" ] && { log_error "Secret '${label}' not found in archive"; return 1; }
 
     # Check not already active
@@ -5017,13 +5287,10 @@ secret_unarchive() {
     audit_log "secret unarchive ${label}"
 
     # Remove from archive only after save_secrets succeeds
-    local tmp; tmp=$(_mktemp) || return 1
     local more
-    awk -F'|' -v l="$label" 'NR == FNR {if ($1 == l) last = FNR; next} FNR != last' "$archive_file" "$archive_file" > "$tmp" ||
-        { rm -f "$tmp"; log_error "Restored '${label}', but could not remove it from the archive"; return 1; }
-    more=$(awk -F'|' -v l="$label" '$1 == l {n++} END {print n + 0}' "$tmp")
-    mv "$tmp" "$archive_file"
-    chmod 600 "$archive_file" 2>/dev/null || true
+    _change_file "$archive_file" _swap_line "$line" ||
+        { log_error "Restored '${label}', but could not remove it from the archive"; return 1; }
+    more=$(awk -F'|' -v l="$label" '($1 "") == (l "") {n++} END {print n + 0}' "$archive_file")
 
     reload_proxy_config || return 1
     log_success "Secret '${label}' restored from archive"
@@ -5052,7 +5319,7 @@ secret_archive_list() {
 secret_top() {
     local field="${1:-traffic}" count="${2:-5}"
     [[ "$count" =~ ^[1-9][0-9]*$ ]] || count=5
-    local m; m=$(_fetch_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
+    local m; m=$(_fetch_all_metrics 2>/dev/null) || { log_error "Metrics unavailable"; return 1; }
 
     local parsed
     parsed=$(echo "$m" | awk '
@@ -5214,12 +5481,17 @@ secret_rename_prefix() {
             _moves+="${label}|${new_label}"$'\n'
             log_info "Renaming '${label}' -> '${new_label}'"
             SECRETS_LABELS[$i]="$new_label"
+            _RENAMED_FROM["$new_label"]="$label"
             count=$((count + 1))
         fi
     done
     if [ "$count" -gt 0 ]; then
         flush_traffic_to_disk 2>/dev/null || true
         save_secrets || return 1
+        # Without those that somebody else removed in the meantime
+        _moves=$(printf '%s\n' "${SECRETS_LABELS[@]}" "" "${_moves%$'\n'}" | awk -F'|' '
+            !body { if ($0 == "") body = 1; else have[$0] = 1; next } $2 in have')
+        count=$(printf '%s' "$_moves" | grep -c . || true)
         _move_user_data "$_moves" || true
         audit_log "secret rename-prefix ${old_p} → ${new_p} (${count} secrets)"
         reload_proxy_config || return 1
@@ -5377,8 +5649,7 @@ _TAGS_FILE="${INSTALL_DIR}/secrets_tags.conf"
 
 secret_get_tags() {
     local label="$1"
-    [ -f "$_TAGS_FILE" ] || return 0
-    awk -F'|' -v u="$label" '$1==u{print $2; exit}' "$_TAGS_FILE"
+    _get_row "$_TAGS_FILE" "$label" | cut -d'|' -f2
 }
 
 secret_set_tags() {
@@ -5386,13 +5657,7 @@ secret_set_tags() {
     [ -z "$label" ] && { log_error "Usage: secret_set_tags <label> <tags>"; return 1; }
     [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Invalid secret label"; return 1; }
     tags="${tags//$'\r'/}"; tags="${tags//$'\n'/}"; tags="${tags//|/}"
-    mkdir -p "$INSTALL_DIR"
-    touch "$_TAGS_FILE"; chmod 600 "$_TAGS_FILE"
-    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
-    awk -F'|' -v l="$label" '$1 != l' "$_TAGS_FILE" > "$tmp" 2>/dev/null || true
-    [ -n "$tags" ] && echo "${label}|${tags}" >> "$tmp"
-    mv "$tmp" "$_TAGS_FILE"
-    chmod 600 "$_TAGS_FILE"
+    _change_file "$_TAGS_FILE" _put_row "$label" "${tags:+${label}|${tags}}"
 }
 
 secret_tag() {
@@ -5411,7 +5676,7 @@ secret_tag() {
     local _clean; _clean=$(echo "$new_tags" | tr '[:upper:]' '[:lower:]' | tr -s ' ' ',' | sed 's/[^a-z0-9_,-]//g;s/,,*/,/g;s/^,//;s/,$//')
     [ -z "$_clean" ] && { log_error "No valid tags after sanitization"; return 1; }
 
-    secret_set_tags "$label" "$_clean"
+    secret_set_tags "$label" "$_clean" || return 1
     log_success "Tags for '${label}': ${_clean}"
 }
 
@@ -5420,7 +5685,7 @@ secret_untag() {
     [ -z "$label" ] && { log_error "Usage: mtproxymax secret untag <label>"; return 1; }
     [ "$(_get_secret_idx "$label")" != "-1" ] || [ -n "$(secret_get_tags "$label")" ] ||
         { log_error "Secret '${label}' not found"; return 1; }
-    secret_set_tags "$label" ""
+    secret_set_tags "$label" "" || return 1
     log_success "Tags cleared for '${label}'"
 }
 
@@ -5741,6 +6006,9 @@ _write_managed_list() {
 
 # Did file $2 not exist when the save in folder $1 was made?
 _absent_when_saved() {
+    # The reasons why users are off belong to the user list. An older save has none; those
+    # of today would turn users on again that were off by hand at that time.
+    [ "$2" != secrets_disabled.conf ] || [ -e "$1/$2" ] || [ ! -f "$1/secrets.conf" ] || return 0
     [ ! -e "$1/$2" ] && [[ "$_KEPT_RECORDS" != *" $2 "* ]] &&
         grep -Fxc -- "$2" "$1/MANAGED_FILES" >/dev/null 2>&1
 }
@@ -6443,8 +6711,7 @@ _QUOTA_RESET_LOG="${INSTALL_DIR}/relay_stats/.quota_reset_log"
 
 secret_get_quota_reset_day() {
     local label="$1"
-    [ -f "$_QUOTA_RESET_FILE" ] || return 0
-    awk -F'|' -v u="$label" '$1==u{print $2; exit}' "$_QUOTA_RESET_FILE"
+    _get_row "$_QUOTA_RESET_FILE" "$label" | cut -d'|' -f2
 }
 
 secret_set_quota_reset_day() {
@@ -6459,18 +6726,12 @@ secret_set_quota_reset_day() {
     done
     $exists || { log_error "Secret '${label}' not found"; return 1; }
 
-    mkdir -p "$INSTALL_DIR"
-    touch "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
-    local tmp; tmp=$(_mktemp) || return 1
-    grep -v "^${label}|" "$_QUOTA_RESET_FILE" > "$tmp" 2>/dev/null || true
-
     if [ "$day" = "off" ] || [ "$day" = "clear" ] || [ -z "$day" ]; then
-        mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
+        _change_file "$_QUOTA_RESET_FILE" _put_row "$label" || return 1
         log_success "Quota reset disabled for '${label}'"
         audit_log "secret quota-reset ${label} off"
     elif [[ "$day" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$day))" -ge 1 ] && [ "$((10#$day))" -le 31 ]; then
         day=$((10#$day))
-        echo "${label}|${day}" >> "$tmp"
         # When the day is today or over, this month counts as done: the user must not
         # get a second quota now
         local year month last first=""
@@ -6481,12 +6742,11 @@ secret_set_quota_reset_day() {
             if [ "$month" = 12 ]; then year=$((year + 1)) month=01; else month=$(printf '%02d' "$((10#$month + 1))"); fi
             last=$(_last_day_of_month "$year" "$((10#$month))")
         fi
-        _mark_quota_reset "$first" "$label" || { rm -f "$tmp"; log_error "Could not write ${_QUOTA_RESET_LOG}"; return 1; }
-        mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
+        _mark_quota_reset "$first" "$label" || return 1
+        _change_file "$_QUOTA_RESET_FILE" _put_row "$label" "${label}|${day}" || return 1
         log_success "Quota for '${label}' will reset on day ${day} of each month (first time: ${year}-${month}-$(printf '%02d' "$((day < last ? day : last))"))"
         audit_log "secret quota-reset ${label} day ${day}"
     else
-        rm -f "$tmp"
         log_error "Day must be 1-31, 'off', or 'clear'"
         return 1
     fi
@@ -6530,16 +6790,16 @@ secret_check_quota_resets() {
 
 # Remember month $1 (YYYY-MM, or empty to forget) as the last reset of the users after it
 _mark_quota_reset() {
-    local month="$1" names tmp; shift
-    names=$(printf '%s\n' "$@")
-    mkdir -p "$(dirname "$_QUOTA_RESET_LOG")"
-    touch "$_QUOTA_RESET_LOG"
-    tmp=$(_mktemp "$(dirname "$_QUOTA_RESET_LOG")") || return 1
-    awk -F'|' -v m="$month" '
-        NR == FNR { mine[$1] = 1; if (m != "") print $1 "|" m; next }
-        !($1 in mine)
-    ' - "$_QUOTA_RESET_LOG" > "$tmp" <<< "$names" && mv "$tmp" "$_QUOTA_RESET_LOG" || { rm -f "$tmp"; return 1; }
-    chmod 600 "$_QUOTA_RESET_LOG"
+    _change_file "$_QUOTA_RESET_LOG" _mark_rows "$@"
+}
+
+# For _change_file: take out the rows of the names after $1 and, with a value $1, put
+# "name|value" there
+_mark_rows() {
+    local value="$1"; shift
+    { printf '%s\n' "$@"; echo; cat; } | awk -F'|' -v v="$value" '
+        !body { if ($0 == "") { body = 1; next } mine[$1] = 1; if (v != "") print $1 "|" v; next }
+        !($1 in mine)'
 }
 
 # ── Auto-rotate policy ──
@@ -6576,11 +6836,7 @@ secret_check_auto_rotate() {
         local age=$((now - last))
         if [ "$age" -ge "$threshold" ]; then
             if secret_rotate "$label" &>/dev/null; then
-                # Update log
-                local tmp; tmp=$(_mktemp) || continue
-                grep -v "^${label}|" "$_AUTO_ROTATE_LOG" > "$tmp" 2>/dev/null || true
-                echo "${label}|${now}" >> "$tmp"
-                mv "$tmp" "$_AUTO_ROTATE_LOG"; chmod 600 "$_AUTO_ROTATE_LOG"
+                _change_file "$_AUTO_ROTATE_LOG" _put_row "$label" "${label}|${now}" || true
                 log_info "Auto-rotated '${label}' (age: $((age / 86400))d)"
             fi
         fi
@@ -6637,13 +6893,7 @@ template_save() {
     fi
     notes="${notes//|/}"; notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"
 
-    mkdir -p "$INSTALL_DIR"
-    touch "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
-    local text; text=$(awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" 2>/dev/null || true)
-    _replace_file_checked "$_TEMPLATES_FILE" "${text}${text:+$'\n'}${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}"$'\n' || {
-        log_error "Could not write ${_TEMPLATES_FILE}. Nothing was changed."
-        return 1
-    }
+    _change_file "$_TEMPLATES_FILE" _put_row "$name" "${name}|${conns}|${ips}|${quota_bytes}|${expires}|${notes}" || return 1
     log_success "Template '${name}' saved: conns=${conns} ips=${ips} quota=${quota} expires=${expires:-never}"
 }
 
@@ -6673,11 +6923,8 @@ template_delete() {
     [ -z "$name" ] && { log_error "Usage: mtproxymax template delete <name>"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid template name"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
-    awk -F'|' -v n="$name" '$1 == n {found = 1} END {exit !found}' "$_TEMPLATES_FILE" || { log_error "Template '${name}' not found"; return 1; }
-
-    local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
-    awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
-    mv "$tmp" "$_TEMPLATES_FILE"; chmod 600 "$_TEMPLATES_FILE"
+    [ -n "$(_get_row "$_TEMPLATES_FILE" "$name")" ] || { log_error "Template '${name}' not found"; return 1; }
+    _change_file "$_TEMPLATES_FILE" _put_row "$name" || return 1
     log_success "Template '${name}' deleted"
 }
 
@@ -6685,7 +6932,7 @@ template_delete() {
 _load_template() {
     local name="$1" line _tn
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
-    line=$(awk -F'|' -v n="$name" '$1 == n {print; exit}' "$_TEMPLATES_FILE" 2>/dev/null || true)
+    line=$(_get_row "$_TEMPLATES_FILE" "$name")
     [ -n "$line" ] || { log_error "Template '${name}' not found"; return 1; }
     IFS='|' read -r _tn _TPL_CONNS _TPL_IPS _TPL_QUOTA _TPL_EXPIRES _TPL_NOTES <<< "$line"
     if [[ "$_TPL_EXPIRES" =~ ^[0-9]+$ ]] && _valid_uint_limit "$_TPL_EXPIRES" 36500 && [ "$_VALID_VALUE" != 0 ]; then
@@ -8791,7 +9038,7 @@ run_snapshot() {
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
     local -a _managed=(settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf
-        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf)
+        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf secrets_disabled.conf)
     mkdir -p "$snap_dir" 2>/dev/null && chmod 700 "$snap_dir" 2>/dev/null || true
     
     case "$action" in
@@ -9320,6 +9567,7 @@ run_traffic_reset_global() {
     cur_in=${cur_in:-0}; cur_out=${cur_out:-0}
     
     log_info "Resetting cumulative counters..."
+    _flush_instance_traffic
     exec 9>"${_stats_dir}/.traffic.lock"
     if ! _lock_fd 9; then
         log_error "Could not acquire traffic lock. Daemon may be busy."
@@ -9327,20 +9575,16 @@ run_traffic_reset_global() {
         return 1
     fi
     
-    local _tmp
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
-    echo "0|0" > "$_tmp"
-    chmod 600 "$_tmp"
-    mv "$_tmp" "${_stats_dir}/cumulative_traffic"
-
-    _tmp=$(_mktemp "$_stats_dir") || { exec 9>&-; return 1; }
-    echo "${cur_in}|${cur_out}" > "$_tmp"
-    chmod 600 "$_tmp"
-    mv "$_tmp" "${_stats_dir}/global_traffic_snapshot"
-
-    printf 'global|%s|%s\n' "$cur_in" "$cur_out" >> "${_stats_dir}/.traffic_reset_pending"
-    chmod 600 "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true
-    
+    local _marks
+    _marks=$(cat "${_stats_dir}/.traffic_reset_pending" 2>/dev/null || true)
+    if ! _replace_files_checked \
+        "${_stats_dir}/.traffic_reset_pending" "${_marks}${_marks:+$'\n'}global|${cur_in}|${cur_out}"$'\n' \
+        "${_stats_dir}/cumulative_traffic" $'0|0\n' \
+        "${_stats_dir}/global_traffic_snapshot" "${cur_in}|${cur_out}"$'\n'; then
+        exec 9>&-
+        log_error "Could not write the traffic counters (is the disk full?). Nothing was reset."
+        return 1
+    fi
     exec 9>&-
     
     audit_log "Global traffic reset to 0 (baseline: ${cur_in}|${cur_out})"
@@ -9409,12 +9653,45 @@ run_guest() {
     log_success "Burner link '${guest_label}' created successfully!"
 }
 
-# Replace the row of pool $1 with $2 (empty: delete it)
-_pool_write() {
-    local file="${INSTALL_DIR}/pools.conf" text
-    text=$(awk -v p="$1" -F'|' '$1 != p && $1 != ""' "$file" 2>/dev/null || true)
-    [ -z "$2" ] || text+="${text:+$'\n'}${2}"
-    _replace_file_checked "$file" "${text}${text:+$'\n'}" || { log_error "Could not write ${file}. Nothing was changed."; return 1; }
+# For _change_file: change pool $2. $1 is create (or a new limit $3 and notes $4), add or
+# remove (the members $3, separated by commas) or delete. Returns 3 when there is no such
+# pool, 4 when one of $3 is not a member.
+_edit_pool() {
+    ACT="$1" POOL="$2" ARG="${3:-}" NOTES="${4:-}" awk -F'|' '
+        BEGIN { OFS = "|"; act = ENVIRON["ACT"]; arg = ENVIRON["ARG"]; notes = ENVIRON["NOTES"] }
+        $0 == "" { next }
+        ($1 "") != (ENVIRON["POOL"] "") { print; next }
+        { found = 1 }
+        act == "delete" { next }
+        act == "create" { $2 = arg; if (notes != "") $4 = notes }
+        act == "add" || act == "remove" {
+            n = split(arg, a, ","); s = "," $3 ","; if (s == ",,") s = ","
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "") continue
+                p = index(s, "," a[i] ",")
+                if (act == "add") { if (!p) s = s a[i] "," }
+                else if (p) s = substr(s, 1, p) substr(s, p + length(a[i]) + 2)
+                else missing = 1
+            }
+            sub(/^,/, "", s); sub(/,$/, "", s); $3 = s
+        }
+        { print }
+        END {
+            if (!found && act == "create") print ENVIRON["POOL"], arg, "", notes
+            else if (!found) exit 3
+            if (missing) exit 4
+        }'
+}
+
+# Usage: _change_pool <create|add|remove|delete> <pool> [...], as in _edit_pool
+_change_pool() {
+    local _rc=0
+    _change_file "${INSTALL_DIR}/pools.conf" _edit_pool "$@" || _rc=$?
+    case "$_rc" in
+        3) log_error "Pool '${2}' not found." ;;
+        4) log_error "Not all of '${3}' are members of pool '${2}' now. Nothing was changed." ;;
+    esac
+    [ "$_rc" -eq 0 ]
 }
 
 # A pool that has room again lets its members back in now, not at the next check
@@ -9479,8 +9756,9 @@ run_pool() {
             fi
             # An existing pool keeps its members and gets the new limit
             local _pn="" _pl="" _pm="" _pno="" _verb="created"
-            if IFS='|' read -r _pn _pl _pm _pno < <(awk -v p="$p_name" -F'|' '$1 == p {print; exit}' "$pool_file"); then _verb="updated"; fi
-            _pool_write "$p_name" "${p_name}|${p_limit}|${_pm}|${p_notes:-$_pno}" || return 1
+            [ -z "$(_get_row "$pool_file" "$p_name")" ] || _verb="updated"
+            _change_pool create "$p_name" "$p_limit" "$p_notes" || return 1
+            IFS='|' read -r _pn _pl _pm _pno <<< "$(_get_row "$pool_file" "$p_name")"
             log_success "Shared quota pool '${p_name}' ${_verb} (Limit: $([ "$p_limit" = 0 ] && echo "none" || format_bytes "$p_limit")${_pm:+, members: ${_pm}})."
             [ -z "$_pm" ] || _pools_changed
             ;;
@@ -9488,22 +9766,17 @@ run_pool() {
             check_root
             local p_name="$2" new_mems="$3"
             [ -z "$p_name" ] || [ -z "$new_mems" ] && { log_error "Usage: mtproxymax pool add <pool_name> <label1,label2>"; return 1; }
-            if ! awk -v p="$p_name" -F'|' '$1 == p {found=1} END {exit !found}' "$pool_file" 2>/dev/null; then
-                log_error "Pool '${p_name}' not found."
-                return 1
-            fi
-            local line; line=$(awk -v p="$p_name" -F'|' '$1 == p {print $0; exit}' "$pool_file")
-            IFS='|' read -r _pn _pl _pm _pno <<< "$line"
-            local upd_mems="${_pm}"
+            [ -n "$(_get_row "$pool_file" "$p_name")" ] || { log_error "Pool '${p_name}' not found."; return 1; }
+            local upd_mems=""
             IFS=',' read -ra nm_arr <<< "$new_mems"
             load_secrets
             for nm in "${nm_arr[@]}"; do
                 nm="${nm//[[:space:]]/}"
                 [ -n "$nm" ] || continue
                 [ "$(_get_secret_idx "$nm")" != "-1" ] || { log_error "User '${nm}' not found. Nothing was changed."; return 1; }
-                [[ ",${upd_mems}," == *",${nm},"* ]] || upd_mems="${upd_mems:+$upd_mems,}$nm"
+                upd_mems="${upd_mems:+$upd_mems,}$nm"
             done
-            _pool_write "$p_name" "${_pn}|${_pl}|${upd_mems}|${_pno}" || return 1
+            _change_pool add "$p_name" "$upd_mems" || return 1
             log_success "Attached members '${new_mems}' to pool '${p_name}'."
             _pools_changed
             ;;
@@ -9511,9 +9784,9 @@ run_pool() {
             check_root
             local p_name="$2" members="${3:-}"
             [ -z "$p_name" ] && { log_error "Usage: mtproxymax pool remove <pool_name> <label1,label2> | pool delete <pool_name>"; return 1; }
-            local _pn _pl _pm _pno
-            IFS='|' read -r _pn _pl _pm _pno < <(awk -v p="$p_name" -F'|' '$1 == p {print; exit}' "$pool_file") ||
-                { log_error "Pool '${p_name}' not found."; return 1; }
+            local _pn="" _pl _pm _pno
+            IFS='|' read -r _pn _pl _pm _pno <<< "$(_get_row "$pool_file" "$p_name")"
+            [ -n "$_pn" ] || { log_error "Pool '${p_name}' not found."; return 1; }
             if [ -n "$members" ]; then
                 if [ "${action,,}" = delete ]; then
                     log_error "To take members out, use: mtproxymax pool remove ${p_name} ${members}. To delete the pool: mtproxymax pool delete ${p_name}"
@@ -9525,11 +9798,10 @@ run_pool() {
                     [[ "$left" == *",${m},"* ]] || { log_error "'${m}' is not a member of pool '${p_name}'. Nothing was changed."; return 1; }
                     left="${left/,${m},/,}"
                 done
-                left="${left#,}"; left="${left%,}"
-                _pool_write "$p_name" "${_pn}|${_pl}|${left}|${_pno}" || return 1
+                _change_pool remove "$p_name" "$members" || return 1
                 log_success "Removed '${members}' from pool '${p_name}'."
             else
-                _pool_write "$p_name" "" || return 1
+                _change_pool delete "$p_name" || return 1
                 log_success "Pool '${p_name}' deleted."
             fi
             [ -z "$_pm" ] || _pools_changed
@@ -10014,7 +10286,7 @@ failover_check() {
             _good="${_good:-$_n}"
             continue
         fi
-        _f=$({ cat "$_file" 2>/dev/null || true; } | awk -F'|' -v n="$_n" '$1 == n && NF == 2 { f = $2 } END { print f + 1 }')
+        _f=$({ cat "$_file" 2>/dev/null || true; } | awk -F'|' -v n="$_n" '($1 "") == (n "") && NF == 2 { f = $2 } END { print f + 1 }')
         _text+="${_n}|${_f}"$'\n'
         [ "$_f" -lt 3 ] || _dead+="${_n} "
     done
@@ -12841,6 +13113,7 @@ _stop_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
     load_instances 2>/dev/null
     local i
+    _flush_instance_traffic
     for i in "${!INSTANCE_PORTS[@]}"; do
         docker update --restart=no "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
         docker stop --timeout 10 "mtproxymax-${INSTANCE_PORTS[$i]}" &>/dev/null || true
@@ -12912,6 +13185,10 @@ _launch_instance_container() {
         --log-opt max-file=3
         -v "${CONFIG_DIR}:/etc/telemt:ro"
     )
+    if _instance_container_running "$_cname"; then _flush_instance_traffic; fi
+    # With this file, everything that a new container counts is new traffic
+    [ -e "${STATS_DIR}/instance_traffic_snapshot" ] ||
+        { mkdir -p "$STATS_DIR" && : > "${STATS_DIR}/instance_traffic_snapshot"; } 2>/dev/null || true
     docker rm -f "$_cname" &>/dev/null || true
     _out=$(docker run -d "${_args[@]}" "$(get_docker_image)" "/etc/telemt/config-${_port}.toml" 2>&1) && return 0
     docker rm -f "$_cname" &>/dev/null || true
@@ -14073,7 +14350,7 @@ voucher_create() {
     fi
     local created_at; created_at=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     local i code p1 p2
-    echo -e "  ${BOLD}${CYAN}Generating ${count} Voucher(s) (${quota_str}, ${days} days)...${NC}\n"
+    local rows="" lines=""
     for ((i=1; i<=count; i++)); do
         # Do not use `tr | head` here: with the script-wide `pipefail`, tr gets
         # SIGPIPE and the fallback text is appended to otherwise valid output.
@@ -14086,10 +14363,19 @@ voucher_create() {
             return 1
         }
         code="MTP-${p1}-${p2}"
-        echo "${code}|${quota_raw}|${days}|${conns}|${ips}|${tier}|ACTIVE|${created_at}|-|-" >> "$VOUCHERS_FILE"
-        echo -e "  ${GREEN}✓${NC} Voucher #${i}: ${BOLD}${BRIGHT_GREEN}${code}${NC} (Tier: ${tier}, Quota: ${quota_str}, Valid: ${days}d)"
+        rows+="${code}|${quota_raw}|${days}|${conns}|${ips}|${tier}|ACTIVE|${created_at}|-|-"$'\n'
+        lines+="  ${GREEN}✓${NC} Voucher #${i}: ${BOLD}${BRIGHT_GREEN}${code}${NC} (Tier: ${tier}, Quota: ${quota_str}, Valid: ${days}d)\n"
     done
+    # A code is shown only when it is stored
+    local text; text=$(cat "$VOUCHERS_FILE" 2>/dev/null) || text=""
+    if [ -s "$VOUCHERS_FILE" ] && [ -z "$text" ] || ! _replace_file_checked "$VOUCHERS_FILE" "${text}${text:+$'\n'}${rows}"; then
+        exec 8>&-
+        log_error "Could not write ${VOUCHERS_FILE} (is the disk full?). No voucher was created."
+        return 1
+    fi
     exec 8>&-
+    echo -e "  ${BOLD}${CYAN}Generating ${count} Voucher(s) (${quota_str}, ${days} days)...${NC}\n"
+    printf '%b' "$lines"
     audit_log "voucher create: ${count} (${quota_str}, ${days} days, tier ${tier})"
     echo ""
 }
@@ -14126,13 +14412,13 @@ voucher_revoke() {
         log_error "Voucher database is busy; try again"
         return 1
     fi
-    if ! awk -F'|' -v c="$target" '$1==c {found=1; exit} END{exit (found?0:1)}' "$VOUCHERS_FILE" 2>/dev/null; then
+    local row status owner text
+    row=$(_get_row "$VOUCHERS_FILE" "$target" | cut -d'|' -f7,9)
+    if [ -z "$row" ]; then
         exec 8>&-
         log_error "Voucher '${target}' not found"
         return 1
     fi
-    local row status owner
-    row=$(awk -F'|' -v c="$target" '$1==c {print $7 "|" $9; exit}' "$VOUCHERS_FILE")
     IFS='|' read -r status owner <<< "$row"
     if [ "$status" != "ACTIVE" ]; then
         exec 8>&-
@@ -14143,9 +14429,9 @@ voucher_revoke() {
         fi
         return 1
     fi
-    if ! awk -F'|' -v c="$target" 'BEGIN{OFS="|"} $1==c && $7=="ACTIVE"{$7="REVOKED"} {print}' "$VOUCHERS_FILE" > "${VOUCHERS_FILE}.tmp" ||
-        ! chmod 600 "${VOUCHERS_FILE}.tmp" || ! mv "${VOUCHERS_FILE}.tmp" "$VOUCHERS_FILE"; then
-        rm -f "${VOUCHERS_FILE}.tmp"
+    # Not from awk into the file: the awk of busybox does not report a full disk
+    if ! text=$(awk -F'|' -v c="$target" 'BEGIN{OFS="|"} ($1 "")==(c "") && $7=="ACTIVE"{$7="REVOKED"} {print}' "$VOUCHERS_FILE") ||
+        ! _replace_file_checked "$VOUCHERS_FILE" "$text"$'\n'; then
         exec 8>&-
         log_error "Could not write ${VOUCHERS_FILE}"
         return 1
@@ -14227,7 +14513,7 @@ voucher_redeem() {
         return 1
     fi
 
-    local line; line=$(awk -F'|' -v c="$target" '$1==c {print; exit}' "$VOUCHERS_FILE" 2>/dev/null)
+    local line; line=$(_get_row "$VOUCHERS_FILE" "$target")
     if [ -z "$line" ]; then
         exec 8>&-
         log_error "Voucher '${target}' does not exist."
@@ -14252,18 +14538,16 @@ voucher_redeem() {
         # argument list. Let the same account repair that interrupted redemption
         # when its secret was never created; never transfer it to another label.
         if [ "$status" = "REDEEMED" ] && { [ -z "$redeemed_by" ] || [ "$redeemed_by" = "-" ]; } &&
-           awk -F'|' -v l="$label" -v n="Voucher ${target}" '$1==l && $9==n {found=1} END {exit !found}' "$SECRETS_FILE" 2>/dev/null; then
+           awk -F'|' -v l="$label" -v n="Voucher ${target}" '($1 "")==(l "") && $9==n {found=1} END {exit !found}' "$SECRETS_FILE" 2>/dev/null; then
             # Repair vouchers affected by the old dynamic-scope bug. Claiming is
             # safe only when this exact account carries this voucher in its note.
-            local repair_tmp
-            repair_tmp=$(_mktemp "$INSTALL_DIR") || { exec 8>&-; return 1; }
-            if awk -F'|' -v c="$target" -v u="$label" -v t="$(date -u '+%Y-%m-%d %H:%M:%S UTC')" '
+            local repaired
+            if repaired=$(awk -F'|' -v c="$target" -v u="$label" -v t="$(date -u '+%Y-%m-%d %H:%M:%S UTC')" '
                 BEGIN { OFS="|"; changed=0 }
                 $1==c && $7=="REDEEMED" && ($9=="" || $9=="-") { $9=u; $10=t; changed++ }
                 { print }
                 END { if (changed != 1) exit 1 }
-            ' "$VOUCHERS_FILE" > "$repair_tmp" && mv "$repair_tmp" "$VOUCHERS_FILE"; then
-                chmod 600 "$VOUCHERS_FILE" 2>/dev/null || true
+            ' "$VOUCHERS_FILE") && _replace_file_checked "$VOUCHERS_FILE" "$repaired"$'\n'; then
                 exec 8>&-
                 log_success "Recovered voucher owner '${label}' for '${target}'"
                 return 0
@@ -14324,20 +14608,18 @@ voucher_redeem() {
         local result_msg="Redeemed voucher '${target}' — created secret '${label}'"
     fi
 
-    local voucher_tmp
-    voucher_tmp=$(_mktemp "$INSTALL_DIR") || { exec 8>&-; return 1; }
-    if ! awk -F'|' -v c="$target" -v u="$label" -v t="$now_iso" -v recovery="$recovery" '
+    local vouchers
+    if ! vouchers=$(awk -F'|' -v c="$target" -v u="$label" -v t="$now_iso" -v recovery="$recovery" '
         BEGIN { OFS="|"; changed=0 }
         $1==c && $7=="ACTIVE" { $7="REDEEMED"; $9=u; $10=t; changed++ }
         $1==c && recovery=="true" && $7=="REDEEMED" && $9==u { $10=t; changed++ }
         { print }
         END { if (changed != 1) exit 1 }
-    ' "$VOUCHERS_FILE" > "$voucher_tmp" || ! mv "$voucher_tmp" "$VOUCHERS_FILE"; then
+    ' "$VOUCHERS_FILE") || ! _replace_file_checked "$VOUCHERS_FILE" "$vouchers"$'\n'; then
         exec 8>&-
         log_error "Account was updated, but voucher status could not be saved; contact the administrator"
         return 1
     fi
-    chmod 600 "$VOUCHERS_FILE" 2>/dev/null || true
     exec 8>&-
     log_success "$result_msg"
 }
@@ -14345,6 +14627,15 @@ voucher_redeem() {
 # ── Section 13d: Role-Based Access Control (RBAC) ───────────
 load_admins() {
     [ -f "$ADMINS_FILE" ] || touch "$ADMINS_FILE" 2>/dev/null || true
+}
+
+# For _change_file: give Telegram id $1 the role $2 and the name $3 ("Admin" keeps the old)
+_edit_admin() {
+    ID="$1" ROLE="$2" LABEL="$3" awk -F'|' -v day="$(date -u '+%Y-%m-%d')" '
+        BEGIN { OFS = "|"; l = ENVIRON["LABEL"] }
+        ($1 "") == (ENVIRON["ID"] "") { $2 = ENVIRON["ROLE"]; if (l != "" && l != "Admin") $3 = l; found = 1 }
+        { print }
+        END { if (!found) print ENVIRON["ID"], ENVIRON["ROLE"], l, day }'
 }
 
 admin_add() {
@@ -14357,11 +14648,7 @@ admin_add() {
     esac
     label="${label//[|$'\n\r']/ }"
     load_admins
-    if grep -q "^${tg_id}|" "$ADMINS_FILE" 2>/dev/null; then
-        awk -F'|' -v i="$tg_id" -v r="$role" -v l="$label" 'BEGIN{OFS="|"} $1==i{$2=r; if(l!="" && l!="Admin") $3=l} {print}' "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
-    else
-        echo "${tg_id}|${role}|${label}|$(date -u '+%Y-%m-%d')" >> "$ADMINS_FILE"
-    fi
+    _change_file "$ADMINS_FILE" _edit_admin "$tg_id" "$role" "$label" || return 1
     log_success "Admin ${tg_id} registered as '${role}' (${label})"
     # Keep the new admin's Telegram command menu in step with their role.
     telegram_sync_commands &>/dev/null || true
@@ -14379,11 +14666,11 @@ admin_remove() {
     local tg_id="$1"
     [ -z "$tg_id" ] && { log_error "Usage: admin remove <telegram_id>"; return 1; }
     load_admins
-    if [ ! -f "$ADMINS_FILE" ] || ! awk -F'|' -v i="$tg_id" '$1==i {f=1; exit} END{exit (f?0:1)}' "$ADMINS_FILE" 2>/dev/null; then
+    if [ -z "$(_get_row "$ADMINS_FILE" "$tg_id")" ]; then
         log_error "Admin ${tg_id} not found"
         return 1
     fi
-    awk -F'|' -v i="$tg_id" '$1!=i {print}' "$ADMINS_FILE" > "${ADMINS_FILE}.tmp" && mv "${ADMINS_FILE}.tmp" "$ADMINS_FILE"
+    _change_file "$ADMINS_FILE" _put_row "$tg_id" || return 1
     log_success "Admin ${tg_id} removed"
     # Drop the revoked admin's menu so it stops offering admin commands.
     telegram_clear_commands "$tg_id" &>/dev/null || true
@@ -17114,6 +17401,9 @@ VERSION="${VERSION}"
 TELEGRAM_HDR
     # Free traffic hours must mean the same here and in the manager
     declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
+    # So must the traffic of the extra instances, and a write must work completely or not at all
+    declare -f _write_file_checked _replace_files_checked _instance_metrics \
+        _read_instance_traffic _instance_snapshot_text >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -17650,7 +17940,7 @@ is_running() {
 get_stats() {
     local m=$(curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null)
     [ -z "$m" ] && echo "0 0 0" && return
-    echo "$m" | awk '
+    { echo "$m"; _instance_metrics; } | awk '
         /^telemt_user_octets_from_client_total\{/ {i+=$NF}
         /^telemt_user_octets_to_client_total\{/   {o+=$NF}
         /^telemt_user_connections_current\{/ {c+=$NF}
@@ -17699,6 +17989,9 @@ _cum_out=0
 declare -A _prev_user_in _prev_user_out _cum_user_in _cum_user_out
 # Everything seen since this service started, free hours included (for connection.log)
 declare -A _seen_user_in _seen_user_out
+# See _read_instance_traffic. _XS_UNSAVED: the copy in memory is newer than the file.
+declare -A _XS_START=() _XS_IN=() _XS_OUT=() _XD_IN=() _XD_OUT=() _XC=()
+_XS_TEXT="" _XS_CHANGED=false _XS_UNSAVED=false _XD_TOTAL_IN=0 _XD_TOTAL_OUT=0
 
 apply_pending_traffic_resets() {
     local _pending="${INSTALL_DIR}/relay_stats/.traffic_reset_pending"
@@ -17750,6 +18043,7 @@ apply_pending_traffic_resets() {
 load_traffic() {
     # A user that was renamed or removed must not come back from memory
     _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
+    _XS_UNSAVED=false
     if [ -f "$TRAFFIC_FILE" ]; then
         IFS='|' read -r _cum_in _cum_out < "$TRAFFIC_FILE"
     fi
@@ -17827,31 +18121,29 @@ _lock_fd() {
     done
 }
 
+# Returns 1, with the old files and the counters in memory untouched, when the disk is full
 _save_traffic_locked() {
-    local _tdir="${INSTALL_DIR}/relay_stats"
-    local _tmp
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
-    echo "${_cum_in}|${_cum_out}" > "$_tmp"
-    mv "$_tmp" "$TRAFFIC_FILE" 2>/dev/null || { rm -f "$_tmp"; return 1; }
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
+    local _tdir="${INSTALL_DIR}/relay_stats" _ul _users="" _snaps=""
+    local -a _files=()
     for _ul in "${!_cum_user_in[@]}"; do
-        echo "${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}" >> "$_tmp"
+        _users+="${_ul}|${_cum_user_in[$_ul]}|${_cum_user_out[$_ul]}"$'\n'
     done
-    mv "$_tmp" "$USER_TRAFFIC_FILE" 2>/dev/null || rm -f "$_tmp"
     # Save raw Prometheus snapshot so secret list can compute deltas
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
     for _ul in "${!_prev_user_in[@]}"; do
-        echo "${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}" >> "$_tmp"
+        _snaps+="${_ul}|${_prev_user_in[$_ul]:-0}|${_prev_user_out[$_ul]:-0}"$'\n'
     done
-    mv "$_tmp" "${_tdir}/user_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    # Save global Prometheus snapshot
-    _tmp=$(mktemp "${_tdir}/.traffic.XXXXXX" 2>/dev/null) || return 1
-    chmod 600 "$_tmp"
-    echo "${_prev_total_in}|${_prev_total_out}" > "$_tmp"
-    mv "$_tmp" "${_tdir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
+    _files=("$TRAFFIC_FILE" "${_cum_in}|${_cum_out}"$'\n' "$USER_TRAFFIC_FILE" "$_users"
+        "${_tdir}/user_traffic_snapshot" "$_snaps"
+        "${_tdir}/global_traffic_snapshot" "${_prev_total_in}|${_prev_total_out}"$'\n')
+    if [ "$_XS_UNSAVED" = true ]; then
+        _instance_snapshot_text
+        _files+=("${_tdir}/instance_traffic_snapshot" "$_XS_TEXT")
+    fi
+    if ! _replace_files_checked "${_files[@]}"; then
+        echo "mtproxymax: could not write the traffic counters (is the disk full?), trying again later" >&2
+        return 1
+    fi
+    _XS_UNSAVED=false
 }
 
 save_traffic() {
@@ -17868,7 +18160,7 @@ save_traffic() {
         return 1
     fi
     apply_pending_traffic_resets
-    _save_traffic_locked || { exec 9>&-; return; }
+    _save_traffic_locked || { exec 9>&-; return 1; }
     exec 9>&-  # Release lock
 }
 
@@ -17938,7 +18230,12 @@ update_traffic() {
         /^telemt_uptime_seconds /             { u=$NF }
         END { printf "%.0f %.0f", c+0, u+0 }')
     read -r _conns _up <<< "$_extra"
+    _read_instance_traffic || true
+    [ "$_XS_CHANGED" = false ] || _XS_UNSAVED=true
+    _cum_in=$((_cum_in + _XD_TOTAL_IN)) _cum_out=$((_cum_out + _XD_TOTAL_OUT))
+    _bucket_in=$((_bucket_in + _XD_TOTAL_IN)) _bucket_out=$((_bucket_out + _XD_TOTAL_OUT))
     _bucket_conns="${_conns:-0}"
+    for _pu in "${!_XC[@]}"; do _bucket_conns=$((_bucket_conns + ${_XC["$_pu"]})); done
     if [ "${_prev_uptime:-0}" -gt 0 ] 2>/dev/null && [ "${_up:-0}" -gt 0 ] 2>/dev/null && \
        [ "${_up:-0}" -lt "${_prev_uptime:-0}" ] 2>/dev/null; then
         _bucket_marker="R"
@@ -17959,9 +18256,11 @@ update_traffic() {
     fi
     _tg_refresh_web_users
     local transport first_web_sample free=false
+    local -A _known=()
     ! _in_free_window || free=true
     while IFS='|' read -r label transport; do
         [ -n "$label" ] || continue
+        _known["$label"]=1
         first_web_sample=false
         # Somebody who is off counts as long as the engine still knows the traffic
         [ "$transport" != off ] || [ -n "${_parsed_ui[$label]+present}" ] || continue
@@ -18001,6 +18300,19 @@ update_traffic() {
             [ -z "$label" ] || printf '%s|web\n' "$label"
         done <<< "$_web_users_cache"
     )
+    # The extra instances
+    for label in "${!_XD_IN[@]}"; do
+        [ -n "${_known[$label]:-}" ] || continue
+        du="${_XD_IN["$label"]}" dou="${_XD_OUT["$label"]}"
+        if [ "$free" = false ]; then
+            _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
+            _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
+        fi
+        _seen_user_in["$label"]=$(( ${_seen_user_in["$label"]:-0} + du ))
+        _seen_user_out["$label"]=$(( ${_seen_user_out["$label"]:-0} + dou ))
+        _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
+        _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
+    done
 
     _save_traffic_locked || true
     exec 9>&-
@@ -18570,7 +18882,7 @@ _process_cmd() {
             if [ -n "$_sec_metrics" ]; then
                 while IFS='|' read -r _pu _pc; do
                     [ -n "$_pu" ] && _parsed_uc["$_pu"]=${_pc:-0}
-                done < <(echo "$_sec_metrics" | awk '
+                done < <({ echo "$_sec_metrics"; _instance_metrics; } | awk '
                     function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
                     /^telemt_user_connections_current\{/ { u=lbl($0,"user"); if(u) uc[u]+=$NF }
                     END { for(u in uc) printf "%s|%d\n",u,uc[u]+0 }
@@ -21200,8 +21512,11 @@ history_prune() {
         tmp=$(mktemp "$HISTORY_DIR/.prune.XXXXXX" 2>/dev/null)
         if [ -n "$tmp" ]; then
             chmod 600 "$tmp" 2>/dev/null
-            awk -F'|' -v c="$cutoff" '$1 + 0 >= c' "$f" > "$tmp" 2>/dev/null
-            mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+            # awk counts what it wrote: with a full disk the file is shorter than that
+            [ "$(LC_ALL=C awk -F'|' -v c="$cutoff" -v out="$tmp" '
+                    $1 + 0 >= c { print > out; n += length($0) + 1 } END { printf "%d", n }' "$f" 2>/dev/null)" = \
+                "$(($(wc -c < "$tmp")))" ] &&
+                mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
         fi
         exec 8>&-
     done
@@ -23500,6 +23815,7 @@ instance_add() {
     apply_firewall_rules geoblock_reapply_all || true
     apply_firewall_rules maintenance_reapply || true
     log_success "Instance started on port ${port} (container: ${cname}, metrics: ${mport})"
+    log_info "Traffic on this port counts towards quotas and pools. Connection and IP limits apply to each port separately."
 }
 
 instance_remove() {
@@ -23513,6 +23829,7 @@ instance_remove() {
 
     # Stop and remove container
     local cname="mtproxymax-${port}"
+    _flush_instance_traffic
     docker stop "$cname" &>/dev/null || true
     docker rm -f "$cname" &>/dev/null || true
 
@@ -23799,7 +24116,7 @@ show_cli_help() {
     echo -e "    ${GREEN}migrate export${NC} [file]   Export all state to a tarball"
     echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball (backs up first)"
     echo -e "    ${GREEN}changelog${NC}               Show release notes since installed version"
-    echo -e "    ${GREEN}instance${NC} [list|add <port> [label]|remove <port>]  Extra ports with the same users"
+    echo -e "    ${GREEN}instance${NC} [list|add <port> [label]|remove <port>]  Extra ports with the same users; their traffic counts towards quotas"
     echo -e "    ${GREEN}backup${NC}                  Create a backup"
     echo -e "    ${GREEN}backup restore-encrypted${NC} <file>  Restore an encrypted backup"
     echo -e "    ${GREEN}backups${NC}                 List backups"
@@ -24248,7 +24565,11 @@ show_status() {
 _wants_help() {
     local _a
     for _a in "${@:2}"; do
-        case "$_a" in -h|--help) return 0 ;; esac
+        case "$_a" in -h|--help) ;; *) continue ;; esac
+        # Up to v1.5-LTS "secret add --help" made a user with that name. It can be removed
+        # or renamed only when the word is a name here.
+        [ "$1" = secret ] && [ "$#" -gt 2 ] && [ "$2" != "$_a" ] &&
+            grep -c -- "^${_a}|" "$SECRETS_FILE" >/dev/null 2>&1 || return 0
     done
     [ "$#" -eq 2 ] && [ "$2" = help ] || return 1
     case "$1" in notify|broadcast|traffic) return 1 ;; esac
