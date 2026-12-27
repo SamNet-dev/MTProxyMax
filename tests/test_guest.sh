@@ -53,21 +53,13 @@ CAPTURED_EXPIRY=""
 CAPTURED_NOTE=""
 RELOADS=0
 
+# One save for the user and its limits: a failure in between used to leave an unlimited
+# user behind.
 secret_add() {
     CAPTURED_LABEL="$1"
-    return 0
-}
-
-secret_set_limits() {
-    CAPTURED_LABEL="$1"
-    CAPTURED_QUOTA="$4"
-    CAPTURED_EXPIRY="$5"
-    return 0
-}
-
-secret_edit_note() {
-    CAPTURED_LABEL="$1"
-    CAPTURED_NOTE="$2"
+    CAPTURED_QUOTA="$6"
+    CAPTURED_EXPIRY="$7"
+    CAPTURED_NOTE="$8"
     return 0
 }
 
