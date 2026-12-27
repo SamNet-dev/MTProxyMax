@@ -17,7 +17,7 @@
     <a href="#-web-ui--self-service-portal">Web UI &amp; Portal</a> &bull;
     <a href="#-telemt-web-proxy">Telemt WEB</a> &bull;
     <a href="#-features">Features</a> &bull;
-    <a href="#-telegram-bot-28-commands">Telegram Bot</a> &bull;
+    <a href="#-telegram-bot-29-commands">Telegram Bot</a> &bull;
     <a href="#-comparison">Comparison</a> &bull;
     <a href="#-cli-reference">CLI Reference</a> &bull;
     <a href="#-changelog">Changelog</a> &bull;
@@ -72,7 +72,7 @@ Most MTProxy tools give you a proxy and a link. That's it. MTProxyMax gives you 
 - 🔐 **Multi-user secrets** with individual bandwidth quotas, device limits, and expiry dates
 - 🏷️ **Tags & templates** — group users by category, onboard in seconds with reusable limit sets
 - 📅 **Monthly quota reset** — subscription-style automatic traffic resets per user
-- 🤖 **Telegram bot** with 28 commands — manage users, view health digests, and trigger lockdowns from chat
+- 🤖 **Telegram bot** with 29 commands — manage users, view health digests, and trigger lockdowns from chat
 - 🗂️ **Replication** — sync config to slave servers automatically via rsync+SSH
 - 📦 **Server migration** — tarball-based export/import with one command
 - 💾 **Encrypted backups** — AES-256 backups with autoclean policy
@@ -1154,7 +1154,7 @@ source /etc/bash_completion.d/mtproxymax
 
 ---
 
-## 🤖 Telegram Bot (28 Commands)
+## 🤖 Telegram Bot (29 Commands)
 
 Full proxy management from your phone. Setup takes 60 seconds:
 
@@ -1170,7 +1170,7 @@ The bot registers its commands with Telegram, so tapping the **`/` menu button**
 the chat lists everything you are allowed to run — no need to memorise them. The
 menu is scoped to your role: everyone sees the public self-service commands, admins
 see the Admin Control Plane, resellers see the public commands and `/mp_voucher`, and superadmins additionally see `/mp_remove`,
-`/mp_restart`, `/mp_update` and `/mp_lockdown`. The list is re-synced whenever the
+`/mp_restart`, `/mp_update`, `/mp_lockdown` and `/mp_reach`. The list is re-synced whenever the
 bot service starts; to refresh it by hand use:
 
 ```bash
@@ -1178,7 +1178,7 @@ mtproxymax telegram sync-commands
 ```
 
 <details>
-<summary><b>📱 View All 28 Telegram Bot Commands &amp; Automatic Alerts</b></summary>
+<summary><b>📱 View All 29 Telegram Bot Commands &amp; Automatic Alerts</b></summary>
 
 **Public self-service** — every user, including ones with no admin role:
 
@@ -1208,7 +1208,6 @@ mtproxymax telegram sync-commands
 | `/mp_traffic` | Per-user traffic breakdown |
 | `/mp_upstreams` | List proxy chains |
 | `/mp_health` | Run diagnostics |
-| `/mp_reach [countries]` | Can people in Iran and Russia open the port? Asks check-host.net |
 | `/mp_digest` | View live executive health, posture, and traffic digest box |
 | `/mp_broadcast <msg>` | Message every known bot user |
 | `/mp_fleet` | Global federation fleet dashboard |
@@ -1224,6 +1223,7 @@ mtproxymax telegram sync-commands
 | `/mp_restart` | Restart proxy |
 | `/mp_update` | Check for updates; a button installs them after a confirmation |
 | `/mp_lockdown [on\|off]` | Toggle emergency panic lockdown defensive posture |
+| `/mp_reach [countries]` | Can people in Iran and Russia, or in other countries, open the port? Asks check-host.net |
 
 #### Inline menu buttons
 
@@ -1342,7 +1342,7 @@ button. An unanswered prompt expires after five minutes.
 | **Multi-User Secrets** | ✅ (unlimited) | ❌ (1 secret) | Multi-secret | Usually 1 |
 | **Per-User Limits** | ✅ (conns, IPs, quota, expiry) | ❌ | ❌ | ❌ |
 | **Per-User Traffic Stats** | ✅ (Prometheus) | ❌ | ❌ | ❌ |
-| **Telegram Bot** | ✅ (28 commands) | ❌ | ❌ | ❌ |
+| **Telegram Bot** | ✅ (29 commands) | ❌ | ❌ | ❌ |
 | **Interactive TUI** | ✅ | ❌ | ❌ | ❌ |
 | **Proxy Chaining** | ✅ (SOCKS5/4, weighted) | ✅ (SOCKS5) | ❌ | ❌ |
 | **Master-Slave Replication** | ✅ (rsync+SSH, systemd) | ❌ | ❌ | ❌ |
@@ -1931,6 +1931,7 @@ mtproxymax update --check               # Only report whether there is an update
 | `/opt/mtproxymax/webhooks.conf` | Multi-channel webhook endpoint URLs |
 | `/opt/mtproxymax/failover.conf` | Upstream failover on/off |
 | `/opt/mtproxymax/eco_mode.conf` | Lightweight memory conservation mode status |
+| `/opt/mtproxymax/bot_languages.conf` | Languages of the bot's customers (chat ID, chosen, language of the app) |
 | `/opt/mtproxymax/relay_stats/daily_traffic` | Traffic per day of the last 90 days (`daily_traffic_now`: today) |
 | `/opt/mtproxymax/backups/` | Automatic backups (auto-cleaned via `BACKUP_RETENTION_DAYS`) |
 
