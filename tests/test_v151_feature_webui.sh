@@ -121,6 +121,7 @@ try:
     check("the policy allows its script", True, base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() in csp)
     check("and no other one", (1, True, False), (page.count("<script"), "default-src 'none'" in csp, "unsafe-eval" in csp))
     check("no code in the attributes, which the policy would block", [], re.findall(r"<[^>]*\son[a-z]+\s*=", page))
+    check("it names the restore command for both kinds of files", (True, True), ("mtproxymax restore &lt;file&gt;" in page, "mtproxymax backup restore-encrypted &lt;file&gt;" in page))
     check("nothing comes from outside", [], [u for u in re.findall(r"(?:src|href)=[\"'](?!#)[^\"']+", page)])
 
     for path in ("/api/live", "/api/traffic", "/api/vouchers", "/api/backups", "/api/backup?name=mtproxymax-v1-20260105-000000.tar.gz"):
@@ -184,4 +185,12 @@ print("\nRan %d checks, %d failed" % (total, failed))
 sys.exit(failed > 0)
 PY
 echo "Web UI: traffic, vouchers, backups"
+echo secret > "$TEST_ROOT/mtproxymax-v1.tar.gz.enc"
+answer=$(restore_backup "$TEST_ROOT/mtproxymax-v1.tar.gz.enc" < /dev/null 2>&1)
+if [[ "$answer" == *"backup restore-encrypted $TEST_ROOT/mtproxymax-v1.tar.gz.enc"* ]]; then
+    echo "  PASS  restore names the command for an encrypted file"
+else
+    echo "  FAIL  restore names the command for an encrypted file"
+    exit 1
+fi
 env -u http_proxy -u https_proxy python3 -I "$TEST_ROOT/test.py" "$TEST_ROOT" "$token" "$INSTALL_DIR/webui_server.py"

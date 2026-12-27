@@ -197,7 +197,7 @@ mtproxymax webui stop               # Stop the Admin Web UI service
   - Searchable unified user roster covering both **MTProto** secrets and **Telemt WEB** users
   - One-click **Add User**, **Copy Link**, **Enable/Disable**, **Rotate Secret**, and **Remove**
   - **Vouchers:** list and filter, create up to 50 at once, copy, and revoke unused codes. A replication slave refuses changes here too.
-  - **Backups:** list, create and download. The files hold all keys and are not encrypted, and the browser stores them on your computer. Restoring is only possible on the server: `mtproxymax restore <file>`.
+  - **Backups:** list, create and download. The files hold all keys, and only `.tar.gz.enc` files are encrypted. The browser stores a download on your computer. Restoring is only possible on the server: `mtproxymax restore <file>`, or `mtproxymax backup restore-encrypted <file>` for a `.tar.gz.enc` file.
   - Live Telemt WEB listener status, recent `audit.log` viewer, and instant **Export HTML / Export CSV** reports
 - **Optional reverse proxy:** If exposing over HTTPS, terminate TLS in NGINX/Caddy with IP allowlisting while keeping `mtproxymax webui` bound to `127.0.0.1:8440`.
 

@@ -17613,7 +17613,7 @@ summary { cursor: pointer; color: var(--dim); font-size: 0.82rem; }
   <section id="tab-backups" class="hidden">
     <div class="card">
       <div class="toolbar"><strong>Backups on this server</strong><button class="primary" id="backupBtn">Create backup</button></div>
-      <p class="dim" style="margin:0 0 12px 0;">A <code>.tar.gz</code> backup is not encrypted. It holds all user keys and the Telegram bot token, so keep downloads in a safe place. To restore one, use the server: <code>mtproxymax restore &lt;file&gt;</code></p>
+      <p class="dim" style="margin:0 0 12px 0;">A <code>.tar.gz</code> backup is not encrypted. It holds all user keys and the Telegram bot token, so keep downloads in a safe place. To restore one, use the server: <code>mtproxymax restore &lt;file&gt;</code>, or for a <code>.tar.gz.enc</code> file <code>mtproxymax backup restore-encrypted &lt;file&gt;</code></p>
       <div class="scroll">
         <table class="stack">
           <thead><tr><th>File</th><th>Made</th><th class="num">Size</th><th>Actions</th></tr></thead>
@@ -26856,6 +26856,10 @@ restore_backup() {
     [ "${2:-}" != "--force" ] || _force=true
     [ -z "$backup_file" ] && { log_error "Usage: mtproxymax restore <backup_file> [--force]"; return 1; }
     [ ! -f "$backup_file" ] && { log_error "File not found: ${backup_file}"; return 1; }
+    if [[ "$backup_file" == *.enc ]]; then
+        log_error "This backup is encrypted. Use: mtproxymax backup restore-encrypted ${backup_file}"
+        return 1
+    fi
 
     # Validate backup paths and required metadata
     if tar tzf "$backup_file" 2>/dev/null | grep -Ec '(^|/)\.\.(/|$)|^/' >/dev/null; then
