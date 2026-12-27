@@ -13924,11 +13924,21 @@ apply_host_state() {
 # download in here. While it runs, the regular check leaves the instances alone. With
 # --no-lock, for steps that do not stop the proxy, others can start and stop it meanwhile.
 _uninterrupted() {
-    local _traps _rc=0 _own_docker=false _lock="" _with_lock=true
-    if [ "$1" = --no-lock ]; then _with_lock=false; shift; fi
-    if [ "${_IN_UNINTERRUPTED:-false}" = true ]; then "$@"; return; fi
+    local _traps _rc=0 _own_docker=false _lock=""
+    if [ "$1" = --no-lock ]; then
+        shift
+    elif [ "${_START_LOCK_HELD:-false}" != true ]; then
+        # The regular check holds the lock for a moment. Another start or stop takes longer:
+        # go on without it then.
+        local _START_LOCK_HELD=true
+        if _take_file_lock "${INSTALL_DIR}/.start.lock" 2; then _lock="$_LOCK_FD"; fi
+    fi
+    if [ "${_IN_UNINTERRUPTED:-false}" = true ]; then
+        "$@" || _rc=$?
+        _release_file_lock "$_lock"
+        return "$_rc"
+    fi
     local _IN_UNINTERRUPTED=true
-    if [ "$_with_lock" = true ] && _take_file_lock "${INSTALL_DIR}/.start.lock" 0; then _lock="$_LOCK_FD"; fi
     _traps=$(trap -p HUP INT PIPE)
     trap '' HUP INT PIPE
     # Other programs keep ignoring the signals, but the docker client listens to Ctrl-C
@@ -14137,7 +14147,7 @@ _launch_instance_container() {
 # A restart by somebody else takes the engine away for a moment. Wait until it is over.
 _wait_for_other_restart() {
     # This command holds the lock itself
-    [ "${_IN_UNINTERRUPTED:-false}" != true ] || return 0
+    [ "${_START_LOCK_HELD:-false}" != true ] || return 0
     if _take_file_lock "${INSTALL_DIR}/.start.lock" 60; then _release_file_lock "$_LOCK_FD"; fi
 }
 
