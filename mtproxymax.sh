@@ -1731,6 +1731,7 @@ domain_to_hex() {
 }
 
 # Build the full FakeTLS secret for sharing (ee + raw_secret + domain_hex)
+_HEX="" _HEX_OF=""
 build_faketls_secret() {
     local raw_secret="$1" domain="${2:-$PROXY_DOMAIN}"
     domain="${domain%%,*}"
@@ -1738,9 +1739,9 @@ build_faketls_secret() {
     if [ "${MASKING_ENABLED:-true}" = "false" ]; then
         echo "dd${raw_secret}"
     else
-        local domain_hex
-        domain_hex=$(domain_to_hex "$domain")
-        echo "ee${raw_secret}${domain_hex}"
+        # Kept for the next call: the domain is the same for every user of a list
+        [ "$domain" = "$_HEX_OF" ] || { _HEX=$(domain_to_hex "$domain"); _HEX_OF="$domain"; }
+        echo "ee${raw_secret}${_HEX}"
     fi
 }
 
@@ -4247,6 +4248,8 @@ secret_generate_links() {
             echo "<style>body{font-family:monospace;background:#1a1a2e;color:#e0e0e0;padding:20px}a{color:#4fc3f7}.user{margin:20px 0;padding:15px;border:1px solid #333;border-radius:8px}img{margin:10px 0}</style></head><body>"
             echo "<h1>MTProxyMax Proxy Links</h1><p>Generated: $(date -u '+%Y-%m-%d %H:%M UTC')</p>"
             local i
+            _find_qr_renderer
+            build_faketls_secret "" >/dev/null
             for i in "${!SECRETS_LABELS[@]}"; do
                 [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
                 local label="${SECRETS_LABELS[$i]}"
@@ -4273,6 +4276,8 @@ secret_generate_links() {
             echo "# MTProxyMax Proxy Links — $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
             local i
+            _find_qr_renderer
+            build_faketls_secret "" >/dev/null
             for i in "${!SECRETS_LABELS[@]}"; do
                 [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
                 local label="${SECRETS_LABELS[$i]}"
@@ -7945,6 +7950,8 @@ body { font-family: sans-serif; background: #f1f5f9; padding: 20px; }
 <div class="grid">
 EOF
 
+    _find_qr_renderer
+    build_faketls_secret "" >/dev/null
     for ((i=0; i<count; i++)); do
         local label="${SECRETS_LABELS[$i]}"
         local sec; sec=$(build_faketls_secret "${SECRETS_KEYS[$i]}")
@@ -11552,14 +11559,25 @@ secret_qr() {
 # Duplicated from the bot daemon on purpose: the daemon is generated as a
 # self-contained script and never sources this one, which is the same reason
 # format_bytes and friends appear in both.
+# Which QR renderer does this server have? Sets _QR_WITH to qrencode, python or none.
+# Call it once before a loop: starting python for every user takes minutes.
+_QR_WITH=""
+_find_qr_renderer() {
+    [ -z "$_QR_WITH" ] || return 0
+    if command -v qrencode &>/dev/null; then _QR_WITH=qrencode
+    elif command -v python3 &>/dev/null && python3 -c 'import qrcode' &>/dev/null; then _QR_WITH=python
+    else _QR_WITH=none; fi
+}
+
 _qr_png() {
     local data="$1" out="$2"
     [ -n "$data" ] && [ -n "$out" ] || return 1
+    _find_qr_renderer
+    [ "$_QR_WITH" != none ] || return 1
     if command -v qrencode &>/dev/null; then
         qrencode -o "$out" -s 6 -m 2 "$data" 2>/dev/null && [ -s "$out" ] && return 0
     fi
-    if command -v python3 &>/dev/null && python3 -c '' &>/dev/null 2>&1 && \
-       python3 -c 'import qrcode' &>/dev/null; then
+    if command -v python3 &>/dev/null && { [ "$_QR_WITH" = python ] || python3 -c 'import qrcode' &>/dev/null; }; then
         python3 - "$data" "$out" <<'PYQ' 2>/dev/null && [ -s "$out" ] && return 0
 import sys
 import qrcode
@@ -11580,6 +11598,8 @@ PYQ
 _qr_data_uri() {
     local data="$1" png b64
     command -v base64 &>/dev/null || return 0
+    _find_qr_renderer
+    [ "$_QR_WITH" != none ] || return 0
     png=$(mktemp "${TMPDIR:-/tmp}/mtpx-qr.XXXXXX") || return 0
     if _qr_png "$data" "$png"; then
         # busybox base64 has no -w, GNU's wraps at 76 columns by default.
