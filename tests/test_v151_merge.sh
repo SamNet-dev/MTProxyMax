@@ -87,5 +87,22 @@ BOT="$INSTALL_DIR/mtproxymax-telegram.sh"
 check "the service has the functions for free hours" 1 "$(grep -c '^_in_free_window ()' "$BOT")"
 check "the traffic log starts at 0 like the counters it uses" 0 "$(grep -c '_prev_log_in\[.*_cum_user_in' "$BOT")"
 
+# The bot measures with the uptime, which is small after a boot. "Now" must still mean now.
+late=""
+for _v in $(sed -n 's/.*_last_enforcement=\(-\{0,1\}[0-9]*\)$/\1/p' "$BOT"); do [ $((30 - _v)) -ge 300 ] || late+="$_v "; done
+check "after an update from the bot the regular check runs at once, also right after a boot" "" "$late"
+
+# ── Commands that start or stop the proxy wait for each other ─
+_uninterrupted eval 'command sleep 8 >/dev/null 2>&1 & BG=$!'
+_take_file_lock "$INSTALL_DIR/.start.lock" 0; got=$?; [ "$got" -ne 0 ] || _release_file_lock "$_LOCK_FD"
+kill "$BG" 2>/dev/null
+check "a message that is still being sent does not keep the next command waiting" 0 "$got"
+
+# ── A name that somebody wrote into settings.conf by hand ─────
+PROXY_DOMAIN="my_host.example.com, b.example.com"; _normalise_settings
+check "a domain with _ keeps its links" "my_host.example.com, b.example.com" "$PROXY_DOMAIN"
+PROXY_DOMAIN='a.example.com;id'; _normalise_settings
+check "a domain with other characters is not used" cloudflare.com "$PROXY_DOMAIN"
+
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

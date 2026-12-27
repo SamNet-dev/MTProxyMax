@@ -1341,7 +1341,7 @@ _normalise_settings() {
     [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
     # "domain clear" of older versions left it empty. Other characters never got in with a
     # command, only with a file that somebody made by hand.
-    [[ "${PROXY_DOMAIN:-}" =~ ^[A-Za-z0-9.,\ -]+$ ]] || PROXY_DOMAIN="cloudflare.com"
+    [[ "${PROXY_DOMAIN:-}" =~ ^[A-Za-z0-9_.,\ -]+$ ]] || PROXY_DOMAIN="cloudflare.com"
     [[ "${MASKING_ENABLED:-true}" == "false" ]] || MASKING_ENABLED="true"
     [[ -z "${MASKING_RELAY_MAX_BYTES:-}" ]] || [[ "$MASKING_RELAY_MAX_BYTES" =~ ^([1-9][0-9]*|0)$ ]] || MASKING_RELAY_MAX_BYTES=""
     [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
@@ -22041,8 +22041,9 @@ _cb_exec_global() {
             else
                 _CB_TOAST="Update installed"
                 # This process still runs the old code. The sweep replaces it: let the
-                # main loop start one now, after this answer has been sent.
-                _last_enforcement=0
+                # main loop start one now, after this answer has been sent. (A time of
+                # _tg_uptime, which is small on a server that has just started.)
+                _last_enforcement=-1000000000
             fi
             _cb_render_update "*${_CB_TOAST}*" "$out"
             ;;
