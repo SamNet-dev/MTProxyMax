@@ -156,9 +156,9 @@ has "a label keeps its underscore there" "Secret my_user and a_b" "$(sent webhoo
 fresh; tg_send "new key $KEY"; tg_send "https://t.me/proxy?server=1"; wait
 check "a key or link never goes to a webhook" 0 "$(count webhook)"
 echo fail > "$T/mode"; fresh
-tg_send "🔴 again"; check "a failed alert is reported" 1 "$?"
-tg_send "🔴 again"; wait
-check "the webhook gets a repeated alert once" 1 "$(count webhook)"
+tg_send "🔴 again" event; check "a failed alert is reported" 1 "$?"
+tg_send "🔴 again" event; wait
+check "the webhook gets an alert that is tried again once" 1 "$(count webhook)"
 rm -f "$T/mode"
 
 # ── Answers go to who asked ──────────────────────────────────
