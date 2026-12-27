@@ -14,6 +14,13 @@ export LC_NUMERIC=C
 VERSION="1.5-LTS"
 SCRIPT_NAME="mtproxymax"
 INSTALL_DIR="${INSTALL_DIR:-/opt/mtproxymax}"
+BIN_FILE="${BIN_FILE:-/usr/local/bin/mtproxymax}"
+# BIN_FILE is a copy that everybody can read (see _install_command). It hands over to the
+# installed script, so root always runs the current version.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]] && [ "$0" -ef "$BIN_FILE" ] && [ -r "${INSTALL_DIR}/mtproxymax" ] &&
+   ! [ "$BIN_FILE" -ef "${INSTALL_DIR}/mtproxymax" ]; then
+    exec "$BASH" "${INSTALL_DIR}/mtproxymax" "$@"
+fi
 CONFIG_DIR="${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}"
 SETTINGS_FILE="${SETTINGS_FILE:-${INSTALL_DIR}/settings.conf}"
 SECRETS_FILE="${SECRETS_FILE:-${INSTALL_DIR}/secrets.conf}"
@@ -838,7 +845,7 @@ sync_domain_cert_len() {
         echo "$now_s" > "$stamp_file" 2>/dev/null || true
         if [ "$detected" != "${FAKE_CERT_LEN:-2048}" ]; then
             if [ "$quiet" = "false" ]; then
-                log_info "Auto-detected TLS cert length for '${PROXY_DOMAIN}': ${detected} bytes (was ${FAKE_CERT_LEN:-2048})"
+                log_info "Fallback TLS cert length for '${PROXY_DOMAIN}': ${detected} bytes (was ${FAKE_CERT_LEN:-2048})"
             fi
             FAKE_CERT_LEN="$detected"
             # A forced check belongs to a domain change, which saves and restarts itself
@@ -1144,6 +1151,8 @@ _normalise_settings() {
     [[ "$PORTAL_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$PORTAL_PORT" -le 65535 ] || PORTAL_PORT=8080
     [[ "$WEBUI_PORT" =~ ^[1-9][0-9]*$ ]] && [ "$WEBUI_PORT" -le 65535 ] || WEBUI_PORT=8440
     [ -n "${WEBUI_BIND:-}" ] || WEBUI_BIND="127.0.0.1"
+    # "domain clear" of older versions left it empty
+    [ -n "${PROXY_DOMAIN:-}" ] || PROXY_DOMAIN="cloudflare.com"
     [[ "${MASKING_ENABLED:-true}" == "false" ]] || MASKING_ENABLED="true"
     [[ -z "${MASKING_RELAY_MAX_BYTES:-}" ]] || [[ "$MASKING_RELAY_MAX_BYTES" =~ ^([1-9][0-9]*|0)$ ]] || MASKING_RELAY_MAX_BYTES=""
     [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
@@ -1735,6 +1744,8 @@ build_faketls_secret() {
     local raw_secret="$1" domain="${2:-$PROXY_DOMAIN}"
     domain="${domain%%,*}"
     domain="${domain// /}"
+    # The engine config uses the same default
+    domain="${domain:-cloudflare.com}"
     if [ "${MASKING_ENABLED:-true}" = "false" ]; then
         echo "dd${raw_secret}"
     else
@@ -1788,6 +1799,20 @@ generate_telemt_config() {
         rm -f "$tmp"
         exit "$result"
     )
+}
+
+# Who may send a PROXY header, as TOML list items. "none" is an empty list: nobody. An
+# empty setting comes from versions that left the key out, and then the engine trusts
+# everybody. Such a server keeps working; doctor and the settings menu point it out.
+_trusted_cidrs_toml() {
+    local _list="${PROXY_PROTOCOL_TRUSTED_CIDRS//[[:space:]]/}" _c _out=""
+    [ "$_list" != none ] || return 0
+    local -a _items
+    IFS=',' read -ra _items <<< "${_list:-0.0.0.0/0,::/0}"
+    for _c in "${_items[@]}"; do
+        [ -z "$_c" ] || _out+="${_out:+, }\"$(_toml_escape "$_c")\""
+    done
+    printf '%s' "$_out"
 }
 
 # Write the engine config for the loaded settings, users and upstreams to file $1.
@@ -1883,12 +1908,17 @@ show = [$(get_enabled_labels_quoted)]
 # public_host = ""
 # public_port = ${port}
 
+# The engine opens its port only after each of these servers answered or timed out. Its
+# own list holds three that no longer answer, which costs about six more seconds.
+[network]
+stun_servers = ["stun.l.google.com:19302", "stun1.l.google.com:19302", "stun2.l.google.com:19302", "stun3.l.google.com:19302", "stun.nextcloud.com:3478", "stun.1und1.de:3478", "stun.gmx.net:3478", "stun.voip.eutelia.it:3478"]
+
 [server]
 port = ${port}
 listen_addr_ipv4 = "$(_toml_escape "${PROXY_BIND_IPV4:-0.0.0.0}")"
 listen_addr_ipv6 = "$(_toml_escape "${PROXY_BIND_IPV6:-::}")"
 proxy_protocol = ${PROXY_PROTOCOL:-false}
-$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo "proxy_protocol_trusted_cidrs = [$(echo "$(_toml_escape "$PROXY_PROTOCOL_TRUSTED_CIDRS")" | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/[[:space:]]*,[[:space:]]*/", "/g;s/^/"/;s/$/"/' )]")
+$([ "$PROXY_PROTOCOL" = "true" ] && echo "proxy_protocol_trusted_cidrs = [$(_trusted_cidrs_toml)]")
 metrics_listen = "127.0.0.1:${metrics_port}"
 metrics_whitelist = ["127.0.0.1", "::1"]
 $([ -n "${CLIENT_MSS}" ] && echo "client_mss = \"${CLIENT_MSS}\"")
@@ -2004,11 +2034,12 @@ TOML_EOF
         while IFS='|' read -r _tp _tv; do
             [ -z "$_tp" ] && continue
             local _tentry _tsec
+            # Settings of older versions that the engine does not know
             _tentry=$(_tune_lookup "$_tp" 2>/dev/null) || continue
+            _tune_value_ok "$_tp" "$_tv" ||
+                { log_warn "Tuning '${_tp} = ${_tv}' is ignored: the engine does not start with it (${_TUNE_HINT})"; continue; }
             IFS=':' read -r _ _tsec _ <<< "$_tentry"
-            # The engine has no such section and ignores it
-            [ "$_tsec" = "rate_limit" ] && continue
-            [ -n "$_tsec" ] || _tsec="general"
+            [ "$_tp" != conntrack_control ] || { _tsec="server.conntrack_control"; _tp="inline_conntrack_control"; }
             local _tv_out
             if _valid_uint_limit "$_tv" 9223372036854775807; then
                 _tv_out="$_VALID_VALUE"
@@ -2017,6 +2048,7 @@ TOML_EOF
             else
                 _tv_out="\"$(_toml_escape "$_tv")\""
             fi
+            grep -qFx "[${_tsec}]" "$tmp" || printf '\n[%s]\n' "$_tsec" >> "$tmp" || return 1
             awk -v sec="[${_tsec}]" -v p="$_tp" -v v="$_tv_out" '
                 BEGIN { in_sec=0; replaced=0; line_out = p " = " v }
                 {
@@ -2287,13 +2319,15 @@ get_proxy_stats() {
     bytes_in=$(echo "$stats" | awk '/mtproxymax-in/ {print $2; exit}')
     bytes_out=$(echo "$stats" | awk '/mtproxymax-out/ {print $2; exit}')
     local connections=0
+    # Only sockets of our own port. The server's downloads have 443 on the other side.
     if command -v ss &>/dev/null; then
-        connections=$(ss -tn state established 2>/dev/null | grep -c ":${port} " || true)
+        connections=$(ss -tn state established "( sport = :${port} )" 2>/dev/null | awk 'NR > 1' | wc -l || true)
     elif command -v netstat &>/dev/null; then
-        connections=$(netstat -tn 2>/dev/null | grep -cE "[:.]${port}[[:space:]].*ESTABLISHED" || true)
+        connections=$(netstat -tn 2>/dev/null | awk -v p="$port" '$6 == "ESTABLISHED" && $4 ~ ("[:.]" p "$")' | wc -l || true)
     else
         connections=0
     fi
+    connections="${connections//[[:space:]]/}"
     [[ "${connections:-}" =~ ^[0-9]+$ ]] || connections=0
 
     echo "${bytes_in:-0} ${bytes_out:-0} ${connections:-0}"
@@ -2319,8 +2353,12 @@ get_cumulative_proxy_stats() {
     [[ "${snap_in:-0}" =~ ^[0-9]+$ ]] || snap_in=0
     [[ "${snap_out:-0}" =~ ^[0-9]+$ ]] || snap_out=0
 
-    local live_in=0 live_out=0 conns=0
+    local live_in=0 live_out=0 conns=0 have_metrics=true
+    _fetch_metrics >/dev/null || have_metrics=false
     read -r live_in live_out conns <<< "$(get_proxy_stats)"
+    # Without metrics these are firewall counters, which started at another time than the
+    # engine's snapshot: show what is saved, not a mix of the two
+    [ "$have_metrics" = true ] || { live_in="$snap_in"; live_out="$snap_out"; }
 
     local delta_in=$((live_in - snap_in))
     local delta_out=$((live_out - snap_out))
@@ -2653,6 +2691,10 @@ secret_add() {
     fi
     if ! [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]]; then
         log_error "Label must be alphanumeric (a-z, 0-9, _, -)"
+        return 1
+    fi
+    if [[ "$label" == -* ]]; then
+        log_error "A label cannot start with '-': '${label}' looks like an option"
         return 1
     fi
     if [ ${#label} -gt 32 ]; then
@@ -3482,7 +3524,7 @@ secret_rename() {
     [ -z "$old_label" ] || [ -z "$new_label" ] && { log_error "Usage: mtproxymax secret rename <old-label> <new-label>"; return 1; }
 
     # Validate new label
-    [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -)"; return 1; }
+    [[ "$new_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -) and cannot start with '-'"; return 1; }
     [ ${#new_label} -gt 32 ] && { log_error "Label must be 32 characters or less"; return 1; }
 
     # Find old label
@@ -3509,7 +3551,7 @@ secret_clone() {
     [ -z "$src_label" ] || [ -z "$new_label" ] && { log_error "Usage: mtproxymax secret clone <source-label> <new-label>"; return 1; }
 
     # Validate new label
-    [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -)"; return 1; }
+    [[ "$new_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -) and cannot start with '-'"; return 1; }
     [ ${#new_label} -gt 32 ] && { log_error "Label must be 32 characters or less"; return 1; }
 
     # Find source
@@ -4020,11 +4062,17 @@ run_doctor() {
     fi
 
     # Domain reachable
-    local domain="${PROXY_DOMAIN:-cloudflare.com}"
+    local domain="${PROXY_DOMAIN%%,*}"
+    domain="${domain:-cloudflare.com}"
     if curl -s --max-time 5 -o /dev/null "https://${domain}" 2>/dev/null; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Domain ${domain} reachable (TLS cert fetch will work)"
     else
         echo -e "  ${YELLOW}!${NC}  Domain ${domain} unreachable (engine will use fallback cert)"
+        issues=$((issues + 1))
+    fi
+
+    if [ "$PROXY_PROTOCOL" = "true" ] && [ -z "$PROXY_PROTOCOL_TRUSTED_CIDRS" ]; then
+        echo -e "  ${YELLOW}!${NC}  PROXY protocol is accepted from everybody: any client can fake its address. Turn it off and on in the settings menu to set the trusted addresses"
         issues=$((issues + 1))
     fi
 
@@ -4122,6 +4170,7 @@ run_doctor() {
         echo -e "  ${YELLOW}${issues} issue(s) found${NC}"
     fi
     echo ""
+    [ "$issues" -eq 0 ]
 }
 
 # Startup warnings (called after proxy start)
@@ -4642,6 +4691,8 @@ port_check() {
     else
         echo -e "  ${RED}${SYM_CROSS}${NC} Port ${PROXY_PORT} is NOT reachable from outside"
         echo -e "  ${DIM}Check: firewall rules, cloud security groups, ISP blocking${NC}"
+        echo ""
+        return 1
     fi
     echo ""
 }
@@ -4900,6 +4951,7 @@ unban_ip() {
     check_root
     local ip="$1"
     [ -z "$ip" ] && { log_error "Usage: mtproxymax unban <ip|cidr>"; return 1; }
+    grep -qFx -- "$ip" "$BANLIST_FILE" 2>/dev/null || { log_error "'${ip}' is not banned (see: mtproxymax bans)"; return 1; }
 
     local cmd=iptables
     [[ "$ip" =~ : ]] && cmd=ip6tables
@@ -5835,7 +5887,7 @@ secret_list_csv() {
 _TUNE_WHITELIST=(
     "fake_cert_len:censorship:^[0-9]+$"
     "client_handshake:timeouts:^[0-9]+$"
-    "tg_connect:timeouts:^[0-9]+$"
+    "tg_connect:general:^[0-9]+$"
     "client_keepalive:timeouts:^[0-9]+$"
     "client_ack:timeouts:^[0-9]+$"
     "replay_check_len:access:^[0-9]+$"
@@ -5853,13 +5905,6 @@ _TUNE_WHITELIST=(
     "conntrack_control:server:^(true|false)$"
     "mask_relay_timeout_ms:censorship:^[0-9]+$"
     "mask_relay_idle_timeout_ms:censorship:^[0-9]+$"
-    "syn_per_sec:rate_limit:^[0-9]+$"
-    "syn_burst:rate_limit:^[0-9]+$"
-    "syn_tarpit_secs:rate_limit:^[0-9]+$"
-    "cidr_mask_ipv4:rate_limit:^[0-9]+$"
-    "cidr_mask_ipv6:rate_limit:^[0-9]+$"
-    "synlimit:rate_limit:^[0-9]+$"
-    "CidrRateLimitKey:rate_limit:^[0-9]+$"
 )
 _TUNE_FILE="${_TUNE_FILE:-${INSTALL_DIR}/tunings.conf}"
 
@@ -5870,6 +5915,31 @@ _tune_lookup() {
         [[ "$entry" == "${param}:"* ]] && { echo "$entry"; return 0; }
     done
     return 1
+}
+
+# Would the engine start with $1 = $2? The limits are those of its own config check. It
+# refuses the whole config for one bad number. Sets _TUNE_HINT when it returns 1.
+_TUNE_HINT=""
+_tune_value_ok() {
+    local min=0 max=9223372036854775807
+    case "$1" in
+        client_handshake)         min=1 max=86400 ;;
+        tg_connect)               min=1 max=86400 ;;
+        listen_backlog)           min=1 max=2147483647 ;;
+        max_connections)          max=4294967295 ;;
+        accept_permit_timeout_ms) max=60000 ;;
+        fake_cert_len)            min=256 max=16384 ;;
+        replay_check_len)         max=16777216 ;;
+        direct_relay_buffer_budget_max_bytes) max=2147483648 ;;
+    esac
+    _TUNE_HINT="must be ${min} to ${max}"
+    [[ "$2" =~ ^[0-9]+$ ]] || return 0
+    _valid_uint_limit "$2" "$max" && [ "$_VALID_VALUE" -ge "$min" ] || return 1
+    if [ "$1" = direct_relay_buffer_budget_max_bytes ] && [ "$_VALID_VALUE" -ne 0 ] &&
+       { [ "$_VALID_VALUE" -lt 16777216 ] || [ $((_VALID_VALUE % 4096)) -ne 0 ]; }; then
+        _TUNE_HINT="must be 0, or a multiple of 4096 from 16777216 to ${max}"
+        return 1
+    fi
 }
 
 tune_list_params() {
@@ -5886,10 +5956,17 @@ tune_list_params() {
         echo -e "  ${BOLD}Currently set:${NC}"
         while IFS='|' read -r p v; do
             [ -z "$p" ] && continue
-            echo "    ${p} = ${v}"
+            if ! _tune_lookup "$p" >/dev/null; then
+                echo -e "    ${p} = ${v}  ${YELLOW}(no effect: the engine has no such setting)${NC}"
+            elif ! _tune_value_ok "$p" "$v"; then
+                echo -e "    ${p} = ${v}  ${YELLOW}(ignored: ${_TUNE_HINT})${NC}"
+            else
+                echo "    ${p} = ${v}"
+            fi
         done < "$_TUNE_FILE"
         echo ""
     }
+    return 0
 }
 
 tune_set() {
@@ -5897,6 +5974,11 @@ tune_set() {
     local param="$1" value="$2"
     [ -z "$param" ] && { log_error "Usage: mtproxymax tune set <param> <value>"; return 1; }
 
+    case "$param" in
+        syn_per_sec|syn_burst|syn_tarpit_secs|synlimit|cidr_mask_ipv4|cidr_mask_ipv6|CidrRateLimitKey)
+            log_error "The engine has no setting '${param}'. To limit new connections per address: mtproxymax syn-shield on"
+            return 1 ;;
+    esac
     local entry; entry=$(_tune_lookup "$param") || { log_error "Unknown param '${param}'. Run: mtproxymax tune list"; return 1; }
     local p sect regex
     IFS=':' read -r p sect regex <<< "$entry"
@@ -5906,6 +5988,7 @@ tune_set() {
         return 1
     fi
     [[ "$value" =~ $regex ]] || { log_error "Invalid value for '${param}' (expected pattern: ${regex})"; return 1; }
+    _tune_value_ok "$param" "$value" || { log_error "Invalid value for '${param}': ${_TUNE_HINT}"; return 1; }
 
     if ! confirm_settings_restart "engine tune '${param}=${value}'"; then
         return 0
@@ -6077,7 +6160,7 @@ show_history() {
 emit_completion() {
     cat <<'COMPL'
 # mtproxymax bash completion — generated by `mtproxymax completion`
-# Install: sudo mtproxymax completion > /etc/bash_completion.d/mtproxymax
+# Install: mtproxymax completion | sudo tee /etc/bash_completion.d/mtproxymax >/dev/null
 # Or: eval "$(mtproxymax completion)"
 _mtproxymax_completion() {
     local cur prev cmd
@@ -6126,12 +6209,15 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "get set clear" -- "${cur}") )
             ;;
         geoblock)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list mode clear" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list clear" -- "${cur}") )
             ;;
         maintenance)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
             ;;
-        daily-report|ssh-shield|tcp-boost|auto-heal|tcp-clean|socket-boost|honeypot|tcp-fastpath|cpu-tune)
+        daily-report)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off run status" -- "${cur}") )
+            ;;
+        ssh-shield|tcp-boost|auto-heal|tcp-clean|socket-boost|honeypot|tcp-fastpath|cpu-tune)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
             ;;
         tls-pad)
@@ -6203,6 +6289,87 @@ _mtproxymax_completion() {
         ddns)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set run update off disable status" -- "${cur}") )
             ;;
+        failover|eco-mode|bbr|syn-shield)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
+            ;;
+        cover-shield)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "on off status target" -- "${cur}") )
+            ;;
+        scanner-shield)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable update status" -- "${cur}") )
+            ;;
+        client-mss)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off tspu" -- "${cur}") )
+            ;;
+        sni-policy)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "mask drop" -- "${cur}") )
+            ;;
+        export-lb)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "haproxy nginx" -- "${cur}") )
+            ;;
+        export-client)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "all" -- "${cur}") )
+            ;;
+        export-report)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "html csv" -- "${cur}") )
+            ;;
+        snapshot)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create restore list" -- "${cur}") )
+            ;;
+        engine)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status rebuild" -- "${cur}") )
+            ;;
+        geofence)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "allow block status off" -- "${cur}") )
+            ;;
+        decoy)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "setup status off" -- "${cur}") )
+            ;;
+        auto-sni)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "test apply status" -- "${cur}") )
+            ;;
+        dc-optimize)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "benchmark apply status" -- "${cur}") )
+            ;;
+        ip-score)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "check status" -- "${cur}") )
+            ;;
+        webhook)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list test" -- "${cur}") )
+            ;;
+        pool)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "create add delete list" -- "${cur}") )
+            ;;
+        calendar)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "weekend-pass holiday-bonus status off" -- "${cur}") )
+            ;;
+        chaos-test)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "drop latency restore status" -- "${cur}") )
+            ;;
+        adtag)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "set remove view" -- "${cur}") )
+            ;;
+        auto-rotate)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "off" -- "${cur}") )
+            ;;
+        top)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "loop once" -- "${cur}") )
+            ;;
+        metrics)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "live" -- "${cur}") )
+            ;;
+        connlog)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "clear" -- "${cur}") )
+            ;;
+        status)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
+            ;;
+        restore)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "--encrypted" -- "${cur}") )
+            ;;
+        bind|port|domain|ip)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "get" -- "${cur}") )
+            ;;
         web)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status import prepare users add link info setlimit enable disable rotate remove" -- "${cur}") )
             ;;
@@ -6222,19 +6389,27 @@ run_speedtest() {
     echo ""
 
     # Parallel arrays: label + url
-    local labels=("Cachefly 10MB" "Hetzner 100MB" "Telegram API (latency)")
+    local labels=("Cachefly 10MB" "Hetzner 100MB (Germany)" "Telegram API (latency)")
     local urls=(
         "https://cachefly.cachefly.net/10mb.test"
-        "https://speed.hetzner.de/100MB.bin"
+        "https://fsn1-speed.hetzner.com/100MB.bin"
         "https://api.telegram.org"
     )
 
-    local i
+    local i worked=false
     for i in "${!urls[@]}"; do
         local label="${labels[$i]}" url="${urls[$i]}"
         printf "  ${BOLD}%-28s${NC}  " "$label"
-        local result
-        result=$(curl -so /dev/null -w '%{http_code}|%{time_total}|%{speed_download}' --max-time 15 "$url" 2>/dev/null) || { echo -e "${RED}FAILED${NC}"; continue; }
+        local result rc=0
+        result=$(curl -so /dev/null -w '%{http_code}|%{time_total}|%{speed_download}' --max-time 15 "$url" 2>/dev/null) || rc=$?
+        case "$rc" in
+            0) ;;
+            # Time is up: enough to measure, if anything arrived
+            28) [[ "$result" == 200\|* ]] || { echo -e "${RED}no answer within 15 s${NC}"; continue; } ;;
+            6|7) echo -e "${YELLOW}test server unavailable${NC}"; continue ;;
+            *) echo -e "${RED}FAILED${NC} (curl error ${rc})"; continue ;;
+        esac
+        worked=true
         local code time speed
         IFS='|' read -r code time speed <<< "$result"
         local speed_fmt="—"
@@ -6245,6 +6420,7 @@ run_speedtest() {
     echo ""
     echo -e "  ${DIM}Note: measures server ↔ internet bandwidth, not proxy throughput.${NC}"
     echo ""
+    [ "$worked" = true ]
 }
 
 run_digest() {
@@ -7694,6 +7870,10 @@ run_export_client() {
     [ -z "$ip" ] && ip="127.0.0.1"
     local port="${PROXY_PORT:-443}"
 
+    if [ "$target" != "all" ]; then
+        [ "$(_get_secret_idx "$target")" != "-1" ] || { log_error "Secret '${target}' not found"; return 1; }
+    fi
+
     echo -e "\n  ── 📄 ${BOLD}Multi-Client Configuration Exporter (${format^^})${NC} ──\n"
 
     for ((i=0; i<count; i++)); do
@@ -7733,6 +7913,11 @@ run_export_client() {
 run_export_report() {
     local format="${1:-html}"
     local outfile="${2:-}"
+    case "${format,,}" in
+        html|csv) ;;
+        *) log_error "Usage: mtproxymax export-report [html|csv] [output file]"; return 1 ;;
+    esac
+    [[ "$outfile" != -* ]] || { log_error "Usage: mtproxymax export-report [html|csv] [output file]"; return 1; }
     load_settings
     load_secrets
     _load_all_cumulative_user_stats 2>/dev/null || true
@@ -7895,6 +8080,7 @@ EOF
 
 run_qr_sheet() {
     local outfile="${1:-$(get_export_dir)/mtproxymax_vouchers.html}"
+    [[ "$outfile" != -* ]] || { log_error "Usage: mtproxymax qr-sheet [output.html]"; return 1; }
     mkdir -p "$(dirname "$outfile")" 2>/dev/null || true
     load_settings
     load_secrets
@@ -8197,6 +8383,8 @@ run_pool() {
             check_root
             local p_name="$2"
             [ -z "$p_name" ] && { log_error "Usage: mtproxymax pool delete <pool_name>"; return 1; }
+            awk -v p="$p_name" -F'|' '$1 == p {found=1} END {exit !found}' "$pool_file" 2>/dev/null ||
+                { log_error "Pool '${p_name}' not found."; return 1; }
             awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
             mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
             log_success "Pool '${p_name}' deleted."
@@ -8485,52 +8673,75 @@ run_dc_optimize() {
     esac
 }
 
+# IPv4 addresses of name $1, one per line; nothing when there are none or no tool can ask
+_dns_a_records() {
+    if command -v host >/dev/null 2>&1; then
+        host -W 3 -t A "$1" 2>/dev/null | awk '/has address/ { print $NF }'
+    elif command -v dig >/dev/null 2>&1; then
+        dig +short +time=3 +tries=2 A "$1" 2>/dev/null
+    elif command -v nslookup >/dev/null 2>&1; then
+        # The first address is that of the resolver
+        nslookup "$1" 2>/dev/null | awk '/^Name:/ { found = 1; next } found && /^Address/'
+    elif command -v getent >/dev/null 2>&1; then
+        getent ahostsv4 "$1" 2>/dev/null | awk '{ print $1 }'
+    fi || true
+}
+
 run_ip_score() {
     local action="${1:-check}"
     case "${action,,}" in
         check|status|"")
             load_settings
-            echo -e "\n  ── 🛡️ ${BOLD}IP Reputation & Block Probability Index${NC} ──\n"
+            echo -e "\n  ── 🛡️ ${BOLD}IP Reputation Check${NC} ──\n"
             local pub_ip; pub_ip=$(get_public_ip 2>/dev/null || echo "127.0.0.1")
-            log_info "Analyzing IP reputation and censorship risk for: ${CYAN}${pub_ip}${NC}..."
+            log_info "Checking the IP reputation of: ${CYAN}${pub_ip}${NC}..."
             echo ""
 
-            local score=100
-            local sh_res="Clean (Not Listed)"
-            if [[ "$pub_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$pub_ip" != "127.0.0.1" ] && command -v host >/dev/null 2>&1; then
-                local rev_ip; rev_ip=$(echo "$pub_ip" | awk -F. '{print $4"."$3"."$2"."$1}')
-                local dnsbl_out; dnsbl_out=$(host -W 3 "${rev_ip}.zen.spamhaus.org" 2>/dev/null || true)
-                case "$dnsbl_out" in
-                    *"has address 127.0.0."*)
+            # "score" stays empty when the list could not be asked: no answer is not a clean result
+            local score="" sh_res answer
+            if ! [[ "$pub_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$pub_ip" = "127.0.0.1" ]; then
+                sh_res="${YELLOW}Not checked (needs a public IPv4 address)${NC}"
+            else
+                # Spamhaus always lists 127.0.0.2, so this tells whether lookups work here
+                answer=$(_dns_a_records 2.0.0.127.zen.spamhaus.org)
+                if [[ "$answer" == *127.255.255.* ]]; then
+                    sh_res="${YELLOW}Not checked (Spamhaus refuses questions from this server's DNS resolver)${NC}"
+                elif [[ "$answer" != *127.0.0.* ]]; then
+                    sh_res="${YELLOW}Not checked (no answer from Spamhaus, or no DNS lookup tool)${NC}"
+                else
+                    answer=$(_dns_a_records "$(echo "$pub_ip" | awk -F. '{print $4"."$3"."$2"."$1}').zen.spamhaus.org")
+                    if [[ "$answer" == *127.0.0.* ]]; then
                         sh_res="${RED}LISTED on Spamhaus DNSBL${NC}"
-                        score=$((score - 40))
-                        ;;
-                    *"127.255.255."*)
-                        sh_res="${YELLOW}Query blocked by public resolver${NC}"
-                        ;;
-                esac
+                        score=60
+                    else
+                        sh_res="${GREEN}Not listed${NC}"
+                        score=100
+                    fi
+                fi
             fi
-            
-            # Check proxy port reachability / firewall posture
-            local port_res="Open & Healthy"
-            if [ "${LOCKDOWN_MODE:-false}" = "true" ]; then
-                port_res="${YELLOW}Lockdown Shield Active${NC}"
-            fi
-            
-            local score_color="${GREEN}"; [ "$score" -lt 80 ] && score_color="${YELLOW}"; [ "$score" -lt 50 ] && score_color="${RED}"
-            
+
+            local port_res
+            case "$(proxy_state)" in
+                running)  port_res="${GREEN}Open on this server${NC}" ;;
+                starting) port_res="${YELLOW}Proxy is starting${NC}" ;;
+                *)        port_res="${RED}Closed (the proxy is not running)${NC}" ;;
+            esac
+            [ "${LOCKDOWN_MODE:-false}" != "true" ] || port_res="${port_res}, lockdown on"
+
             echo -e "  ${BOLD}Public IP Address:${NC}    ${CYAN}${pub_ip}${NC}"
             echo -e "  ${BOLD}DNSBL Spamhaus Check:${NC} ${sh_res}"
-            echo -e "  ${BOLD}Port Posture:${NC}         ${port_res}"
+            echo -e "  ${BOLD}Proxy Port ${PROXY_PORT}:${NC}       ${port_res}"
             echo -e "  ${BOLD}Cover SNI Domain:${NC}     ${CYAN}${PROXY_DOMAIN:-none}${NC}"
             echo "  ──────────────────────────────────────────────────────────────────────────────────"
-            echo -e "  🌟 ${BOLD}Overall IP Trust & Reputation Score:${NC} ${score_color}${BOLD}${score} / 100${NC}"
-            echo "  ──────────────────────────────────────────────────────────────────────────────────"
-            if [ "$score" -ge 90 ]; then
-                echo -e "  ${GREEN}✔ Your server IP has a pristine reputation with ultra-low blocking risk!${NC}\n"
+            if [ -z "$score" ]; then
+                echo -e "  ${BOLD}Reputation Score:${NC} ${YELLOW}none, because the blocklist was not checked${NC}"
+            elif [ "$score" -eq 100 ]; then
+                echo -e "  ${BOLD}Reputation Score:${NC} ${GREEN}${BOLD}${score} / 100${NC}"
             else
-                echo -e "  ${YELLOW}⚠ Consider rotating your IP or enabling Emergency Lockdown shield.${NC}\n"
+                echo -e "  ${BOLD}Reputation Score:${NC} ${YELLOW}${BOLD}${score} / 100${NC}"
             fi
+            echo "  ──────────────────────────────────────────────────────────────────────────────────"
+            echo -e "  ${DIM}This cannot show whether a country blocks this address. Test the link from there.${NC}\n"
             ;;
         *)
             log_error "Usage: mtproxymax ip-score [check|status]"
@@ -9155,15 +9366,16 @@ run_cert_check() {
     echo -e "\n  🌐 ${BOLD}TLS Cover Domain Health & Certificate Verifier (${host_only})${NC}\n"
     log_info "Probing HTTP reachability & response status..."
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "https://${host_only}" 2>/dev/null || echo "000")
+    # curl prints 000 itself when it gets no answer
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "https://${host_only}" 2>/dev/null) || true
+    http_code="${http_code:-000}"
     local status_icon="✅"
     if [ "$http_code" = "000" ] || [ "${http_code:0:1}" = "5" ]; then status_icon="❌"; fi
 
     log_info "Inspecting SSL/TLS certificate chain..."
-    local expiry_str="Unknown" issuer="Unknown"
+    local expiry_str="Unknown" issuer="Unknown" cert_info=""
     if command -v openssl >/dev/null 2>&1; then
-        local cert_info
-        cert_info=$(echo | openssl s_client -servername "$host_only" -connect "${host_only}:443" 2>/dev/null | openssl x509 -noout -dates -issuer 2>/dev/null || true)
+        cert_info=$(echo | timeout 10 openssl s_client -servername "$host_only" -connect "${host_only}:443" 2>/dev/null | openssl x509 -noout -dates -issuer 2>/dev/null || true)
         if [ -n "$cert_info" ]; then
             expiry_str=$(echo "$cert_info" | grep 'notAfter=' | cut -d= -f2- || echo "Unknown")
             issuer=$(echo "$cert_info" | grep 'issuer=' | sed 's/.*CN *= *//; s/\/.*//' || echo "Unknown")
@@ -9176,6 +9388,12 @@ run_cert_check() {
     echo -e "  │  Certificate Issuer:     $(printf "%-29s" "${issuer:0:28}") │"
     echo -e "  │  Expiration Date:        $(printf "%-29s" "${expiry_str:0:28}") │"
     echo -e "  └────────────────────────────────────────────────────────┘\n"
+    [ -z "$cert_info" ] || return 0
+    if command -v openssl >/dev/null 2>&1; then
+        log_error "No certificate from ${host_only}: do not use it as cover domain"
+        return 1
+    fi
+    [ "$http_code" != "000" ]
 }
 
 run_clone_link() {
@@ -9437,30 +9655,14 @@ run_tls_pad() {
     load_settings
     local action="${1:-status}"
     case "$action" in
-        on|auto|enable)
+        on|auto|enable|randomize|rotate)
             check_root
-            TLS_PAD_ENABLED="true"
-            local min_len=1500 max_len=3800
-            local rand_len=$(( min_len + (RANDOM % (max_len - min_len + 1)) ))
-            FAKE_CERT_LEN="$rand_len"
+            case "$action" in on|auto|enable) TLS_PAD_ENABLED="true" ;; esac
+            FAKE_CERT_LEN=$(( 1500 + (RANDOM % 2301) ))
             save_settings || return 1
             generate_telemt_config || return 1
-            log_success "Dynamic FakeTLS Record Padding enabled (Current Cert Length: ${rand_len} bytes)."
-            if is_proxy_running; then
-                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
-            fi
-            ;;
-        randomize|rotate)
-            check_root
-            local min_len=1500 max_len=3800
-            local rand_len=$(( min_len + (RANDOM % (max_len - min_len + 1)) ))
-            FAKE_CERT_LEN="$rand_len"
-            save_settings || return 1
-            generate_telemt_config || return 1
-            log_success "Rotated FakeTLS record payload length to ${rand_len} bytes."
-            if is_proxy_running; then
-                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
-            fi
+            log_success "Fallback certificate length set to a random ${FAKE_CERT_LEN} bytes."
+            _tls_pad_note
             ;;
         off|disable)
             check_root
@@ -9468,26 +9670,28 @@ run_tls_pad() {
             FAKE_CERT_LEN=2048
             save_settings || return 1
             generate_telemt_config || return 1
-            log_success "Dynamic FakeTLS Padding disabled (restored standard 2048-byte length)."
-            if is_proxy_running; then
-                log_info "The engine uses the new length from its next start on (mtproxymax restart)"
-            fi
+            log_success "Fallback certificate length set back to 2048 bytes."
+            _tls_pad_note
             ;;
         status|"")
-            echo -e "\n  🎲 ${BOLD}Dynamic FakeTLS Record Padding & Jitter Rotation:${NC}"
+            echo -e "\n  🎲 ${BOLD}Fallback FakeTLS Certificate Length:${NC}"
             if [ "${TLS_PAD_ENABLED:-false}" = "true" ]; then
-                echo -e "     Status:              ${GREEN}${BOLD}ENABLED (Auto-rotating)${NC}"
+                echo -e "     Length:              ${CYAN}${FAKE_CERT_LEN:-2048} bytes${NC} (random)"
             else
-                echo -e "     Status:              ${YELLOW}DISABLED${NC}"
+                echo -e "     Length:              ${CYAN}${FAKE_CERT_LEN:-2048} bytes${NC} (follows the cover domain)"
             fi
-            echo -e "     Current Cert Length: ${CYAN}${FAKE_CERT_LEN:-2048} bytes${NC}"
-            echo -e "  Usage: mtproxymax tls-pad [auto|off|status|randomize]\n"
+            _tls_pad_note
+            echo -e "  Usage: mtproxymax tls-pad [auto|off|status|rotate]\n"
             ;;
         *)
-            log_error "Usage: mtproxymax tls-pad [auto|off|status|randomize]"
+            log_error "Usage: mtproxymax tls-pad [auto|off|status|rotate]"
             return 1
             ;;
     esac
+}
+
+_tls_pad_note() {
+    log_info "Handshakes copy the record sizes of the real cover site. This length is used only when the engine cannot read that site at its start."
 }
 
 run_honeypot() {
@@ -10934,7 +11138,7 @@ run_proxy_container() {
         "$(get_docker_image)" /etc/telemt/config.toml 2>&1) || {
             # Check if failure was caused by resource limits (CPU/Memory cgroup rejection in unprivileged LXC/containers)
             if [ -n "${PROXY_MEMORY}" ] || [ -n "${PROXY_CPUS}" ]; then
-                if echo "$_run_out" | grep -E -iq "(cgroup|permission denied|OCI runtime create failed|memory|swap|cpus)"; then
+                if echo "$_run_out" | grep -E -ic "(cgroup|permission denied|OCI runtime create failed|memory|swap|cpus)" >/dev/null; then
                     log_warn "Host cgroup rejected container CPU/memory constraints (e.g. unprivileged LXC). Retrying without resource limits..."
                     _docker_args=(
                         --name "$CONTAINER_NAME"
@@ -10952,7 +11156,7 @@ run_proxy_container() {
             fi
 
             if ! is_proxy_running; then
-                if echo "$_run_out" | grep -E -q "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)"; then
+                if echo "$_run_out" | grep -E -c "(cgroup|Message recipient disconnected|systemd|dbus|EOF|timeout|system\.slice|runc|OCI runtime create failed)" >/dev/null; then
                     log_warn "Docker cgroup/D-Bus timeout detected on minimal/low-RAM VPS. Attempting auto-recovery..."
                     [ -w /proc/sys/vm/drop_caches ] && { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; }
                     if command -v systemctl &>/dev/null; then
@@ -11900,11 +12104,12 @@ health_check() {
     fi
 
     # Container status
+    local _bad=0
     case "$(proxy_state)" in
         running)    echo -e "  Container:   $(draw_status running 'Running')" ;;
-        starting)   echo -e "  Container:   $(draw_status starting 'Starting')" ;;
-        restarting) echo -e "  Container:   $(draw_status restarting 'Crash loop')" ;;
-        *)          echo -e "  Container:   $(draw_status stopped 'Stopped')" ;;
+        starting)   echo -e "  Container:   $(draw_status starting 'Starting')"; _bad=1 ;;
+        restarting) echo -e "  Container:   $(draw_status restarting 'Crash loop')"; _bad=1 ;;
+        *)          echo -e "  Container:   $(draw_status stopped 'Stopped')"; _bad=1 ;;
     esac
 
     # Port check
@@ -11913,6 +12118,7 @@ health_check() {
         if is_port_available "$_port"; then
             if is_proxy_running; then
                 echo -e "  Port ${_port}:     $(draw_status stopped 'Not listening')"
+                _bad=1
             else
                 echo -e "  Port ${_port}:     $(draw_status true 'Available')"
             fi
@@ -11926,6 +12132,7 @@ health_check() {
         echo -e "  Metrics:     $(draw_status running 'Responding')"
     else
         echo -e "  Metrics:     $(draw_status stopped 'Not available')"
+        _bad=1
     fi
 
     # Quotas, expiry dates, traffic counting and periodic tasks
@@ -11933,6 +12140,7 @@ health_check() {
         echo -e "  Background:  $(draw_status running 'Running')"
     else
         echo -e "  Background:  $(draw_status stopped 'Stopped (quotas and expiry are not enforced)')"
+        _bad=1
     fi
 
     # Telegram bot
@@ -11952,6 +12160,7 @@ health_check() {
     fi
 
     echo ""
+    return "$_bad"
 }
 
 
@@ -19957,8 +20166,7 @@ run_installer() {
         chmod +x "${INSTALL_DIR}/mtproxymax"
     fi
 
-    # Create symlink
-    ln -sf "${INSTALL_DIR}/mtproxymax" /usr/local/bin/mtproxymax
+    _install_command
 
     # Start proxy
     echo ""
@@ -19998,6 +20206,18 @@ run_installer() {
 }
 
 # Remove the main autostart service definition from the host init system
+# Put the command where every user finds it. INSTALL_DIR is open to root only, so a link
+# into it would answer other users with "Permission denied", even for help and version.
+_install_command() {
+    local _new="${BIN_FILE}.new"
+    mkdir -p "$(dirname "$BIN_FILE")" 2>/dev/null || true
+    if cp "${INSTALL_DIR}/mtproxymax" "$_new" 2>/dev/null && chmod 755 "$_new" && mv -f "$_new" "$BIN_FILE"; then
+        return 0
+    fi
+    rm -f "$_new"
+    ln -sf "${INSTALL_DIR}/mtproxymax" "$BIN_FILE"
+}
+
 main_service_remove() {
     case "$(detect_init_system)" in
     systemd)
@@ -20623,6 +20843,14 @@ show_cli_help() {
     echo -e "    ${GREEN}secret rotate --all${NC}          Rotate ALL secrets (--dry-run to preview)"
     echo -e "    ${GREEN}secret quota-reset${NC} <label> <day|off>  Monthly quota reset on day N"
     echo -e "    ${GREEN}secret add --template${NC} <name> <label>  Add secret using a template"
+    echo -e "    ${GREEN}secret note${NC} <label> [text]   Set or clear the note of a secret"
+    echo -e "    ${GREEN}secret adtag${NC} <label> [32-hex|clear]  Ad-tag for one user"
+    echo -e "    ${GREEN}secret reenable${NC} <label>      Enable a user again after quota or expiry"
+    echo -e "    ${GREEN}secret reset-traffic${NC} <label|all>  Reset traffic counters"
+    echo -e "    ${GREEN}secret purge-disabled${NC}        Delete all disabled secrets"
+    echo -e "    ${GREEN}secret rename-prefix${NC} <old> <new>  Rename every label with this prefix"
+    echo -e "    ${GREEN}secret sub${NC}                   Print a Base64 list of all links"
+    echo -e "    ${GREEN}secret export-json${NC}           Export secrets as JSON (stdout)"
     echo -e "    ${DIM}Tip: add/remove support --no-restart flag for scripting${NC}"
     echo ""
     echo -e "  ${BOLD}Upstream Routing:${NC}"
@@ -20639,7 +20867,7 @@ show_cli_help() {
     echo -e "    ${GREEN}ip${NC} [get|auto|<address>]   Show, reset, or set custom IP/domain for links"
     echo -e "    ${GREEN}domain${NC} [get|clear|<host>] Show, clear, or change FakeTLS domain"
     echo -e "    ${GREEN}domain-pool${NC} [get|<pool>] Configure multi-domain SNI pool (comma-separated)"
-    echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Kernel SYN Shield rate limiter (>15 SYN/5s tarpit)"
+    echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Drop new connections above 25 per second (burst 60) per IP"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status]  Switch stealth defense preset (anti-replay tuning)"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status] Toggle TCP MSS Clamping (--clamp-mss-to-pmtu)"
     echo -e "    ${GREEN}client-mss${NC} [status|off|tspu]  Configure Telemt client-side MSS (off=normal TCP, tspu=DPI evasion)"
@@ -20655,6 +20883,11 @@ show_cli_help() {
     echo -e "    ${GREEN}migrate export${NC} [file]   Export all state to a tarball"
     echo -e "    ${GREEN}migrate import${NC} <file>   Import state from a tarball"
     echo -e "    ${GREEN}changelog${NC}               Show release notes since installed version"
+    echo -e "    ${GREEN}instance${NC} [list|add <port> [label]|remove <port>]  Extra ports with the same users"
+    echo -e "    ${GREEN}backup${NC}                  Create a backup"
+    echo -e "    ${GREEN}backup restore-encrypted${NC} <file>  Restore an encrypted backup"
+    echo -e "    ${GREEN}backups${NC}                 List backups"
+    echo -e "    ${GREEN}restore${NC} <file>          Restore a backup"
     echo -e "    ${GREEN}backup --encrypt${NC}        Create AES-256 encrypted backup"
     echo -e "    ${GREEN}backup autoclean${NC} [days] Delete backups older than N days (default: BACKUP_RETENTION_DAYS)"
     echo -e "    ${GREEN}auto-rotate${NC} [N|off]     Auto-rotate secrets older than N days"
@@ -20666,7 +20899,7 @@ show_cli_help() {
     echo -e "    ${GREEN}completion${NC}              Emit bash completion script"
     echo -e "    ${GREEN}speedtest${NC}               Test outbound bandwidth/latency from server"
     echo -e "    ${GREEN}adtag${NC} [set <hex>|remove|view] Manage ad-tag"
-    echo -e "    ${GREEN}geoblock${NC} [add|remove|list|clear] Manage geo-blocking"
+    echo -e "    ${GREEN}geoblock${NC} [add <cc>|remove <cc>|list|clear] Manage geo-blocking"
     echo -e "    ${GREEN}sni-policy${NC} [mask|drop]       Unknown SNI action (mask=permissive, drop=strict)"
     echo ""
     echo -e "  ${BOLD}Monitoring:${NC}"
@@ -20682,10 +20915,13 @@ show_cli_help() {
     echo -e "    ${GREEN}profile${NC} save|load|list|delete <name>  Config profiles"
     echo -e "    ${GREEN}metrics live${NC} [seconds]  Auto-refresh metrics dashboard (default: 5s)"
     echo -e "    ${GREEN}logs${NC}                    Stream container logs"
+    echo -e "    ${GREEN}connlog${NC} [lines|clear]   Show or clear the connection log"
+    echo -e "    ${GREEN}digest${NC}                  Short summary of proxy, users and traffic"
+    echo -e "    ${GREEN}ping-dc${NC}                 Measure the connect time to Telegram's data centers"
     echo -e "    ${GREEN}health${NC}                  Run health diagnostics"
     echo ""
     echo -e "  ${BOLD}Anti-DPI & Stealth Defenses:${NC}"
-    echo -e "    ${GREEN}syn-shield${NC} [on|off|status]  Toggle Kernel SYN Shield (>15 SYN/5s tarpit)"
+    echo -e "    ${GREEN}syn-shield${NC} [on|off|status]  Drop new connections above 25 per second (burst 60) per IP"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status] Switch Stealth Preset"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status]   Toggle TCP MSS Clamping"
     echo -e "    ${GREEN}domain-pool${NC} <d1,d2>       Set Multi-Domain SNI Pool"
@@ -20735,32 +20971,32 @@ show_cli_help() {
     echo -e "    ${GREEN}export-lb${NC} [haproxy|nginx] Export Layer-4 Load Balancer configurations"
     echo -e "    ${GREEN}ddns${NC} [set|run|status|off] Manage Cloudflare Dynamic DNS Updater"
     echo -e "    ${GREEN}diag-dump${NC}               Create full diagnostic forensic bundle"
-    echo -e "    ${GREEN}snapshot${NC} [create|restore] Point-in-time configuration snapshots"
+    echo -e "    ${GREEN}snapshot${NC} [create|restore|list] [name] Point-in-time configuration snapshots"
     echo ""
     echo -e "  ${BOLD}Operational & Analytics Suite:${NC}"
     echo -e "    ${GREEN}top${NC} [loop|once]           Live ASCII terminal traffic leaderboard & real-time radar"
-    echo -e "    ${GREEN}export-client${NC} [lbl] [fmt]   Export Clash, Sing-Box, Shadowrocket & v2rayN configs"
+    echo -e "    ${GREEN}export-client${NC} [label|all] [clash|singbox|tg]  Print a user as Clash, Sing-Box or tg:// entry"
     echo -e "    ${GREEN}export-report${NC} [html|csv]  Export standalone HTML dashboard & CSV spreadsheets"
     echo -e "    ${GREEN}qr-sheet${NC} [output.html]    Generate printable HTML voucher cards & QR grid"
     echo -e "    ${GREEN}tag${NC} <label> <note|clear>  Attach custom tags (VIP, USDT) & contact organization"
     echo ""
     echo -e "  ${BOLD}Commercial & Quota Intelligence Suite:${NC}"
     echo -e "    ${GREEN}guest${NC} <label> <24h|1gb>   Generate self-destructing burner / disposable links"
-    echo -e "    ${GREEN}pool${NC} [create|add|list]    Create shared family / team quota buckets"
-    echo -e "    ${GREEN}calendar${NC} [wp|hb|status]   Dynamic weekend free pass & holiday bonus scheduler"
+    echo -e "    ${GREEN}pool${NC} [create|add|delete|list]  Create shared family / team quota buckets"
+    echo -e "    ${GREEN}calendar${NC} [weekend-pass <on|off>|holiday-bonus <on|off>|status|off]  Dynamic weekend free pass & holiday bonus scheduler"
     echo ""
     echo -e "  ${BOLD}Advanced Network Defense & Anti-DPI Suite:${NC}"
-    echo -e "    ${GREEN}geofence${NC} [allow|block]    Allow-only country whitelist & ASN kernel filtering"
-    echo -e "    ${GREEN}decoy${NC} [setup|status|off]  1-click embedded fake camouflage HTTP website"
-    echo -e "    ${GREEN}auto-sni${NC} [test|apply]     Smart SNI cover domain benchmarker & health rotation"
-    echo -e "    ${GREEN}dc-optimize${NC} [benchmark]   Telegram DC route latency benchmarker & TCP tuner"
-    echo -e "    ${GREEN}ip-score${NC} [check|status]   IP reputation & censorship block probability index"
+    echo -e "    ${GREEN}geofence${NC} [allow|block|status|off] <cc,cc>  Allow-only country whitelist & ASN kernel filtering"
+    echo -e "    ${GREEN}decoy${NC} [setup|status|off] [cloud|blog|consulting]  1-click embedded fake camouflage HTTP website"
+    echo -e "    ${GREEN}auto-sni${NC} [test|apply|status]  Smart SNI cover domain benchmarker & health rotation"
+    echo -e "    ${GREEN}dc-optimize${NC} [benchmark|apply|status]  Telegram DC route latency benchmarker & TCP tuner"
+    echo -e "    ${GREEN}ip-score${NC} [check|status]   Is this IP on the Spamhaus blocklist, is the port open"
     echo ""
     echo -e "  ${BOLD}Enterprise DevOps & Autonomous Resilience Suite:${NC}"
-    echo -e "    ${GREEN}webhook${NC} [add|remove|list] Discord, Slack & DingTalk real-time event dispatching"
+    echo -e "    ${GREEN}webhook${NC} [add|remove|list|test] [url] Discord, Slack & DingTalk real-time event dispatching"
     echo -e "    ${GREEN}failover${NC} [on|off|status] Automatic upstream failover & DNS health checks"
     echo -e "    ${GREEN}eco-mode${NC} [on|off|status] CPU & RAM throttling for 256MB micro-server conservation"
-    echo -e "    ${GREEN}chaos-test${NC} [drop|latency]  Sandboxed stress benchmarker & high load resilience testing"
+    echo -e "    ${GREEN}chaos-test${NC} [drop|latency|restore|status]  Sandboxed stress benchmarker & high load resilience testing"
     echo -e "    ${GREEN}evacuate${NC} [ip] [user]      1-click emergency server migration & data sanitization"
     echo ""
     echo -e "  ${BOLD}Operations, Briefings & Onboarding Suite:${NC}"
@@ -20774,7 +21010,7 @@ show_cli_help() {
     echo -e "    ${GREEN}tcp-boost${NC} [on|off|status] Activate Linux Kernel TCP BBR & Fast Open booster"
     echo -e "    ${GREEN}tcp-clean${NC} [on|off|status] Activate aggressive keep-alive dead mobile socket reaper"
     echo -e "    ${GREEN}socket-boost${NC} [on|off]     Apply ultra-low latency kernel socket queue expansion"
-    echo -e "    ${GREEN}tls-pad${NC} [auto|off|rotate] Dynamic FakeTLS certificate length jitter & randomization"
+    echo -e "    ${GREEN}tls-pad${NC} [auto|off|rotate] Certificate length used when the cover site cannot be read"
     echo -e "    ${GREEN}honeypot${NC} [on|off|status]  Enable active probe decoy redirection & protection"
     echo -e "    ${GREEN}leak-scan${NC} [thresh]        Detect multi-IP subscription sharing anomalies"
     echo -e "    ${GREEN}cert-check${NC} [domain]       Inspect cover domain SSL/TLS certificate health"
@@ -20788,7 +21024,7 @@ show_cli_help() {
     echo -e "    ${GREEN}cpu-tune${NC} [on|off|status]   Multi-core IRQ packet spreading (RPS/RFS)"
     echo -e "    ${GREEN}bbr${NC} [on|off|status]        Activate TCP BBRv3 Congestion Control & ECN tuning"
     echo -e "    ${GREEN}shield${NC} [on|off|status]     Activate Anti-DPI Packet Padding & TLS Fingerprint Shield"
-    echo -e "    ${GREEN}cover-shield${NC} [on|off|url]  Activate Reverse-Proxy Cover Shield (Active Probe Defense)"
+    echo -e "    ${GREEN}cover-shield${NC} [on|off|status|target <url>]  Activate Reverse-Proxy Cover Shield (Active Probe Defense)"
     echo ""
     echo -e "  ${BOLD}Enterprise Commercial & Shield Suite:${NC}"
     echo -e "    ${GREEN}voucher create${NC} <cnt> <qta> <dys> Generate batch voucher codes"
@@ -20803,7 +21039,6 @@ show_cli_help() {
     echo -e "    ${GREEN}scanner-shield${NC} [enable|disable|update|status] Automated Shodan/Censys Threat Scanner Shield"
     echo ""
     echo -e "  ${BOLD}Info & Help:${NC}"
-    echo -e "    ${GREEN}info${NC}                    Open feature info guide"
     echo -e "    ${GREEN}firewall${NC}                Show firewall setup guide"
     echo -e "    ${GREEN}portforward${NC}             Show port forwarding guide"
     echo ""
@@ -21085,9 +21320,60 @@ show_status() {
     echo ""
 }
 
+# Does this command line ask for help? Then nothing else may happen. The plain word
+# "help" counts only as the single argument, because it can also be a name or a message.
+_wants_help() {
+    local _a
+    for _a in "${@:2}"; do
+        case "$_a" in -h|--help) return 0 ;; esac
+    done
+    [ "$#" -eq 2 ] && [ "$2" = help ] || return 1
+    case "$1" in notify|broadcast|traffic) return 1 ;; esac
+}
+
+# The lines of show_cli_help about command $1 (and subcommand $2, if it has its own)
+show_command_help() {
+    local _cmd="$1" _sub="${2:-}" _all _out=""
+    case "$_cmd" in
+        kernel-shield) _cmd=syn-shield ;;      ecomode) _cmd=eco-mode ;;
+        chaos) _cmd=chaos-test ;;              migrate-server) _cmd=evacuate ;;
+        tune-net) _cmd=bbr ;;                  anti-dpi|dpi-shield) _cmd=shield ;;
+        fallback) _cmd=cover-shield ;;         dev-snapshot) _cmd=snapshot ;;
+        note-tag) _cmd=tag ;;                  upload-check) _cmd=upload-test ;;
+        burner) _cmd=guest ;;                  shared-pool) _cmd=pool ;;
+        promo) _cmd=calendar ;;                geo-fence) _cmd=geofence ;;
+        decoy-web) _cmd=decoy ;;               dc-ping) _cmd=dc-optimize ;;
+        reputation) _cmd=ip-score ;;           webhooks) _cmd=webhook ;;
+        auto-failover) _cmd=failover ;;        rbac|admins) _cmd=admin ;;
+        threat-shield) _cmd=scanner-shield ;;
+    esac
+    _all=$(show_cli_help | sed 's/\x1b\[[0-9;]*m//g')
+    [ -z "$_sub" ] || _out=$(printf '%s\n' "$_all" | awk -v c="$_cmd" -v u="$_sub" '
+        /^                / { if (on) print; next }
+        { on = ($1 == c && $2 == u) } on && !seen[$0]++')
+    [ -n "$_out" ] || _out=$(printf '%s\n' "$_all" | awk -v c="$_cmd" '
+        /^                / { if (on) print; next }
+        { on = ($1 == c) } on && !seen[$0]++')
+    [ -n "$_out" ] || return 1
+    echo ""
+    echo -e "  ${BOLD}mtproxymax ${_cmd}${NC}"
+    echo "$_out"
+    echo ""
+}
+
 cli_main() {
+    if _wants_help "$@"; then
+        show_command_help "$1" "$2" || { log_error "Unknown command: $1 (see: mtproxymax help)"; return 1; }
+        return 0
+    fi
     local cmd="${1:-}"
     shift 2>/dev/null || true
+
+    # Without root nothing below can read the settings, so its answers would be wrong
+    case "$cmd" in
+        help|--help|-h|version|--version|completion) ;;
+        *) [ ! -d "$INSTALL_DIR" ] || [ -x "$INSTALL_DIR" ] || check_root ;;
+    esac
 
     case "$cmd" in
         # No args = menu or installer (disable errexit for interactive TUI)
@@ -21531,8 +21817,11 @@ cli_main() {
                 clear)
                     check_root
                     engine_settings_begin
-                    PROXY_DOMAIN=""
-                    apply_engine_settings "Domain cleared" || return 1
+                    local _old_domain="$PROXY_DOMAIN"
+                    PROXY_DOMAIN="cloudflare.com"
+                    apply_engine_settings "Domain reset to the default, ${PROXY_DOMAIN}" || return 1
+                    [ "$_old_domain" = "$PROXY_DOMAIN" ] ||
+                        log_warn "Links made for ${_old_domain} stop working. Share the new ones: mtproxymax secret link"
                     ;;
                 *)
                     check_root
@@ -21576,6 +21865,7 @@ cli_main() {
                 _mp="${_mh##*:}"; _mh="${_mh%%:*}"
             fi
             [ -n "$_mp" ] && { validate_port "$_mp" || { log_error "Invalid port"; return 1; }; }
+            [[ "$_mh" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || [[ "$_mh" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:.]*$ ]] || { log_error "Invalid host: '${_mh}'. Usage: mtproxymax mask-backend <host[:port]>"; return 1; }
             engine_settings_begin
             MASKING_HOST="$_mh"
             [ -n "$_mp" ] && MASKING_PORT="$_mp"
@@ -21668,7 +21958,7 @@ cli_main() {
             secret_check_quota_resets 2>/dev/null
             secret_check_auto_rotate 2>/dev/null
             secret_disable_expired >/dev/null 2>&1 || true
-            sync_domain_cert_len "false" "true" 2>/dev/null || true
+            [ "${TLS_PAD_ENABLED:-false}" = "true" ] || sync_domain_cert_len "false" "true" 2>/dev/null || true
             load_cloud_backup_config 2>/dev/null || true
             if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
                 local _cb_last=0 _cb_now
@@ -21684,7 +21974,6 @@ cli_main() {
                 tail -n 50000 "$CONNECTION_LOG" > "${CONNECTION_LOG}.tmp" 2>/dev/null && mv "${CONNECTION_LOG}.tmp" "$CONNECTION_LOG" 2>/dev/null || true
             fi
             [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal >/dev/null 2>&1 || true
-            [ "${TLS_PAD_ENABLED:-false}" = "true" ] && run_tls_pad randomize >/dev/null 2>&1 || true
             if [ -f "${INSTALL_DIR}/failover.conf" ]; then
                 local fo_status="disabled" fo_mode="backend"
                 fo_status=$(grep -E '^fo_status=' "${INSTALL_DIR}/failover.conf" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
@@ -22197,6 +22486,7 @@ cli_main() {
                         fi
                     else
                         log_error "Invalid country code (use 2-letter ISO code, e.g. us, de, ir)"
+                        return 1
                     fi
                     ;;
                 remove)
@@ -22215,6 +22505,7 @@ cli_main() {
                         fi
                     else
                         log_error "Invalid country code (use 2-letter ISO code)"
+                        return 1
                     fi
                     ;;
                 clear)
@@ -22654,12 +22945,12 @@ cli_main() {
 
         firewall)
             load_settings
-            show_firewall_guide
+            show_firewall_guide || true # no key to press without a terminal
             ;;
 
         portforward)
             load_settings
-            show_port_forward_guide
+            show_port_forward_guide || true
             ;;
 
         update)
@@ -22725,6 +23016,7 @@ cli_main() {
                     echo ""
                     echo -e "  ${DIM}status${NC}     Show current engine version"
                     echo -e "  ${DIM}rebuild${NC}    Force rebuild engine image"
+                    return 1
                     ;;
             esac
             ;;
@@ -22958,14 +23250,18 @@ cli_main() {
             esac
             ;;
 
-        version)
+        version|--version)
             echo -e "  ${BOLD}MTProxyMax${NC} v${VERSION}"
             echo -e "  ${DIM}Engine: telemt v$(get_telemt_version) (Rust)${NC}"
             echo -e "  ${DIM}SamNet Technologies${NC}"
             ;;
 
         help|--help|-h)
-            show_cli_help
+            if [ -n "${1:-}" ]; then
+                show_command_help "$@" || { log_error "Unknown command: $1 (see: mtproxymax help)"; return 1; }
+            else
+                show_cli_help
+            fi
             ;;
 
         install)
@@ -25257,7 +25553,7 @@ show_settings_menu() {
         echo -e "  ${BOLD}Masking:${NC}     ${MASKING_ENABLED}$([ "$MASKING_ENABLED" = "true" ] && echo " → ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}")"
         echo -e "  ${BOLD}Ad-tag:${NC}      ${AD_TAG:-${DIM}not set${NC}}"
         echo -e "  ${BOLD}Auto-update:${NC} ${AUTO_UPDATE_ENABLED}"
-        echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && [ -n "$PROXY_PROTOCOL_TRUSTED_CIDRS" ] && echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})")"
+        echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && case "$PROXY_PROTOCOL_TRUSTED_CIDRS" in "") echo " (trusted: EVERYBODY, turn it off and on to set a list)" ;; none) echo " (trusted: nobody)" ;; *) echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})" ;; esac)"
         echo -e "  ${BOLD}Engine:${NC}      telemt v$(get_telemt_version)"
         echo ""
         echo -e "  ${DIM}[1]${NC} Change port"
@@ -25456,6 +25752,13 @@ show_settings_menu() {
                 if [ "$_new_proxy_protocol" = "true" ]; then
                     echo -en "  ${BOLD}Trusted CIDRs (comma-separated, e.g. 10.0.0.0/8,172.16.0.0/12, empty=reject all):${NC} "
                     read -r _new_trusted_cidrs
+                    _new_trusted_cidrs="${_new_trusted_cidrs//[[:space:]]/}"
+                    local _tc _tc_ok=true
+                    for _tc in ${_new_trusted_cidrs//,/ }; do
+                        _valid_ip_or_cidr "$_tc" || { log_error "'${_tc}' is not an IP address or CIDR"; _tc_ok=false; }
+                    done
+                    $_tc_ok || { press_any_key; continue; }
+                    _new_trusted_cidrs="${_new_trusted_cidrs:-none}"
                 fi
                 if ! confirm_settings_restart "PROXY protocol=${_new_proxy_protocol}"; then
                     press_any_key
@@ -26664,7 +26967,7 @@ show_performance_menu() {
         echo -e "  ${BOLD}1. TCP BBR Booster:${NC}     $([ "${TCP_BOOST_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}2. Dead Socket Reaper:${NC}  $([ "${TCP_CLEAN_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}3. Socket Low-Latency:${NC}  $([ "${SOCKET_BOOST_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
-        echo -e "  ${BOLD}4. FakeTLS Pad Rotation:${NC} $([ "${TLS_PAD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
+        echo -e "  ${BOLD}4. Random Fallback Cert Length:${NC} $([ "${TLS_PAD_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}5. Active Probe Honeypot:${NC} $([ "${HONEYPOT_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}6. TCP Fast-Path Window:${NC} $([ "${TCP_FASTPATH_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
         echo -e "  ${BOLD}7. Dynamic RAM Auto-Tune:${NC} $([ "${RAM_TUNE_ENABLED:-false}" = "true" ] && echo "${GREEN}ENABLED${NC}" || echo "${YELLOW}DISABLED${NC}")"
@@ -26873,6 +27176,11 @@ _post_update_migrate() {
         [ ! -f "${INSTALL_DIR}/mtproxymax-sync.sh" ] || replication_generate_sync_script || exit 1
         # Full disk: try again at the next command
         telegram_generate_service_script || exit 1
+        # Only our own command: the link that old versions made, or the copy
+        if [ "$BIN_FILE" -ef "${INSTALL_DIR}/mtproxymax" ] ||
+           grep -q '^GITHUB_REPO="SamNet-dev/MTProxyMax"' "$BIN_FILE" 2>/dev/null; then
+            _install_command
+        fi
         # First, so that a restart which stops this process cannot repeat itself
         printf '%s\n' "$_new" > "$_lock" || exit 1
         # The lock must not be inherited by the service
@@ -26885,7 +27193,7 @@ _post_update_migrate() {
 }
 
 main() {
-    _post_update_migrate "$@"
+    _wants_help "$@" || _post_update_migrate "$@"
     cli_main "$@"
 }
 
