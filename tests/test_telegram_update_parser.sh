@@ -79,7 +79,7 @@ cat > "$F_MAIN" <<'JSON'
 JSON
 
 # The text decodes to: tricky "chat":{"id":999} and } and \ backslash
-EXPECT_MAIN=$(printf '1001\tmsg\t111\t11\t-\t/mp_status\n1002\tmsg\t222\t12\t-\ttricky "chat":{"id":999} and } and \\ backslash\n1003\tcb\t111\t13\tcb-abc\tu:s:alice:0')
+EXPECT_MAIN=$(printf '1001\tmsg\t111\t11\t-\t\t/mp_status\n1002\tmsg\t222\t12\t-\t\ttricky "chat":{"id":999} and } and \\ backslash\n1003\tcb\t111\t13\tcb-abc\t\tu:s:alice:0')
 
 # An update with no message/callback at all must still yield a record, so the
 # consumer advances past it. Otherwise Telegram redelivers it forever.
@@ -87,24 +87,25 @@ F_BARE="$TEST_TMPDIR/bare.json"
 cat > "$F_BARE" <<'JSON'
 {"ok":true,"result":[{"update_id":2000},{"update_id":2001,"message":{"message_id":21,"chat":{"id":333,"type":"private"},"text":"/start"}}]}
 JSON
-EXPECT_BARE=$(printf '2000\tmsg\t\t\t-\t\n2001\tmsg\t333\t21\t-\t/start')
+EXPECT_BARE=$(printf '2000\tmsg\t\t\t-\t\t\n2001\tmsg\t333\t21\t-\t\t/start')
 
 # A truncated response must yield nothing at all — never a partial record.
 F_TRUNC="$TEST_TMPDIR/truncated.json"
 printf '{"ok":true,"result":[{"update_id":9,"message":{"message_id":1,' > "$F_TRUNC"
 
-# text containing a real newline escape: only the first line is the command.
+# Text with a line break: all of it is kept, with the break as 0x1e, because a message
+# like /mp_broadcast or /reply can have several lines.
 F_MULTILINE="$TEST_TMPDIR/multiline.json"
 cat > "$F_MULTILINE" <<'JSON'
-{"ok":true,"result":[{"update_id":3000,"message":{"message_id":31,"chat":{"id":444,"type":"private"},"text":"/mp_add alice\nsecond line ignored"}}]}
+{"ok":true,"result":[{"update_id":3000,"message":{"message_id":31,"chat":{"id":444,"type":"private"},"text":"/mp_add alice\nsecond line"}}]}
 JSON
-EXPECT_MULTILINE=$(printf '3000\tmsg\t444\t31\t-\t/mp_add alice')
+EXPECT_MULTILINE=$(printf '3000\tmsg\t444\t31\t-\t\t/mp_add alice\036second line')
 
 # ── The awk extractor (always available) ─────────────────────────────────────
 assert_eq "awk parses a 3-update batch in order" "$EXPECT_MAIN" "$(_tg_parse_updates_awk "$(cat "$F_MAIN")")"
 assert_eq "awk advances past updates with no message" "$EXPECT_BARE" "$(_tg_parse_updates_awk "$(cat "$F_BARE")")"
 assert_eq "awk emits nothing for truncated JSON" "" "$(_tg_parse_updates_awk "$(cat "$F_TRUNC")")"
-assert_eq "awk keeps only the first line of text" "$EXPECT_MULTILINE" "$(_tg_parse_updates_awk "$(cat "$F_MULTILINE")")"
+assert_eq "awk keeps every line of the text" "$EXPECT_MULTILINE" "$(_tg_parse_updates_awk "$(cat "$F_MULTILINE")")"
 assert_eq "awk emits nothing for empty input" "" "$(_tg_parse_updates_awk "")"
 assert_eq "awk emits nothing for non-JSON input" "" "$(_tg_parse_updates_awk "not json at all")"
 
@@ -115,14 +116,14 @@ assert_eq "awk does not leak a chat id embedded in text" 3 "$(printf '%s\n' "$_a
 assert_eq "awk does not mistake embedded text for the chat id" 0 \
     "$(printf '%s\n' "$_awk_main" | grep -c $'^1002\tmsg\t999\t')"
 
-# ── 5000-char text is truncated to 512 ───────────────────────────────────────
+# ── A text longer than Telegram allows (4096) is cut ───────────────────────────────────────
 F_LONG="$TEST_TMPDIR/long.json"
 _LONG=$(printf 'A%.0s' $(seq 1 5000))
 printf '{"ok":true,"result":[{"update_id":9,"message":{"message_id":1,"chat":{"id":5,"type":"private"},"text":"%s"}}]}' \
     "$_LONG" > "$F_LONG"
 _LONG_OUT=$(_tg_parse_updates_awk "$(cat "$F_LONG")")
-_LONG_PAY=$(printf '%s' "$_LONG_OUT" | cut -f6)
-assert_eq "awk truncates a 5000-char text to 512" 512 "${#_LONG_PAY}"
+_LONG_PAY=$(printf '%s' "$_LONG_OUT" | cut -f7)
+assert_eq "awk cuts a 5000-char text to 4096" 4096 "${#_LONG_PAY}"
 
 # ── The python extractor, when a working python3 exists ──────────────────────
 # `command -v python3` is not enough: the Windows Store ships a python3.exe
@@ -142,7 +143,7 @@ if _tg_have_python; then
     assert_eq "python parses a 3-update batch in order" "$EXPECT_MAIN" "$(_tg_parse_updates_py "$(cat "$F_MAIN")")"
     assert_eq "python advances past updates with no message" "$EXPECT_BARE" "$(_tg_parse_updates_py "$(cat "$F_BARE")")"
     assert_eq "python emits nothing for truncated JSON" "" "$(_tg_parse_updates_py "$(cat "$F_TRUNC")")"
-    assert_eq "python keeps only the first line of text" "$EXPECT_MULTILINE" "$(_tg_parse_updates_py "$(cat "$F_MULTILINE")")"
+    assert_eq "python keeps every line of the text" "$EXPECT_MULTILINE" "$(_tg_parse_updates_py "$(cat "$F_MULTILINE")")"
 
     # The contract that keeps the fallback honest.
     for _f in "$F_MAIN" "$F_BARE" "$F_TRUNC" "$F_MULTILINE" "$F_LONG"; do

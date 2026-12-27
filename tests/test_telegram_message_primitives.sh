@@ -55,7 +55,7 @@ telegram_generate_service_script
 DAEMON="$INSTALL_DIR/mtproxymax-telegram.sh"
 PRIMS="$TEST_TMPDIR/prims.sh"
 : > "$PRIMS"
-for _fn in _tg_chunk_text _tg_send_pieces _tg_msg_id; do
+for _fn in _tg_chunk_text _tg_unescape _tg_send_pieces _tg_msg_id; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$PRIMS"
 done
 assert_eq "primitive extraction is valid bash" 0 \

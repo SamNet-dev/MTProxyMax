@@ -3,8 +3,8 @@
 #
 # The bot registers its command list with Telegram so clients render a tappable
 # "/" menu. Lists are scoped: everyone gets the public self-service commands,
-# admins get the admin control plane, superadmins additionally get the four
-# commands the dispatcher gates to superadmin.
+# resellers additionally get vouchers, superadmins get the admin control plane. That is
+# what the dispatcher accepts from each role.
 set -o pipefail
 
 if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
@@ -94,9 +94,7 @@ csv_count() { printf '%s' "$1" | tr ',' '\n' | grep -c .; }
 csv_uniq_count() { printf '%s' "$1" | tr ',' '\n' | sort -u | grep -c .; }
 
 PUBLIC="my_status,redeem,start,support,voucher"
-ADMIN="mp_add,mp_broadcast,mp_digest,mp_disable,mp_enable,mp_fleet,mp_health,mp_help,
-mp_limits,mp_link,mp_rotate,mp_secrets,mp_setlimit,mp_status,mp_traffic,mp_upstreams,mp_voucher,reply"
-ADMIN=$(printf '%s' "$ADMIN" | tr -d '\n')
+RESELLER="mp_voucher,$PUBLIC"
 SUPERADMIN="mp_add,mp_broadcast,mp_digest,mp_disable,mp_enable,mp_fleet,mp_health,mp_help,
 mp_limits,mp_link,mp_lockdown,mp_remove,mp_restart,mp_rotate,mp_secrets,mp_setlimit,mp_status,mp_traffic,mp_update,mp_upstreams,mp_voucher,reply"
 SUPERADMIN=$(printf '%s' "$SUPERADMIN" | tr -d '\n')
@@ -118,10 +116,10 @@ assert_eq "sync returns success" 0 "$?"
 assert_eq "all users get the public commands" "$PUBLIC" "$(sorted_csv "$(scope_commands -)")"
 assert_eq "root admin chat gets superadmin commands" "$SUPERADMIN" "$(sorted_csv "$(scope_commands 111)")"
 assert_eq "admins.conf superadmin gets superadmin commands" "$SUPERADMIN" "$(sorted_csv "$(scope_commands 222)")"
-assert_eq "reseller gets the reduced admin commands" "$ADMIN" "$(sorted_csv "$(scope_commands 333)")"
+assert_eq "reseller gets the public commands and vouchers" "$RESELLER" "$(sorted_csv "$(scope_commands 333)")"
 
 # The scoping guarantee: a reseller must not be shown privileged commands.
-for _c in mp_remove mp_restart mp_update mp_lockdown; do
+for _c in mp_add mp_link mp_broadcast reply mp_remove mp_restart mp_update mp_lockdown; do
     assert_eq "reseller is not offered /$_c" "" "$(scope_commands 333 | tr ',' '\n' | grep -x "$_c")"
 done
 # ...while the superadmin must be.

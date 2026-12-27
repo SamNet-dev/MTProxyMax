@@ -388,7 +388,7 @@ for _spec in restart:_ update:_ rotall:_ lockdown:on lockdown:off; do
 
     case "$_verb" in
         restart) _expected="restart" ;;
-        update) _expected="update" ;;
+        update) _expected="update --yes" ;;
         rotall) _expected="secret rotate --all" ;;
         lockdown) _expected="lockdown ${_target}" ;;
     esac
