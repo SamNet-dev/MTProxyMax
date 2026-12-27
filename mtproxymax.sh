@@ -391,23 +391,27 @@ log_error()   { echo -e "  ${RED}[${SYM_CROSS}]${NC} $1" >&2; }
 
 # Format bytes to human-readable
 format_bytes() {
-    local bytes=$1
-    [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
-    if [ -z "$bytes" ] || [ "$bytes" = "0" ]; then
-        echo "0 B"
-        return
+    local _text
+    _format_bytes_to _text "$1"
+    echo "$_text"
+}
+
+# The same into variable $1, without a process. Lists show hundreds of numbers.
+_format_bytes_to() {
+    local _b="$2" _div _unit _n
+    [[ "$_b" =~ ^[0-9]{1,18}$ ]] || _b=0
+    _b=$((10#$_b))
+    if [ "$_b" -lt 1024 ]; then printf -v "$1" '%s B' "$_b"; return 0; fi
+    if [ "$_b" -lt 1048576 ]; then
+        _n=$(((_b * 10 + 512) / 1024))
+        printf -v "$1" '%d.%d KB' "$((_n / 10))" "$((_n % 10))"
+        return 0
     fi
-    if [ "$bytes" -lt 1024 ] 2>/dev/null; then
-        echo "${bytes} B"
-    elif [ "$bytes" -lt 1048576 ] 2>/dev/null; then
-        echo "$(awk -v b="$bytes" 'BEGIN {printf "%.1f", b/1024}') KB"
-    elif [ "$bytes" -lt 1073741824 ] 2>/dev/null; then
-        echo "$(awk -v b="$bytes" 'BEGIN {printf "%.2f", b/1048576}') MB"
-    elif [ "$bytes" -lt 1099511627776 ] 2>/dev/null; then
-        echo "$(awk -v b="$bytes" 'BEGIN {printf "%.2f", b/1073741824}') GB"
-    else
-        echo "$(awk -v b="$bytes" 'BEGIN {printf "%.2f", b/1099511627776}') TB"
-    fi
+    if [ "$_b" -lt 1073741824 ]; then _div=1048576 _unit=MB
+    elif [ "$_b" -lt 1099511627776 ]; then _div=1073741824 _unit=GB
+    else _div=1099511627776 _unit=TB; fi
+    _n=$((_b / _div * 100 + (_b % _div * 100 + _div / 2) / _div))
+    printf -v "$1" '%d.%02d %s' "$((_n / 100))" "$((_n % 100))" "$_unit"
 }
 
 format_human_bytes() {
@@ -1926,6 +1930,7 @@ TOML_EOF
 
     # Append enabled secrets, and per-user limits (only sections with non-zero values)
     local i label value users="" conns="" ips="" quota="" expires="" adtags=""
+    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" != "engine" ] || _engine_quota_values
     for i in "${!SECRETS_LABELS[@]}"; do
         label="${SECRETS_LABELS[$i]}"
         value="${SECRETS_EXPIRES[$i]:-0}"
@@ -1943,7 +1948,7 @@ TOML_EOF
             ips+="${label} = ${_VALID_VALUE}"$'\n'
         fi
         if _valid_uint_limit "${SECRETS_QUOTA[$i]:-0}" 9223372036854775807 && [ "$_VALID_VALUE" != "0" ]; then
-            quota+="${label} = ${_VALID_VALUE}"$'\n'
+            quota+="${label} = ${_EQ["$label"]:-$_VALID_VALUE}"$'\n'
         fi
         value="${SECRETS_AD_TAGS[$i]:-}"
         value="${value//[[:space:]]/}"
@@ -2349,10 +2354,13 @@ get_user_stats() {
 
 
 # Batch-load cumulative stats for ALL users in one pass (avoids N*8 forks)
-# Populates: _batch_cum_in[label], _batch_cum_out[label], _batch_cum_conns[label]
-declare -A _batch_cum_in _batch_cum_out _batch_cum_conns
+# Populates: _batch_cum_in[label], _batch_cum_out[label], _batch_cum_conns[label],
+# _batch_live[label] (both directions since the engine start) and _batch_live_ok
+declare -A _batch_cum_in _batch_cum_out _batch_cum_conns _batch_live
+_batch_live_ok=false
 _load_all_cumulative_user_stats() {
-    _batch_cum_in=(); _batch_cum_out=(); _batch_cum_conns=()
+    _batch_cum_in=(); _batch_cum_out=(); _batch_cum_conns=(); _batch_live=()
+    _batch_live_ok=false
     local _stats_dir="${INSTALL_DIR}/relay_stats"
     local _ut_file="${_stats_dir}/user_traffic"
     local _snap_file="${_stats_dir}/user_traffic_snapshot"
@@ -2385,11 +2393,17 @@ _load_all_cumulative_user_stats() {
 
     # Extract all per-user stats in a single awk pass
     if [ -n "$_m" ]; then
+        local _li _lo _free=false
+        _batch_live_ok=true
+        # Traffic of free hours that is not on the disk yet does not count either
+        ! _in_free_window || _free=true
         while IFS='|' read -r _l _li _lo _lc; do
+            _batch_live["$_l"]=$((_li + _lo))
             local si=${_snap_in["$_l"]:-0} so=${_snap_out["$_l"]:-0}
             local di=$((_li - si)) doo=$((_lo - so))
             [ "$di" -lt 0 ] 2>/dev/null && di=$_li
             [ "$doo" -lt 0 ] 2>/dev/null && doo=$_lo
+            [ "$_free" = false ] || { di=0; doo=0; }
             _batch_cum_in["$_l"]=$(( ${_saved_in["$_l"]:-0} + di ))
             _batch_cum_out["$_l"]=$(( ${_saved_out["$_l"]:-0} + doo ))
             _batch_cum_conns["$_l"]=${_lc:-0}
@@ -2531,6 +2545,12 @@ flush_traffic_to_disk() {
     local _metrics _have_metrics=false
     _metrics=$(_fetch_metrics 2>/dev/null || curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" 2>/dev/null || true)
     [ -n "$_metrics" ] && _have_metrics=true
+    # Nothing new to add. The snapshots must stay as they are: with zeros in them, an
+    # engine that only did not answer for a moment would have all its traffic added again.
+    if ! $_have_metrics; then
+        exec 9>&-
+        return 0
+    fi
 
     if $_have_metrics; then
         # Global traffic delta
@@ -2546,25 +2566,7 @@ flush_traffic_to_disk() {
 
         # Per-user traffic delta
         local in_happy="false"
-        if [ -n "${HAPPY_HOURS_WINDOW:-}" ] && check_in_happy_hours "${HAPPY_HOURS_WINDOW}" 2>/dev/null; then
-            in_happy="true"
-        fi
-        if [ -f "${INSTALL_DIR}/calendar.conf" ]; then
-            local wp="false" hb="false"
-            source "${INSTALL_DIR}/calendar.conf" 2>/dev/null || true
-            if [ "$wp" = "true" ]; then
-                local dow; dow=$(date +%u 2>/dev/null || echo 1)
-                if [ "$dow" -eq 5 ] || [ "$dow" -eq 6 ] || [ "$dow" -eq 7 ]; then
-                    in_happy="true"
-                fi
-            fi
-            if [ "$hb" = "true" ]; then
-                local md; md=$(date +%m-%d 2>/dev/null || echo "")
-                case "$md" in
-                    01-01|03-21|10-31|12-25|12-31) in_happy="true" ;;
-                esac
-            fi
-        fi
+        ! _in_free_window || in_happy="true"
         # One pass over the metrics: an awk per user took seconds with 300 users
         local transport _i _o
         local -A _live_in=() _live_out=()
@@ -2577,6 +2579,8 @@ flush_traffic_to_disk() {
             END {for(u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u]}')
         while IFS='|' read -r label transport; do
             [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+            # Somebody who is off counts as long as the engine still knows the traffic
+            [ "$transport" != off ] || [ -n "${_live_in[$label]:-}" ] || continue
             local ui uo
             ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
             [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
@@ -2593,15 +2597,13 @@ flush_traffic_to_disk() {
             _fu_snap_out["$label"]=$uo
         done < <(
             if [ -f "$SECRETS_FILE" ]; then
-                awk -F'|' '$2 != "" && $4 == "true" {print $1 "|native"}' "$SECRETS_FILE"
+                awk -F'|' '$2 != "" {print $1 "|" ($4 == "true" ? "native" : "off")}' "$SECRETS_FILE"
             fi
             if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
                 list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
             fi
         )
     fi
-    # If metrics unavailable, still save existing cumulative (don't lose what we have)
-    # Snapshot resets to 0 so next session starts fresh
 
     # Write cumulative traffic
     local _tmp
@@ -2616,44 +2618,507 @@ flush_traffic_to_disk() {
     done
     mv "$_tmp" "$_utf" 2>/dev/null || rm -f "$_tmp"
 
-    # Write per-user snapshot (reset to 0 if metrics were unavailable)
+    # Write per-user snapshot
     _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    if $_have_metrics; then
-        for _l in "${!_fu_snap_in[@]}"; do
-            echo "${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}" >> "$_tmp"
-        done
-    else
-        for _l in "${!_fu_cum_in[@]}"; do
-            echo "${_l}|0|0" >> "$_tmp"
-        done
-    fi
+    for _l in "${!_fu_snap_in[@]}"; do
+        echo "${_l}|${_fu_snap_in[$_l]}|${_fu_snap_out[$_l]}" >> "$_tmp"
+    done
     mv "$_tmp" "$_snap" 2>/dev/null || rm -f "$_tmp"
 
-    # Write global snapshot (reset to 0 if metrics were unavailable)
+    # Write global snapshot
     _tmp=$(_mktemp "${_stats_dir}") || { exec 9>&-; return; }
-    if $_have_metrics; then
-        echo "${cur_gin}|${cur_gout}" > "$_tmp"
-    else
-        echo "0|0" > "$_tmp"
-    fi
+    echo "${cur_gin}|${cur_gout}" > "$_tmp"
     mv "$_tmp" "${_stats_dir}/global_traffic_snapshot" 2>/dev/null || rm -f "$_tmp"
-    echo "flush" >> "${_stats_dir}/.traffic_reset_pending"
+    # The files now include every reset before this flush, so one entry is enough
+    echo "flush" > "${_stats_dir}/.traffic_reset_pending"
     exec 9>&-  # Release lock
+}
+
+# ── Who is turned off, and why ──
+# A user turned off by an admin stays off. One turned off because the date, the quota or
+# a shared pool was used up comes back when that is over (reset, renewal, extension).
+# secrets.conf keeps its format; the reason is in secrets_disabled.conf:
+#   label|admin   label|expiry   label|quota   label|pool
+declare -A _OFF_REASON=() _LIMIT_FLAGS=() _POOL_FULL=() _POOL_TEXT=()
+_WHY="" _HIT="" _LIMIT_NOW=""
+_OFF_FOR_LIMIT=() _OFF_BY_HAND=() _TURNED_ON=()
+
+_load_off_reasons() {
+    local _l _r
+    _OFF_REASON=()
+    [ -f "${INSTALL_DIR}/secrets_disabled.conf" ] || return 0
+    while IFS='|' read -r _l _r || [ -n "$_l" ]; do
+        [ -n "$_l" ] || continue
+        case "$_r" in admin | expiry | quota | pool) _OFF_REASON["$_l"]="$_r" ;; esac
+    done < "${INSTALL_DIR}/secrets_disabled.conf"
+}
+
+# Usage: _set_off_reasons <label> <reason, or empty to forget it> [<label> <reason> ...]
+_set_off_reasons() {
+    local _file="${INSTALL_DIR}/secrets_disabled.conf" _lock _l _text="" _rc=0
+    [ "$#" -ge 2 ] || return 0
+    mkdir -p "$STATS_DIR" 2>/dev/null || true
+    _take_file_lock "${STATS_DIR}/.secrets_disabled.lock" || return 1
+    _lock="$_LOCK_FD"
+    _load_off_reasons
+    while [ "$#" -ge 2 ]; do
+        if [ -n "$2" ]; then _OFF_REASON["$1"]="$2"; else unset "_OFF_REASON[$1]"; fi
+        shift 2
+    done
+    for _l in "${!_OFF_REASON[@]}"; do _text+="${_l}|${_OFF_REASON[$_l]}"$'\n'; done
+    [ -z "$_text" ] && [ ! -e "$_file" ] || _replace_file_checked "$_file" "$_text" || _rc=1
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
+
+# Is expiry $1 over? $2 is the time now as YYYY-MM-DDTHH:MM:SSZ. A date that does not
+# exist counts as over: the user is kept off until it is corrected.
+_expiry_passed() {
+    local _e
+    _valid_expiry "${1:-0}" || return 0
+    _e="$_VALID_VALUE"
+    [ "$_e" != 0 ] || return 1
+    # The usual form compares as text, without a process per user
+    if [ "${#_e}" -eq 20 ]; then [[ ! "$_e" > "$2" ]]; return; fi
+    _e=$(_iso_to_epoch "$_e")
+    [ "$_e" -gt 0 ] && [ "$_e" -le "$(date +%s)" ]
+}
+
+# Whole days until expiry $1, for the time $2 (epoch). Sets _DAYS_LEFT: empty without a
+# usable date, -1 when it has passed; _EXPIRY_EPOCH is the date itself. Without a process
+# per user for the usual form.
+_days_left() {
+    local _y _m _d _t
+    _DAYS_LEFT="" _EXPIRY_EPOCH=0
+    [ "${1:-0}" != 0 ] && _valid_expiry "$1" && [ "$_VALID_VALUE" != 0 ] || return 0
+    if [[ "$_VALID_VALUE" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$ ]]; then
+        _y=$((10#${BASH_REMATCH[1]})) _m=$((10#${BASH_REMATCH[2]})) _d=$((10#${BASH_REMATCH[3]}))
+        _t=$((10#${BASH_REMATCH[4]} * 3600 + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]}))
+        # Days since 1970; the year starts in March, so the leap day is its last day
+        if [ "$_m" -le 2 ]; then _y=$((_y - 1)) _m=$((_m + 9)); else _m=$((_m - 3)); fi
+        _t=$((_t + (_y * 365 + _y / 4 - _y / 100 + _y / 400 + (153 * _m + 2) / 5 + _d - 719469) * 86400))
+    else
+        _t=$(_iso_to_epoch "$_VALID_VALUE")
+        [ "$_t" -gt 0 ] || return 0
+    fi
+    _EXPIRY_EPOCH="$_t"
+    if [ "$_t" -le "$2" ]; then _DAYS_LEFT=-1; else _DAYS_LEFT=$(((_t - $2) / 86400)); fi
+}
+
+# Read everything _limit_hit and _why_off need: reasons, traffic and pools
+_load_limit_state() {
+    local _name _limit _members _notes _m _sum _line
+    local -a _list
+    _LIMIT_NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    _POOL_FULL=() _POOL_TEXT=() _LIMIT_FLAGS=()
+    _load_off_reasons
+    _load_all_cumulative_user_stats 2>/dev/null || true
+    if [ -f "${STATS_DIR}/.quota_alerts_sent" ]; then
+        while read -r _line; do
+            [ -z "$_line" ] || _LIMIT_FLAGS["$_line"]=1
+        done < "${STATS_DIR}/.quota_alerts_sent"
+    fi
+    [ -s "${INSTALL_DIR}/pools.conf" ] || return 0
+    while IFS='|' read -r _name _limit _members _notes || [ -n "$_name" ]; do
+        [[ "$_limit" =~ ^[0-9]+$ ]] && [ "$_limit" -gt 0 ] || continue
+        IFS=',' read -ra _list <<< "$_members"
+        _sum=0
+        for _m in "${_list[@]}"; do
+            [ -z "$_m" ] || _sum=$((_sum + ${_batch_cum_in["$_m"]:-0} + ${_batch_cum_out["$_m"]:-0}))
+        done
+        [ "$_sum" -ge "$_limit" ] || continue
+        for _m in "${_list[@]}"; do [ -z "$_m" ] || _POOL_FULL["$_m"]="$_name"; done
+        _POOL_TEXT["$_name"]="$(format_bytes "$_sum") of $(format_bytes "$_limit")"
+    done < "${INSTALL_DIR}/pools.conf"
+}
+
+# Which limit does user $1 (an index) exceed now? Sets _HIT to expiry, quota, pool or
+# nothing, and _USED to the traffic. Needs _load_limit_state.
+_limit_hit() {
+    local _l="${SECRETS_LABELS[$1]}" _q="${SECRETS_QUOTA[$1]:-0}"
+    _HIT=""
+    _USED=$((${_batch_cum_in["$_l"]:-0} + ${_batch_cum_out["$_l"]:-0}))
+    if _expiry_passed "${SECRETS_EXPIRES[$1]:-0}" "$_LIMIT_NOW"; then _HIT=expiry
+    elif [ "$_q" -gt 0 ] && [ "$_USED" -ge "$_q" ]; then _HIT=quota
+    elif [ -n "${_POOL_FULL["$_l"]:-}" ]; then _HIT=pool
+    fi
+}
+
+# Why is user $1 (an index) off? Sets _WHY. Older versions stored no reason: there, a
+# passed date or their own "quota used up" mark (label|100) tells; anything else counts
+# as turned off by an admin, so an update never turns users on.
+_why_off() {
+    local _l="${SECRETS_LABELS[$1]}"
+    _WHY="${_OFF_REASON["$_l"]:-}"
+    [ -z "$_WHY" ] || return 0
+    _limit_hit "$1"
+    _WHY=admin
+    case "$_HIT" in
+        expiry) _WHY=expiry ;;
+        quota) [ -z "${_LIMIT_FLAGS["${_l}|100"]:-}" ] || _WHY=quota ;;
+    esac
+}
+
+# Before a change that can lift a limit: which of the users $@ are off, and why? Fills
+# _OFF_FOR_LIMIT and _OFF_BY_HAND. Costs nothing when none of them is off.
+_note_who_is_off() {
+    local _i _any=false
+    local -A _want=()
+    _OFF_FOR_LIMIT=() _OFF_BY_HAND=()
+    for _i in "$@"; do _want["$_i"]=1; done
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        [ -n "${_want["${SECRETS_LABELS[$_i]}"]:-}" ] && [ "${SECRETS_ENABLED[$_i]}" != true ] || continue
+        [ "$_any" = true ] || _load_limit_state
+        _any=true
+        _why_off "$_i"
+        if [ "$_WHY" = admin ]; then _OFF_BY_HAND+=("${SECRETS_LABELS[$_i]}")
+        else _OFF_FOR_LIMIT+=("${SECRETS_LABELS[$_i]}"); fi
+    done
+}
+
+# After that change: turn the users of _OFF_FOR_LIMIT on again that are within all their
+# limits now, and say who stays off. Fills _TURNED_ON. The caller reloads the config.
+_turn_on_if_allowed() {
+    local _i _l
+    local -a _clear=()
+    local -A _want=()
+    _TURNED_ON=()
+    if [ ${#_OFF_BY_HAND[@]} -gt 0 ]; then
+        log_warn "Still off, because an admin turned them off: ${_OFF_BY_HAND[*]}. To change that: mtproxymax secret enable <label>"
+    fi
+    [ ${#_OFF_FOR_LIMIT[@]} -gt 0 ] || return 0
+    for _l in "${_OFF_FOR_LIMIT[@]}"; do _want["$_l"]=1; done
+    _load_limit_state
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}"
+        [ -n "${_want["$_l"]:-}" ] && [ "${SECRETS_ENABLED[$_i]}" != true ] || continue
+        _limit_hit "$_i"
+        if [ -z "$_HIT" ]; then
+            SECRETS_ENABLED[$_i]="true"
+            _TURNED_ON+=("$_l"); _clear+=("$_l" "")
+        else
+            [ "$_HIT" = "${_OFF_REASON["$_l"]:-}" ] || _clear+=("$_l" "$_HIT")
+            log_warn "'${_l}' stays off: $(_limit_text "$_HIT")"
+        fi
+    done
+    [ ${#_TURNED_ON[@]} -eq 0 ] || save_secrets || return 1
+    _set_off_reasons "${_clear[@]}" || true
+    [ ${#_TURNED_ON[@]} -eq 0 ] || {
+        log_success "Turned on again: ${_TURNED_ON[*]}"
+        audit_log "secret on again: ${_TURNED_ON[*]}"
+    }
+}
+
+_limit_text() {
+    case "$1" in
+        expiry) echo "its expiry date has passed" ;;
+        quota) echo "its data quota is used up" ;;
+        pool) echo "its shared quota pool is used up" ;;
+    esac
+}
+
+# A user that an admin turns on although a limit is still exceeded is turned off again
+# by the next check. Say so. $1 is the label.
+_warn_if_over_limit() {
+    local _i
+    _i=$(_get_secret_idx "$1")
+    [ "$_i" != "-1" ] || return 0
+    _load_limit_state
+    _limit_hit "$_i"
+    case "$_HIT" in
+        "") return 0 ;;
+        expiry) log_warn "'${1}' is turned off again within 5 minutes, because $(_limit_text expiry). Extend it: mtproxymax secret extend ${1} <days>" ;;
+        quota) log_warn "'${1}' is turned off again within 5 minutes, because $(_limit_text quota). Reset it (mtproxymax secret reset-traffic ${1}) or raise it (mtproxymax secret setlimit ${1} quota <size>)" ;;
+        pool) log_warn "'${1}' is turned off again within 5 minutes, because $(_limit_text pool). Raise it: mtproxymax pool create ${_POOL_FULL["$1"]} <limit>" ;;
+    esac
+}
+
+# Lines "• ..." for a Telegram message, at most 30 of them ($1: lines ending in \n)
+_short_list() {
+    local _n _max=30
+    _n=$(printf '%b' "$1" | grep -c . || true)
+    if [ "${_n:-0}" -le "$_max" ]; then printf '%s' "$1"; return; fi
+    printf '%b' "$1" | head -n "$_max" | sed 's/\\/\\\\/g; s/$/\\n/' | tr -d '\n'
+    printf '… and %s more\\n' "$((_n - _max))"
+}
+
+# The regular check (sweep, every 5 minutes): turn off everybody over a limit, turn on
+# again who was off only for a limit that is over, warn at 80% of a quota. Works with one
+# read of the traffic, one save and one reload, however many users there are.
+secret_enforce_limits() {
+    local _i _l _q _pct _flags="" _old_flags _changed=false _may_turn_on=true _m
+    local _t_exp="" _t_quota="" _t_warn="" _t_on="" _n_exp=0
+    local -a _before=() _after=()
+    local -A _pools_hit=() _log=()
+    local _tg="${TELEGRAM_ENABLED:-false}" _e _u _of
+
+    load_secrets
+    flush_traffic_to_disk 2>/dev/null || true
+    _load_limit_state
+    # Without live counters the usage is only a lower bound. On a replication slave the
+    # users belong to the master, which knows the whole usage.
+    [ "$_batch_live_ok" = true ] && [ "${REPLICATION_ROLE:-standalone}" != slave ] || _may_turn_on=false
+
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}"
+        _q="${SECRETS_QUOTA[$_i]:-0}"
+        _limit_hit "$_i"
+        if [ "$_q" -gt 0 ]; then
+            if [ "$_USED" -ge "$((_q - _q / 5))" ]; then
+                _flags+="${_l}|80"$'\n'
+                if [ "$_tg" = true ] && [ -z "$_HIT" ] && [ "${SECRETS_ENABLED[$_i]}" = true ] && [ -z "${_LIMIT_FLAGS["${_l}|80"]:-}" ]; then
+                    _pct=$(awk -v u="$_USED" -v q="$_q" 'BEGIN { printf "%d", u * 100 / q }')
+                    _t_warn+="• *$(escape_md "$_l")* has used $(format_bytes "$_USED") of $(format_bytes "$_q") (${_pct}%)\n"
+                fi
+            fi
+        fi
+        if [ "${SECRETS_ENABLED[$_i]}" = true ]; then
+            if [ -z "$_HIT" ]; then
+                [ -z "${_OFF_REASON["$_l"]:-}" ] || _after+=("$_l" "")
+                continue
+            fi
+            SECRETS_ENABLED[$_i]="false"
+            _changed=true
+            _before+=("$_l" "$_HIT")
+            _log["$_HIT"]+=" ${_l}"
+            # "_" is the only character of a label that Markdown reads
+            _e="${_l//_/\\_}"
+            case "$_HIT" in
+                expiry) _n_exp=$((_n_exp + 1)); _t_exp+="• *${_e}* (exp: ${SECRETS_EXPIRES[$_i]%%T*})\n" ;;
+                quota)
+                    _format_bytes_to _u "$_USED"; _format_bytes_to _of "$_q"
+                    _t_quota+="• *${_e}* used ${_u} of ${_of}\n"
+                    ;;
+                pool) _pools_hit["${_POOL_FULL["$_l"]}"]+=" ${_e}" ;;
+            esac
+            continue
+        fi
+        # _why_off runs _limit_hit again only for users without a stored reason
+        _why_off "$_i"
+        if [ "$_WHY" = admin ]; then
+            [ -n "${_OFF_REASON["$_l"]:-}" ] || _before+=("$_l" admin)
+        elif [ -n "$_HIT" ]; then
+            [ "${_OFF_REASON["$_l"]:-}" = "$_HIT" ] || _before+=("$_l" "$_HIT")
+        elif [ "$_may_turn_on" = true ]; then
+            SECRETS_ENABLED[$_i]="true"
+            _changed=true
+            _after+=("$_l" "")
+            _log[on]+=" ${_l}"
+            _t_on+="• *${_l//_/\\_}*\n"
+        fi
+    done
+
+    # The reason goes first: a crash in between must not leave a user off for ever
+    _set_off_reasons "${_before[@]}" || true
+    if [ "$_changed" = true ]; then
+        save_secrets || return 1
+        reload_proxy_config || return 1
+    fi
+    _set_off_reasons "${_after[@]}" || true
+    _old_flags=$(cat "${STATS_DIR}/.quota_alerts_sent" 2>/dev/null || true)
+    [ "${_flags%$'\n'}" = "$_old_flags" ] || _replace_file_checked "${STATS_DIR}/.quota_alerts_sent" "$_flags" || true
+    for _m in "${!_log[@]}"; do
+        if [ "$_m" = on ]; then _e="auto-enable (within the limits again):${_log[$_m]}"
+        else _e="auto-disable ($(_limit_text "$_m")):${_log[$_m]}"; fi
+        audit_log "$_e"
+        log_info "$_e"
+    done
+
+    [ "$_tg" = "true" ] || return 0
+    [ -z "$_t_exp" ] || telegram_send_message "⏳ *Expired Secrets Deactivated*\n\nAutomatically disabled ${_n_exp} user secret(s) whose expiration date passed:\n$(_short_list "$_t_exp")" || true
+    [ -z "$_t_quota" ] || telegram_send_message "🔴 *Quota Exceeded — Auto-disabled*\n\n$(_short_list "$_t_quota")\nBack on after a traffic reset or a higher quota: \`mtproxymax secret reset-traffic <label>\`" || true
+    for _m in "${!_pools_hit[@]}"; do
+        telegram_send_message "⚠️ *Shared Quota Pool Exceeded*\n\nPool *$(escape_md "$_m")* used ${_POOL_TEXT["$_m"]}. Paused:${_pools_hit["$_m"]}" || true
+    done
+    [ -z "$_t_warn" ] || telegram_send_message "⚠️ *Quota Warning*\n\n$(_short_list "$_t_warn")" || true
+    [ -z "$_t_on" ] || telegram_send_message "✅ *Access Restored*\n\nWithin their limits again:\n$(_short_list "$_t_on")" || true
+}
+
+# ── Data that belongs to a label ──
+# Usage, reset day, tags and so on are stored by label. $1 has one "old|new" line per
+# renamed user, or "old|" for a user that is gone or whose name is used anew.
+_move_user_data() {
+    local _map="$1" _f _tmp _metrics _live=""
+    mkdir -p "$STATS_DIR" 2>/dev/null || true
+    _metrics=$(_fetch_metrics 2>/dev/null) || _metrics=""
+    # The engine keeps counting under a name it has seen; what it counted so far is not
+    # traffic of the user that has this name now.
+    [ -z "$_metrics" ] || _live=$(printf '%s\n' "$_metrics" | awk '
+        function user(s,  p, q) { p = index(s, "user=\""); if (!p) return ""; s = substr(s, p + 6); q = index(s, "\""); return q ? substr(s, 1, q - 1) : "" }
+        /^telemt_user_octets_from_client_total\{/ { i[user($0)] += $NF; a[user($0)] = 1 }
+        /^telemt_user_octets_to_client_total\{/ { o[user($0)] += $NF; a[user($0)] = 1 }
+        END { for (u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u] }')
+
+    exec 9>"${STATS_DIR}/.traffic.lock"
+    if ! _lock_fd 9 15; then
+        exec 9>&-
+        log_warn "Traffic data is in use; the counters of the changed user were not moved"
+        return 1
+    fi
+    for _f in "$_QUOTA_RESET_FILE" "$_QUOTA_RESET_LOG" "$_AUTO_ROTATE_LOG" "$_TAGS_FILE" \
+        "${INSTALL_DIR}/secrets_disabled.conf" "${STATS_DIR}/user_traffic" \
+        "${STATS_DIR}/user_traffic_snapshot" "${STATS_DIR}/.quota_alerts_sent" \
+        "${STATS_DIR}/.engine_quota_seen" "${STATS_DIR}/.expiry_alerts_sent"; do
+        [ -s "$_f" ] || continue
+        _tmp=$(_mktemp "$(dirname "$_f")") || continue
+        # .expiry_alerts_sent separates with a colon
+        if awk '
+            NR == FNR { p = index($0, "|"); if (p) { l = substr($0, 1, p - 1); to[l] = substr($0, p + 1); if (to[l] != "") taken[to[l]] = 1 } next }
+            { match($0, /^[A-Za-z0-9_-]*/); l = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1) }
+            l in to { if (to[l] != "") print to[l] rest; next }
+            l in taken { next }
+            { print }
+        ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then
+            mv -f "$_tmp" "$_f"
+        else
+            rm -f "$_tmp"
+        fi
+    done
+    # Start both names at what the engine has counted under them
+    _f="${STATS_DIR}/user_traffic_snapshot"
+    if _tmp=$(_mktemp "$STATS_DIR"); then
+        printf '%s\n%s\n' "$_map" "$_live" | awk -F'|' -v snap="$_f" '
+            NF == 2 && $1 != "" { mine[$1] = 1; if ($2 != "") mine[$2] = 1; next }
+            NF == 3 && ($1 in mine) { print; done[$1] = 1 }
+            END { while ((getline line < snap) > 0) { split(line, p, "|"); if (!(p[1] in mine)) print line } }
+        ' > "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+    fi
+    # The files hold the whole truth now; the service reads them again
+    echo flush > "${STATS_DIR}/.traffic_reset_pending"
+    exec 9>&-
+
+    _f="${INSTALL_DIR}/pools.conf"
+    if [ -s "$_f" ] && _tmp=$(_mktemp "$INSTALL_DIR"); then
+        if awk -F'|' '
+            NR == FNR { p = index($0, "|"); if (p) to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
+            BEGIN { OFS = "|" }
+            { n = split($3, m, ","); s = ""
+              for (i = 1; i <= n; i++) { x = (m[i] in to) ? to[m[i]] : m[i]; if (x != "") s = s (s == "" ? "" : ",") x }
+              $3 = s; print }
+        ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then mv -f "$_tmp" "$_f"; else rm -f "$_tmp"; fi
+    fi
+    # The owner of a voucher follows a rename, so the customer still finds the account.
+    # The record of a removed user stays: it says who used the code.
+    _f="$VOUCHERS_FILE"
+    if [ -s "$_f" ] && [[ $'\n'"$_map"$'\n' =~ \|[A-Za-z0-9_-] ]] && _take_file_lock "${_f}.lock" 15; then
+        local _lock="$_LOCK_FD"
+        _tmp=$(_mktemp "$INSTALL_DIR") &&
+            if awk -F'|' '
+                NR == FNR { p = index($0, "|"); if (p && substr($0, p + 1) != "") to[substr($0, 1, p - 1)] = substr($0, p + 1); next }
+                BEGIN { OFS = "|" }
+                $9 in to { $9 = to[$9] }
+                { print }
+            ' - "$_f" > "$_tmp" <<< "$_map" && ! cmp -s "$_tmp" "$_f"; then mv -f "$_tmp" "$_f"; else rm -f "$_tmp"; fi
+        _release_file_lock "$_lock"
+    fi
+    return 0
+}
+
+# ── Engine quota mode ──
+# The engine counts from 0 each time it starts and knows nothing about a traffic reset or
+# free hours. So it does not get the quota itself, but what the user has left plus what
+# the engine has counted for this user already. Fills _EQ[label] with that number.
+# .engine_quota_seen holds the start time of the engine ("#..."), then
+# label|metric|offset: metric + offset is the engine's own count.
+declare -A _EQ=()
+_engine_quota_values() {
+    local _file="${STATS_DIR}/.engine_quota_seen" _start _known="" _new=true _l _m _o _i _q _slack=0 _text
+    local -A _last=() _off=()
+    _EQ=()
+    _load_all_cumulative_user_stats 2>/dev/null || true
+    _start=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER_NAME" 2>/dev/null) || _start=""
+    if [ -f "$_file" ]; then
+        while IFS='|' read -r _l _m _o; do
+            case "$_l" in "#"*) _known="${_l#\#}"; continue ;; esac
+            [[ "$_m" =~ ^[0-9]+$ ]] && [[ "$_o" =~ ^-?[0-9]+$ ]] || continue
+            _last["$_l"]="$_m" _off["$_l"]="$_o"
+        done < "$_file"
+        [ "$_known" != "$_start" ] || _new=false
+    fi
+    # During free hours nobody may be cut off
+    ! _in_free_window || _slack=1099511627776
+    _text="#${_start}"$'\n'
+    for _i in "${!SECRETS_LABELS[@]}"; do
+        _l="${SECRETS_LABELS[$_i]}" _q="${SECRETS_QUOTA[$_i]:-0}"
+        [ "${SECRETS_ENABLED[$_i]}" = true ] && [ "$_q" -gt 0 ] || continue
+        _m="${_batch_live["$_l"]:-0}"
+        if [ "$_batch_live_ok" != true ]; then
+            # The engine does not run or does not answer; it may start at 0 any moment
+            _m=0 _o=0
+        elif [ "$_new" = true ]; then
+            # Since its start the engine has counted what the metrics show
+            _o=0
+        elif [ -z "${_last["$_l"]:-}" ]; then
+            # New in the config: the engine starts to count now
+            _o=$((-_m))
+        else
+            # The metrics forget an idle user after a day, the quota counter does not
+            _o="${_off["$_l"]}"
+            [ "$_m" -ge "${_last["$_l"]}" ] || _o=$((_o + _last["$_l"]))
+        fi
+        _text+="${_l}|${_m}|${_o}"$'\n'
+        _q=$((_q - ${_batch_cum_in["$_l"]:-0} - ${_batch_cum_out["$_l"]:-0} + _m + _o + _slack))
+        # The engine reads 0 as "nothing left" too, but a number below 1 is an error
+        [ "$_q" -ge 1 ] || _q=1
+        _EQ["$_l"]="$_q"
+    done
+    [ "$_batch_live_ok" != true ] || [ -z "$_start" ] || {
+        mkdir -p "$STATS_DIR" 2>/dev/null || true
+        _replace_file_checked "$_file" "$_text" || true
+    }
+}
+
+# Give the engine new numbers when they changed: after its restart, during free hours.
+_engine_quota_refresh() {
+    local _l _want _have
+    [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ] && is_proxy_running || return 0
+    [ ! -e "${CONFIG_DIR}/.web-import.json" ] || return 0
+    _engine_quota_values
+    _want=$(for _l in "${!_EQ[@]}"; do echo "${_l} = ${_EQ["$_l"]}"; done | LC_ALL=C sort)
+    _have=$(awk '/^\[/ { on = ($0 == "[access.user_data_quota]"); next } on && /=/' "${CONFIG_DIR}/config.toml" 2>/dev/null | LC_ALL=C sort)
+    [ "$_want" = "$_have" ] || reload_proxy_config
 }
 
 # ── Section 8: Secret Management ─────────────────────────────
 
+# Check limits before anything is changed. Every argument may be empty (= not given).
+# Usage: _check_limits <conns> <ips> <quota> <expires>; sets _LIM_CONNS, _LIM_IPS,
+# _LIM_QUOTA and _LIM_EXPIRES to the values to store.
+_check_limits() {
+    _LIM_CONNS="${1:-}" _LIM_IPS="${2:-}" _LIM_QUOTA="${3:-}" _LIM_EXPIRES="${4:-}"
+    if [ -n "$_LIM_CONNS" ]; then
+        _valid_uint_limit "$_LIM_CONNS" || { log_error "Max connections must be a number from 0 to 1000000"; return 1; }
+        _LIM_CONNS="$_VALID_VALUE"
+    fi
+    if [ -n "$_LIM_IPS" ]; then
+        _valid_uint_limit "$_LIM_IPS" || { log_error "Max IPs must be a number from 0 to 1000000"; return 1; }
+        _LIM_IPS="$_VALID_VALUE"
+    fi
+    if [ -n "$_LIM_QUOTA" ]; then
+        _LIM_QUOTA=$(parse_human_bytes "$_LIM_QUOTA") || { log_error "Invalid quota format (e.g. 5G, 500M, 0)"; return 1; }
+        _valid_uint_limit "$_LIM_QUOTA" 9223372036854775807 || { log_error "Quota is too large"; return 1; }
+        _LIM_QUOTA="$_VALID_VALUE"
+    fi
+    if [ -n "$_LIM_EXPIRES" ]; then
+        _valid_expiry "$_LIM_EXPIRES" || { log_error "Invalid expiry '${_LIM_EXPIRES}' (use an existing date YYYY-MM-DD, or 0 for never)"; return 1; }
+        _LIM_EXPIRES="$_VALID_VALUE"
+    fi
+}
+
 # Add a new secret
+# Usage: secret_add <label> [key] [no_restart] [conns] [ips] [quota] [expires] [note]
+# The user is saved together with its limits, or not at all.
 secret_add() {
     local label="$1" custom_secret="${2:-}" no_restart="${3:-false}"
+    local note="${8:-}"
 
     # Validate label
     if [ -z "$label" ]; then
         log_error "Label is required"
         return 1
     fi
-    if ! [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-        log_error "Label must be alphanumeric (a-z, 0-9, _, -)"
+    if ! [[ "$label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+        log_error "Label must be alphanumeric (a-z, 0-9, _, -) and cannot start with '-'"
         return 1
     fi
     if [ ${#label} -gt 32 ]; then
@@ -2669,6 +3134,9 @@ secret_add() {
             return 1
         fi
     done
+
+    _check_limits "${4:-}" "${5:-}" "${6:-}" "${7:-}" || return 1
+    note="${note//|/}"; note="${note//$'\r'/}"; note="${note//$'\n'/ }"
 
     # Generate or use provided secret
     local raw_secret
@@ -2688,12 +3156,15 @@ secret_add() {
     SECRETS_KEYS+=("$raw_secret")
     SECRETS_CREATED+=("$(date +%s)")
     SECRETS_ENABLED+=("true")
-    SECRETS_MAX_CONNS+=("0")
-    SECRETS_MAX_IPS+=("0")
-    SECRETS_QUOTA+=("0")
-    SECRETS_EXPIRES+=("0")
-    SECRETS_NOTES+=("")
+    SECRETS_MAX_CONNS+=("${_LIM_CONNS:-0}")
+    SECRETS_MAX_IPS+=("${_LIM_IPS:-0}")
+    SECRETS_QUOTA+=("${_LIM_QUOTA:-0}")
+    SECRETS_EXPIRES+=("${_LIM_EXPIRES:-0}")
+    SECRETS_NOTES+=("$note")
     SECRETS_AD_TAGS+=("")
+
+    # Usage, tags and reset day of an earlier user with this name are not this user's
+    [ "${_ADD_KEEPS_OLD_DATA:-false}" = true ] || _move_user_data "${label}|" || true
 
     # Save
     save_secrets || return 1
@@ -2791,6 +3262,7 @@ secret_remove() {
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
     save_secrets || return 1
+    [ "${_REMOVE_KEEPS_DATA:-false}" = true ] || _move_user_data "${label}|" || true
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
@@ -2813,7 +3285,13 @@ secret_add_batch() {
         return 1
     fi
 
-    local added=0 failed=0
+    local added=0 failed=0 label _names _ADD_KEEPS_OLD_DATA=false
+    _names=$(printf '%s|\n' "${labels[@]}")
+    if [ "$(printf '%s\n' "${labels[@]}" "${SECRETS_LABELS[@]}" | LC_ALL=C sort | uniq -d | wc -l)" -eq 0 ]; then
+        # All of them are new: clear old data once, not once per user
+        _move_user_data "$_names" || true
+        _ADD_KEEPS_OLD_DATA=true
+    fi
     for label in "${labels[@]}"; do
         if secret_add "$label" "" "true"; then
             added=$((added + 1))
@@ -2870,14 +3348,16 @@ secret_remove_batch() {
         [ "$confirm" != "yes" ] && { log_info "Cancelled"; return 0; }
     fi
 
-    local removed=0 failed=0
+    local removed=0 failed=0 _names="" _REMOVE_KEEPS_DATA=true
     for l in "${labels[@]}"; do
         if secret_remove "$l" "true" "true"; then
             removed=$((removed + 1))
+            _names+="${l}|"$'\n'
         else
             failed=$((failed + 1))
         fi
     done
+    [ -z "$_names" ] || _move_user_data "$_names" || true
 
     # Single hot-reload after all removals
     if [ "$no_restart" != "true" ] && [ "${removed:-0}" -gt 0 ]; then
@@ -2903,7 +3383,9 @@ secret_list() {
     echo ""
 
     # Batch-load all user stats in one pass (single metrics fetch + single file read)
-    _load_all_cumulative_user_stats 2>/dev/null
+    _load_limit_state
+    local now_epoch
+    now_epoch=$(date +%s)
 
     # Table header
     printf "  ${BOLD}%-4s %-16s %-10s %-10s %-12s %-12s${NC}\n" "#" "LABEL" "STATUS" "CREATED" "TRAFFIC IN" "TRAFFIC OUT"
@@ -2920,50 +3402,39 @@ secret_list() {
             status_icon="${GREEN}${SYM_OK}${NC}"
             status_text="${GREEN}active${NC}"
         else
-            # Check if disabled due to quota
-            local _quota="${SECRETS_QUOTA[$i]:-0}"
-            local _total_usage=$(( ${_batch_cum_in["$label"]:-0} + ${_batch_cum_out["$label"]:-0} ))
-            if [ "$_quota" -gt 0 ] 2>/dev/null && [ "$_total_usage" -ge "$_quota" ] 2>/dev/null; then
-                status_icon="${RED}${SYM_OK}${NC}"
-                status_text="${RED}quota hit${NC}"
-            else
-                status_icon="${RED}${SYM_OK}${NC}"
-                status_text="${RED}disabled${NC}"
-            fi
+            _why_off "$i"
+            status_icon="${RED}${SYM_OK}${NC}"
+            case "$_WHY" in
+                quota) status_text="${RED}quota hit${NC}" ;;
+                pool) status_text="${RED}pool used${NC}" ;;
+                expiry) status_text="${RED}expired${NC}" ;;
+                *) status_text="${RED}disabled${NC}" ;;
+            esac
         fi
 
         # Expiry warning
         local expiry_info=""
-        local _exp="${SECRETS_EXPIRES[$i]}"
-        if [ "$_exp" != "0" ] && [ -n "$_exp" ]; then
-            local exp_epoch _exp_full="$_exp"
-            [[ "$_exp_full" == *T* ]] || _exp_full="${_exp_full}T23:59:59Z"
-            exp_epoch=$(_iso_to_epoch "$_exp_full" 2>/dev/null) || exp_epoch=0
-            if [ "$exp_epoch" -gt 0 ]; then
-                local now_epoch days_left
-                now_epoch=$(date +%s)
-                days_left=$(( (exp_epoch - now_epoch) / 86400 ))
-                if [ "$days_left" -lt 0 ]; then
-                    expiry_info=" ${RED}(expired)${NC}"
-                elif [ "$days_left" -le 3 ]; then
-                    expiry_info=" ${YELLOW}(${days_left}d left)${NC}"
-                elif [ "$days_left" -le 7 ]; then
-                    expiry_info=" ${DIM}(${days_left}d left)${NC}"
-                fi
-            fi
+        _days_left "${SECRETS_EXPIRES[$i]:-0}" "$now_epoch"
+        if [ -z "$_DAYS_LEFT" ]; then :
+        elif [ "$_DAYS_LEFT" -lt 0 ]; then
+            expiry_info=" ${RED}(expired)${NC}"
+        elif [ "$_DAYS_LEFT" -le 3 ]; then
+            expiry_info=" ${YELLOW}(${_DAYS_LEFT}d left)${NC}"
+        elif [ "$_DAYS_LEFT" -le 7 ]; then
+            expiry_info=" ${DIM}(${_DAYS_LEFT}d left)${NC}"
         fi
 
         # Format creation date (use printf builtin when available, fallback to date)
         local created_fmt
-        created_fmt=$(printf '%(%Y-%m-%d)T' "$created" 2>/dev/null) || \
+        printf -v created_fmt '%(%Y-%m-%d)T' "$created" 2>/dev/null || \
             created_fmt=$(_local_from_epoch "$created" '+%Y-%m-%d') || created_fmt="unknown"
 
         # Get per-user traffic from batch-loaded arrays
         local u_in=${_batch_cum_in["$label"]:-0}
         local u_out=${_batch_cum_out["$label"]:-0}
         local traffic_in_fmt traffic_out_fmt
-        traffic_in_fmt=$(format_bytes "$u_in")
-        traffic_out_fmt=$(format_bytes "$u_out")
+        _format_bytes_to traffic_in_fmt "$u_in"
+        _format_bytes_to traffic_out_fmt "$u_out"
 
         printf "  %-4s %-16s ${status_icon} %-8b %-10s %-12s %-12s" \
             "$((i+1))" "$label" "$status_text" "$created_fmt" "$traffic_in_fmt" "$traffic_out_fmt"
@@ -3047,7 +3518,7 @@ secret_toggle() {
         _check_expiry_is_real "$idx" || return 1
     fi
 
-    local _will_disable=false
+    local _will_disable=false _was="${SECRETS_ENABLED[$idx]}"
     case "$action" in
         enable)  SECRETS_ENABLED[$idx]="true" ;;
         disable) _will_disable=true; SECRETS_ENABLED[$idx]="false" ;;
@@ -3062,6 +3533,14 @@ secret_toggle() {
         *) log_error "Invalid action: $action"; return 1 ;;
     esac
 
+    # An admin's "off" is final: no reset, renewal or extension turns the user on again
+    if $_will_disable && [ "$_was" != "true" ]; then
+        _set_off_reasons "$label" admin || { log_error "Could not write to ${INSTALL_DIR}"; return 1; }
+        log_success "Secret '${label}' is disabled and stays off until you enable it"
+        return 0
+    fi
+    if $_will_disable; then _set_off_reasons "$label" admin || log_warn "Could not store that '${label}' was turned off by hand"; fi
+
     # Prevent disabling the last active secret
     if $_will_disable; then
         local _en_count=0
@@ -3071,6 +3550,7 @@ secret_toggle() {
         if [ "$_en_count" -eq 0 ]; then
             # Revert — restore original state
             SECRETS_ENABLED[$idx]="true"
+            _set_off_reasons "$label" "" || true
             log_error "Cannot disable the last enabled secret — proxy needs at least one"
             return 1
         fi
@@ -3080,7 +3560,9 @@ secret_toggle() {
     save_secrets || return 1
     reload_proxy_config || return 1
 
-    log_success "Secret '${label}' is now ${_now}"
+    $_will_disable || _set_off_reasons "$label" "" || true
+    if [ "$_now" = "true" ]; then log_success "Secret '${label}' is now enabled"; _warn_if_over_limit "$label"
+    else log_success "Secret '${label}' is now disabled"; fi
 }
 
 # A user with an impossible expiry date stays off until the date is fixed. $1 is an index.
@@ -3151,23 +3633,10 @@ secret_set_limits() {
     fi
 
     # Check every value before the first change
-    if [ -n "$max_conns" ]; then
-        _valid_uint_limit "$max_conns" || { log_error "Max connections must be a number from 0 to 1000000"; return 1; }
-        max_conns="$_VALID_VALUE"
-    fi
-    if [ -n "$max_ips" ]; then
-        _valid_uint_limit "$max_ips" || { log_error "Max IPs must be a number from 0 to 1000000"; return 1; }
-        max_ips="$_VALID_VALUE"
-    fi
-    if [ -n "$quota" ]; then
-        quota=$(parse_human_bytes "$quota") || { log_error "Invalid quota format (e.g. 5G, 500M, 0)"; return 1; }
-        _valid_uint_limit "$quota" 9223372036854775807 || { log_error "Quota is too large"; return 1; }
-        quota="$_VALID_VALUE"
-    fi
-    if [ -n "$expires" ]; then
-        _valid_expiry "$expires" || { log_error "Invalid expiry '${expires}' (use an existing date YYYY-MM-DD, or 0 for never)"; return 1; }
-        expires="$_VALID_VALUE"
-    fi
+    _check_limits "$max_conns" "$max_ips" "$quota" "$expires" || return 1
+    max_conns="$_LIM_CONNS" max_ips="$_LIM_IPS" quota="$_LIM_QUOTA" expires="$_LIM_EXPIRES"
+    _OFF_FOR_LIMIT=() _OFF_BY_HAND=()
+    [ -z "${quota}${expires}" ] || _note_who_is_off "$label"
 
     # Update only provided values
     if [ -n "$max_conns" ]; then
@@ -3179,6 +3648,7 @@ secret_set_limits() {
     [ -z "$expires" ] || SECRETS_EXPIRES[$idx]="$expires"
 
     save_secrets || return 1
+    _turn_on_if_allowed || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
@@ -3291,14 +3761,12 @@ secret_reenable() {
 
     # Re-enable
     _check_expiry_is_real "$idx" || return 1
-    SECRETS_ENABLED[$idx]="true"
     local _quota="${SECRETS_QUOTA[$idx]:-0}"
-    save_secrets || return 1
 
     # Offer quota reset
-    if [ "$_quota" -gt 0 ] 2>/dev/null; then
+    if [ "$_quota" -gt 0 ] 2>/dev/null && [ -t 0 ]; then
         echo -en "  ${BOLD}Reset traffic counter for quota? [y/N]:${NC} "
-        local _ans; read -r _ans
+        local _ans=""; read -r _ans || true
         if [[ "$_ans" =~ ^[yY] ]]; then
             if secret_reset_traffic "$label" "no_reload" >/dev/null 2>&1; then
                 log_success "Traffic counter reset for '${label}'"
@@ -3308,13 +3776,54 @@ secret_reenable() {
         fi
     fi
 
-    load_settings 2>/dev/null || true
-    if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-        restart_proxy_container || return 1
-    else
-        reload_proxy_config || return 1
-    fi
+    SECRETS_ENABLED[$idx]="true"
+    save_secrets || return 1
+    _set_off_reasons "$label" "" || true
+    reload_proxy_config || return 1
     log_success "Secret '${label}' re-enabled"
+    _warn_if_over_limit "$label"
+}
+
+# Set the traffic of the users $@ to 0. Returns 1 without live metrics: without them the
+# engine's counters since its start would count as new traffic at once.
+_reset_users_traffic() {
+    local _ut="${STATS_DIR}/user_traffic" _snap="${STATS_DIR}/user_traffic_snapshot"
+    local _qa="${STATS_DIR}/.quota_alerts_sent" _pending="${STATS_DIR}/.traffic_reset_pending"
+    local _metrics _base _f _tmp _names
+    [ "$#" -gt 0 ] || return 0
+    mkdir -p "$STATS_DIR" 2>/dev/null
+    if ! _metrics=$(_fetch_metrics 2>/dev/null) || [ -z "$_metrics" ]; then
+        log_error "Cannot reset traffic: live metrics are unavailable."
+        return 1
+    fi
+
+    # The background service keeps its own counters in memory. Change the files under its
+    # lock and leave it a reset entry to read before its next write, otherwise it would
+    # restore the old values.
+    exec 9>"${STATS_DIR}/.traffic.lock"
+    if ! _lock_fd 9; then
+        log_error "Could not acquire traffic lock. Telegram daemon may be busy."
+        exec 9>&-
+        return 1
+    fi
+    _names=$(printf '%s\n' "$@")
+    # label|in|out for each of them, as the engine counts now
+    _base=$(printf '%s\n%s\n' "$_names" "$_metrics" | awk '
+        function user(s,  p, q) { p = index(s, "user=\""); if (!p) return ""; s = substr(s, p + 6); q = index(s, "\""); return q ? substr(s, 1, q - 1) : "" }
+        /^[A-Za-z0-9_-]+$/ { if (!($0 in mine)) { mine[$0] = 1; order[++n] = $0 } next }
+        /^telemt_user_octets_from_client_total\{/ { i[user($0)] += $NF }
+        /^telemt_user_octets_to_client_total\{/ { o[user($0)] += $NF }
+        END { for (k = 1; k <= n; k++) printf "%s|%.0f|%.0f\n", order[k], i[order[k]], o[order[k]] }')
+    for _f in "$_ut" "$_qa" "$_snap"; do
+        [ -f "$_f" ] || continue
+        _tmp=$(_mktemp "$STATS_DIR") || continue
+        awk -F'|' 'NR == FNR { mine[$1] = 1; next } !($1 in mine)' - "$_f" > "$_tmp" <<< "$_names" &&
+            mv -f "$_tmp" "$_f" || rm -f "$_tmp"
+    done
+    printf '%s\n' "$_base" >> "$_snap"
+    printf '%s\n' "$_base" | sed 's/^/user|/' >> "$_pending"
+    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    exec 9>&-
 }
 
 # Reset traffic counters for a secret (or all)
@@ -3322,6 +3831,24 @@ secret_reset_traffic() {
     local label="${1:-}"
     local no_reload="${2:-}"
     [ -z "$label" ] && { log_error "Usage: mtproxymax secret reset-traffic <label|all>"; return 1; }
+
+    if [ "$label" != "all" ]; then
+        # Verify label exists
+        [ "$(_get_secret_idx "$label")" != "-1" ] || { log_error "Secret '${label}' not found"; return 1; }
+        [ "$no_reload" = "no_reload" ] || _note_who_is_off "$label"
+        _reset_users_traffic "$label" || return 1
+        log_success "Traffic counters reset for '${label}'"
+        if [ "$no_reload" != "no_reload" ]; then
+            _turn_on_if_allowed || return 1
+            reload_proxy_config 2>/dev/null || true
+        fi
+        return 0
+    fi
+    if [ "$no_reload" != "no_reload" ]; then
+        _note_who_is_off "${SECRETS_LABELS[@]}"
+        # Too long a list to repeat here; `secret list` shows them
+        _OFF_BY_HAND=()
+    fi
 
     local _ut="${STATS_DIR}/user_traffic"
     local _snap="${STATS_DIR}/user_traffic_snapshot"
@@ -3347,76 +3874,34 @@ secret_reset_traffic() {
         return 1
     fi
 
-    if [ "$label" = "all" ]; then
-        : > "$_ut" 2>/dev/null || true
-        : > "$_qa" 2>/dev/null || true
-        # Update snapshot with current live Prometheus values so delta becomes 0 right now
-        local _m="$_reset_metrics"
-        if [ -n "$_m" ]; then
-            echo "$_m" | awk '
-                function get_user(s,   p,q) {
-                    p = index(s, "user=\"")
-                    if (!p) return ""
-                    s = substr(s, p + 6)
-                    q = index(s, "\"")
-                    return q ? substr(s, 1, q - 1) : ""
-                }
-                /^telemt_user_octets_from_client_total\{/ { u = get_user($0); if (u) in_oct[u] += $NF }
-                /^telemt_user_octets_to_client_total\{/ { u = get_user($0); if (u) out_oct[u] += $NF }
-                END {
-                    for (u in in_oct) {
-                        printf "%s|%.0f|%.0f\n", u, in_oct[u], out_oct[u]
-                    }
-                }
-            ' > "$_snap" 2>/dev/null || : > "$_snap"
-        else
-            : > "$_snap" 2>/dev/null || true
-        fi
-        printf 'users-all\n' >> "$_pending"
-        chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
-        log_success "Traffic counters reset for all users"
-    else
-        # Verify label exists
-        local found=false i
-        for i in "${!SECRETS_LABELS[@]}"; do
-            [ "${SECRETS_LABELS[$i]}" = "$label" ] && { found=true; break; }
-        done
-        if [ "$found" = "false" ]; then
-            log_error "Secret '${label}' not found"
-            exec 9>&-
-            return 1
-        fi
-
-        # Clear saved user_traffic and quota alerts
-        for f in "$_ut" "$_qa"; do
-            [ -f "$f" ] && { grep -v "^${label}|" "$f" > "${f}.tmp" 2>/dev/null || true; mv "${f}.tmp" "$f" 2>/dev/null || true; }
-        done
-
-        # Update user_traffic_snapshot to exact current live Prometheus values so delta becomes 0 right now
-        local live_in=0 live_out=0
-        live_in=$(echo "$_reset_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {s+=$NF} END {printf "%.0f",s}')
-        live_out=$(echo "$_reset_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {s+=$NF} END {printf "%.0f",s}')
-        [[ "${live_in:-0}" =~ ^[0-9]+$ ]] || live_in=0
-        [[ "${live_out:-0}" =~ ^[0-9]+$ ]] || live_out=0
-        if [ -f "$_snap" ]; then
-            grep -v "^${label}|" "$_snap" > "${_snap}.tmp" 2>/dev/null || true
-            mv "${_snap}.tmp" "$_snap" 2>/dev/null || true
-        fi
-        echo "${label}|${live_in}|${live_out}" >> "$_snap"
-        printf 'user|%s|%s|%s\n' "$label" "$live_in" "$live_out" >> "$_pending"
-        chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
-        log_success "Traffic counters reset for '${label}'"
-    fi
+    : > "$_ut" 2>/dev/null || true
+    : > "$_qa" 2>/dev/null || true
+    # Update snapshot with current live Prometheus values so delta becomes 0 right now
+    echo "$_reset_metrics" | awk '
+        function get_user(s,   p,q) {
+            p = index(s, "user=\"")
+            if (!p) return ""
+            s = substr(s, p + 6)
+            q = index(s, "\"")
+            return q ? substr(s, 1, q - 1) : ""
+        }
+        /^telemt_user_octets_from_client_total\{/ { u = get_user($0); if (u) in_oct[u] += $NF }
+        /^telemt_user_octets_to_client_total\{/ { u = get_user($0); if (u) { in_oct[u] += 0; out_oct[u] += $NF } }
+        END {
+            for (u in in_oct) {
+                printf "%s|%.0f|%.0f\n", u, in_oct[u], out_oct[u]
+            }
+        }
+    ' > "$_snap" 2>/dev/null || : > "$_snap"
+    printf 'users-all\n' >> "$_pending"
+    chmod 600 "$_ut" "$_qa" "$_snap" "$_pending" 2>/dev/null || true
+    log_success "Traffic counters reset for all users"
 
     exec 9>&-
 
     if [ "${no_reload:-}" != "no_reload" ]; then
-        load_settings 2>/dev/null || true
-        if [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
-            restart_proxy_container 2>/dev/null || true
-        else
-            reload_proxy_config 2>/dev/null || true
-        fi
+        _turn_on_if_allowed || return 1
+        reload_proxy_config 2>/dev/null || true
     fi
 }
 
@@ -3483,7 +3968,7 @@ secret_rename() {
     [ -z "$old_label" ] || [ -z "$new_label" ] && { log_error "Usage: mtproxymax secret rename <old-label> <new-label>"; return 1; }
 
     # Validate new label
-    [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -)"; return 1; }
+    [[ "$new_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -) and cannot start with '-'"; return 1; }
     [ ${#new_label} -gt 32 ] && { log_error "Label must be 32 characters or less"; return 1; }
 
     # Find old label
@@ -3499,7 +3984,10 @@ secret_rename() {
     done
 
     SECRETS_LABELS[$idx]="$new_label"
+    # Usage, reset day, tags and pool membership move with the user
+    flush_traffic_to_disk 2>/dev/null || true
     save_secrets || return 1
+    _move_user_data "${old_label}|${new_label}" || true
     reload_proxy_config || return 1
     log_success "Secret renamed: '${old_label}' → '${new_label}'"
 }
@@ -3510,7 +3998,7 @@ secret_clone() {
     [ -z "$src_label" ] || [ -z "$new_label" ] && { log_error "Usage: mtproxymax secret clone <source-label> <new-label>"; return 1; }
 
     # Validate new label
-    [[ "$new_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -)"; return 1; }
+    [[ "$new_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || { log_error "Label must be alphanumeric (a-z, 0-9, _, -) and cannot start with '-'"; return 1; }
     [ ${#new_label} -gt 32 ] && { log_error "Label must be 32 characters or less"; return 1; }
 
     # Find source
@@ -3537,6 +4025,7 @@ secret_clone() {
     SECRETS_NOTES+=("${SECRETS_NOTES[$idx]:-}")
     SECRETS_AD_TAGS+=("${SECRETS_AD_TAGS[$idx]:-}")
 
+    _move_user_data "${new_label}|" || true
     save_secrets || return 1
     reload_proxy_config || return 1
 
@@ -3557,6 +4046,7 @@ secret_bulk_extend() {
 
     local now_epoch extended=0
     now_epoch=$(date +%s)
+    _note_who_is_off "${SECRETS_LABELS[@]}"
 
     local i
     for i in "${!SECRETS_LABELS[@]}"; do
@@ -3567,12 +4057,10 @@ secret_bulk_extend() {
             continue
         fi
 
-        local base_epoch was_expired=false
-        base_epoch=$(_iso_to_epoch "$exp")
-        if [ "$base_epoch" -le "$now_epoch" ]; then
-            was_expired=true
-            base_epoch=$now_epoch
-        fi
+        local base_epoch
+        _days_left "$exp" "$now_epoch"
+        base_epoch="$_EXPIRY_EPOCH"
+        [ "$base_epoch" -gt "$now_epoch" ] || base_epoch=$now_epoch
 
         local new_epoch=$((base_epoch + days * 86400))
         local new_date
@@ -3583,15 +4071,13 @@ secret_bulk_extend() {
         fi
 
         SECRETS_EXPIRES[$i]="$new_date"
-        if [ "${SECRETS_ENABLED[$i]}" = "false" ] && [ "$was_expired" = "true" ]; then
-            SECRETS_ENABLED[$i]="true"
-        fi
         extended=$((extended + 1))
         log_info "${SECRETS_LABELS[$i]} → ${new_date%%T*}"
     done
 
     if [ "${extended:-0}" -gt 0 ]; then
         save_secrets || return 1
+        _turn_on_if_allowed || return 1
         reload_proxy_config || return 1
         log_success "Extended ${extended} secret(s) by ${days} days"
     else
@@ -3614,7 +4100,8 @@ secret_import() {
     [ -z "$file" ] && { log_error "Usage: mtproxymax secret import <file>"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
 
-    local added=0 skipped=0
+    local added=0 skipped=0 invalid=0 _names=""
+    local label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest
     while IFS='|' read -r label key col3 col4 col5 col6 col7 col8 col9 col10 col_rest || [ -n "$label" ]; do
         [[ "$label" =~ ^# ]] || [ -z "$label" ] && continue
         # Skip if label already exists
@@ -3629,10 +4116,10 @@ secret_import() {
         # Strip CR/LF and validate
         label="${label//$'\r'/}"
         key="${key//$'\r'/}"
-        [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_warn "Skipping invalid label: ${label}"; continue; }
-        [[ "$key" =~ ^[a-fA-F0-9]{32}$ ]] || { log_warn "Skipping invalid key for ${label}"; continue; }
+        [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_warn "Skipping invalid label: ${label}"; invalid=$((invalid + 1)); continue; }
+        [[ "$key" =~ ^[a-fA-F0-9]{32}$ ]] || { log_warn "Skipping invalid key for ${label}"; invalid=$((invalid + 1)); continue; }
 
-        local created enabled max_conns max_ips quota expires notes ad_tag
+        local created enabled max_conns max_ips quota quota_bytes expires notes ad_tag
         if [ "$col3" = "true" ] || [ "$col3" = "false" ]; then
             created="$(date +%s)"
             enabled="$col3"
@@ -3655,13 +4142,15 @@ secret_import() {
         fi
         [ "$enabled" = "false" ] || enabled="true"
         # A limit that cannot be read must not turn into "no limit"
-        if ! _valid_uint_limit "${max_conns:-0}"; then log_warn "Skipping ${label}: invalid connection limit '${max_conns}'"; continue; fi
+        if ! _valid_uint_limit "${max_conns:-0}"; then log_warn "Skipping ${label}: invalid connection limit '${max_conns}'"; invalid=$((invalid + 1)); continue; fi
         max_conns="$_VALID_VALUE"
-        if ! _valid_uint_limit "${max_ips:-0}"; then log_warn "Skipping ${label}: invalid IP limit '${max_ips}'"; continue; fi
+        if ! _valid_uint_limit "${max_ips:-0}"; then log_warn "Skipping ${label}: invalid IP limit '${max_ips}'"; invalid=$((invalid + 1)); continue; fi
         max_ips="$_VALID_VALUE"
-        if ! _valid_uint_limit "${quota:-0}" 9223372036854775807; then log_warn "Skipping ${label}: invalid quota '${quota}'"; continue; fi
+        if ! quota_bytes=$(parse_human_bytes "${quota:-0}") || ! _valid_uint_limit "$quota_bytes" 9223372036854775807; then
+            log_warn "Skipping ${label}: invalid quota '${quota}' (e.g. 5G, 500M, 0)"; invalid=$((invalid + 1)); continue
+        fi
         quota="$_VALID_VALUE"
-        if ! _valid_expiry "${expires:-0}"; then log_warn "Skipping ${label}: invalid expiry '${expires}'"; continue; fi
+        if ! _valid_expiry "${expires:-0}"; then log_warn "Skipping ${label}: invalid expiry '${expires}'"; invalid=$((invalid + 1)); continue; fi
         expires="$_VALID_VALUE"
         notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"; notes="${notes//|/}"
         [[ "${ad_tag:-}" =~ ^[0-9a-fA-F]{32}$ ]] || ad_tag=""
@@ -3676,17 +4165,32 @@ secret_import() {
         SECRETS_EXPIRES+=("$expires")
         SECRETS_NOTES+=("$notes")
         SECRETS_AD_TAGS+=("$ad_tag")
+        _names+="${label}|"$'\n'
         added=$((added + 1))
     done < <(awk '
-        { gsub(/\r/, "") }
-        index($0, "|") > 0 { print; next }
-        { gsub(/,/, "|"); print }
+        { gsub(/\r/, ""); p = index($0, "|"); c = index($0, ",") }
+        /^#/ || !c || (p && p < c) { print; next }
+        {
+            # CSV: a comma inside "..." belongs to the field, "" is one quote
+            out = ""; q = 0; n = length($0)
+            for (i = 1; i <= n; i++) {
+                ch = substr($0, i, 1)
+                if (ch == "\"") {
+                    if (q && substr($0, i + 1, 1) == "\"") { out = out ch; i++ } else q = !q
+                } else if (ch == "," && !q) out = out "|"
+                else if (ch != "|") out = out ch
+            }
+            print out
+        }
     ' "$file" 2>/dev/null)
 
     if [ "${added:-0}" -gt 0 ]; then
+        _move_user_data "$_names" || true
         save_secrets || return 1
         reload_proxy_config || return 1
     fi
+    [ "$invalid" -eq 0 ] || log_warn "${invalid} row(s) could not be read and were not imported (see above)"
+    [ "$added" -gt 0 ] || [ "$invalid" -eq 0 ] || return 1
     log_success "Imported ${added} secrets (${skipped} skipped as duplicates)"
 }
 
@@ -3756,23 +4260,19 @@ show_connections() {
 
 # Disable all expired secrets
 secret_disable_expired() {
-    local now_epoch disabled=0 _disabled_list=""
-    now_epoch=$(date +%s)
+    local now_iso disabled=0 _disabled_list=""
+    now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     local i
+    local -a _reasons=()
     for i in "${!SECRETS_LABELS[@]}"; do
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
         [ "${SECRETS_ENABLED[$i]}" = "false" ] && continue
 
-        local exp_norm="$exp"
-        [[ "$exp_norm" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp_norm="${exp_norm}T23:59:59Z"
-        local exp_epoch
-        exp_epoch=$(_iso_to_epoch "$exp_norm")
-        [ "$exp_epoch" -le 0 ] && continue
-
-        if [ "$exp_epoch" -le "$now_epoch" ]; then
+        if _expiry_passed "$exp" "$now_iso"; then
             SECRETS_ENABLED[$i]="false"
+            _reasons+=("${SECRETS_LABELS[$i]}" expiry)
             disabled=$((disabled + 1))
             _disabled_list+="${_disabled_list:+\n}  • *$(escape_md "${SECRETS_LABELS[$i]}")* (exp: ${exp%%T*})"
             log_info "Disabled expired secret: ${SECRETS_LABELS[$i]} (expired ${exp%%T*})"
@@ -3780,6 +4280,7 @@ secret_disable_expired() {
     done
 
     if [ "${disabled:-0}" -gt 0 ]; then
+        _set_off_reasons "${_reasons[@]}" || true
         save_secrets || return 1
         reload_proxy_config || return 1
         if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
@@ -3822,12 +4323,13 @@ secret_extend() {
 
     if ! _valid_expiry "$new_date" || [ "$_VALID_VALUE" = 0 ]; then log_error "Failed to compute new expiry date"; return 1; fi
 
+    # Turn the user on again only if a passed date was the reason
+    _note_who_is_off "$label"
     SECRETS_EXPIRES[$idx]="$new_date"
-    # Re-enable if it was disabled due to expiry
-    [ "${SECRETS_ENABLED[$idx]}" = "false" ] && SECRETS_ENABLED[$idx]="true"
     save_secrets || return 1
-    reload_proxy_config || return 1
     log_success "Secret '${label}' expiry extended by ${days}d → ${new_date%%T*}"
+    _turn_on_if_allowed || return 1
+    reload_proxy_config || return 1
 }
 
 # Compact per-user stats
@@ -3858,6 +4360,9 @@ secret_stats() {
         ')
     fi
     _load_all_cumulative_user_stats 2>/dev/null || true
+    local -A _live=()
+    local _u _c _r _t _p
+    while IFS='|' read -r _u _c _r _t _p; do [ -z "$_u" ] || _live["$_u"]="${_c}|${_r}|${_t}|${_p}"; done <<< "$parsed"
 
     draw_header "USER STATS"
     echo ""
@@ -3874,43 +4379,37 @@ secret_stats() {
 
         # Live metrics for this user
         local conns=0 rx=0 tx=0 ips=0
-        if [ -n "$parsed" ]; then
-            local line; line=$(echo "$parsed" | grep "^${label}|" | head -1 || true)
-            if [ -n "$line" ]; then
-                IFS='|' read -r _ conns rx tx ips <<< "$line"
-            fi
-        fi
+        [ -z "${_live[$label]:-}" ] || IFS='|' read -r conns rx tx ips <<< "${_live[$label]}"
 
         # Quota usage (prefer cumulative traffic over session counters)
         local quota_str="${DIM}—${NC}" used_str="${DIM}—${NC}"
         if [ "$quota" != "0" ] && [ "$quota" -gt 0 ] 2>/dev/null; then
-            quota_str=$(format_bytes "$quota")
+            _format_bytes_to quota_str "$quota"
             local ci=${_batch_cum_in["$label"]:-$rx} co=${_batch_cum_out["$label"]:-$tx}
             local total_bytes=$((ci + co))
-            local pct=$(awk -v b="$total_bytes" -v q="$quota" 'BEGIN {printf "%.0f", (q>0 ? b/q*100 : 0)}')
+            local pct=0
+            if [ "$quota" -gt 10000 ]; then pct=$(((total_bytes + quota / 200) / (quota / 100)))
+            else pct=$((total_bytes * 100 / quota)); fi
             [ "$pct" -ge 80 ] 2>/dev/null && used_str="${YELLOW}${pct}%${NC}" || used_str="${pct}%"
         fi
 
         # Expiry
         local exp_str="${DIM}—${NC}"
-        if [ "$exp" != "0" ]; then
-            local exp_norm="$exp"
-            [[ "$exp_norm" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && exp_norm="${exp_norm}T23:59:59Z"
-            local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp_norm")
-            if [ "${exp_epoch:-0}" -gt 0 ]; then
-                local days_left=$(( (exp_epoch - now_epoch) / 86400 ))
-                if [ "${days_left:-0}" -lt 0 ]; then
-                    exp_str="${RED}expired${NC}"
-                elif [ "${days_left:-0}" -le 3 ]; then
-                    exp_str="${YELLOW}${days_left}d${NC}"
-                else
-                    exp_str="${days_left}d"
-                fi
-            fi
+        _days_left "$exp" "$now_epoch"
+        if [ -z "$_DAYS_LEFT" ]; then :
+        elif [ "$_DAYS_LEFT" -lt 0 ]; then
+            exp_str="${RED}expired${NC}"
+        elif [ "$_DAYS_LEFT" -le 3 ]; then
+            exp_str="${YELLOW}${_DAYS_LEFT}d${NC}"
+        else
+            exp_str="${_DAYS_LEFT}d"
         fi
 
+        local down up
+        _format_bytes_to down "$tx"
+        _format_bytes_to up "$rx"
         printf "  %-14s %5s %6s %10s %10s %6b %8b %10b\n" \
-            "$label" "$conns" "$ips" "$(format_bytes "$rx")" "$(format_bytes "$tx")" "$quota_str" "$used_str" "$exp_str"
+            "$label" "$conns" "$ips" "$down" "$up" "$quota_str" "$used_str" "$exp_str"
     done
     echo ""
 }
@@ -3919,6 +4418,10 @@ secret_stats() {
 secret_sort() {
     [ ${#SECRETS_LABELS[@]} -eq 0 ] && return 0
     local field="${1:-traffic}"
+    case "$field" in
+        traffic | t | conns | c | date | d | name | n) ;;
+        *) log_error "Unknown sort field '${field}' (use traffic, conns, date or name)"; return 1 ;;
+    esac
     _load_all_cumulative_user_stats 2>/dev/null
 
     # Build sortable data: idx|sort_value
@@ -4136,7 +4639,8 @@ _startup_warnings() {
         [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
         local exp="${SECRETS_EXPIRES[$i]:-0}"
         [ "$exp" = "0" ] && continue
-        local exp_epoch; exp_epoch=$(_iso_to_epoch "$exp")
+        _days_left "$exp" "$now_epoch"
+        local exp_epoch="$_EXPIRY_EPOCH"
         if [ "$exp_epoch" -le "$now_epoch" ]; then
             [ "${warnings:--1}" -eq 0 ] && echo ""
             log_warn "Secret '${SECRETS_LABELS[$i]}' is expired"
@@ -4168,11 +4672,17 @@ secret_info() {
     local quota="${SECRETS_QUOTA[$idx]:-0}"
     local exp="${SECRETS_EXPIRES[$idx]:-0}"
     local notes="${SECRETS_NOTES[$idx]:-}"
+    local _reason=""
+    if [ "$enabled" != "true" ]; then
+        _load_limit_state
+        _why_off "$idx"
+        if [ "$_WHY" = admin ]; then _reason=" (turned off by hand)"; else _reason=" ($(_limit_text "$_WHY"))"; fi
+    fi
 
     echo ""
     draw_header "SECRET: ${label}"
     echo ""
-    echo -e "  ${BOLD}Status:${NC}      $([ "$enabled" = "true" ] && echo "${GREEN}active${NC}" || echo "${RED}disabled${NC}")"
+    echo -e "  ${BOLD}Status:${NC}      $([ "$enabled" = "true" ] && echo "${GREEN}active${NC}" || echo "${RED}disabled${NC}${_reason}")"
     echo -e "  ${BOLD}Created:${NC}     $(_local_from_epoch "$created" '+%Y-%m-%d %H:%M' || echo "$created")"
     [ -n "$notes" ] && echo -e "  ${BOLD}Notes:${NC}       ${notes}"
     local adtag="${SECRETS_AD_TAGS[$idx]:-}"
@@ -4363,7 +4873,8 @@ secret_unarchive() {
     local archive_file="${INSTALL_DIR}/secrets_archive.conf"
     [ -f "$archive_file" ] || { log_error "No archived secrets"; return 1; }
 
-    local line; line=$(awk -F'|' -v l="$label" '$1 == l {print; exit}' "$archive_file" 2>/dev/null || true)
+    # The same name can be archived more than once; the latest comes back first
+    local line; line=$(awk -F'|' -v l="$label" '$1 == l {row = $0} END {print row}' "$archive_file" 2>/dev/null || true)
     [ -z "$line" ] && { log_error "Secret '${label}' not found in archive"; return 1; }
 
     # Check not already active
@@ -4391,12 +4902,16 @@ secret_unarchive() {
 
     # Remove from archive only after save_secrets succeeds
     local tmp; tmp=$(_mktemp) || return 1
-    awk -F'|' -v l="$label" '$1 != l' "$archive_file" > "$tmp" 2>/dev/null || true
+    local more
+    awk -F'|' -v l="$label" 'NR == FNR {if ($1 == l) last = FNR; next} FNR != last' "$archive_file" "$archive_file" > "$tmp" ||
+        { rm -f "$tmp"; log_error "Restored '${label}', but could not remove it from the archive"; return 1; }
+    more=$(awk -F'|' -v l="$label" '$1 == l {n++} END {print n + 0}' "$tmp")
     mv "$tmp" "$archive_file"
     chmod 600 "$archive_file" 2>/dev/null || true
 
     reload_proxy_config || return 1
     log_success "Secret '${label}' restored from archive"
+    [ "$more" -eq 0 ] || log_info "${more} older archived secret(s) with this name stay in the archive"
 }
 
 # List archived secrets
@@ -4461,15 +4976,12 @@ secret_top() {
 
 # Purge disabled or expired secrets
 secret_purge_disabled() {
-    local to_purge=() i
-    local now_s; now_s=$(date +%s)
+    local to_purge=() i now_iso
+    now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     for i in "${!SECRETS_LABELS[@]}"; do
         local purge=false
-        if [ "${SECRETS_ENABLED[$i]}" = "false" ]; then
+        if [ "${SECRETS_ENABLED[$i]}" = "false" ] || _expiry_passed "${SECRETS_EXPIRES[$i]:-0}" "$now_iso"; then
             purge=true
-        elif [ -n "${SECRETS_EXPIRES[$i]}" ] && [ "${SECRETS_EXPIRES[$i]}" != "0" ]; then
-            local _exp_s; _exp_s=$(_iso_to_epoch "${SECRETS_EXPIRES[$i]}")
-            [ "$_exp_s" -gt 0 ] && [ "$now_s" -ge "$_exp_s" ] 2>/dev/null && purge=true
         fi
         if [ "$purge" = "true" ]; then
             to_purge+=("${SECRETS_LABELS[$i]}")
@@ -4481,14 +4993,25 @@ secret_purge_disabled() {
             log_error "Cannot purge all secrets — proxy needs at least one active secret"
             return 1
         fi
-        local l count=0
+        if [ "${1:-}" != "--force" ] && [ "${1:-}" != "-y" ] && [ -t 0 ]; then
+            echo -e "  ${YELLOW}Delete ${#to_purge[@]} disabled or expired user(s) for good?${NC}"
+            echo -e "  ${DIM}${to_purge[*]}${NC}"
+            echo -en "  ${BOLD}Type 'yes' to confirm:${NC} "
+            local confirm=""
+            read -r confirm || true
+            [ "$confirm" = "yes" ] || { log_info "Cancelled"; return 0; }
+        fi
+        local l count=0 _names="" _REMOVE_KEEPS_DATA=true
         for l in "${to_purge[@]}"; do
             log_info "Purging secret: '${l}'"
             if secret_remove "$l" "true" "true"; then
                 count=$((count + 1))
+                _names+="${l}|"$'\n'
             fi
         done
-        if is_proxy_running; then restart_proxy_container; fi
+        [ -z "$_names" ] || _move_user_data "$_names" || true
+        # The users removed here are not in the running config: nobody is disconnected
+        reload_proxy_config || return 1
         log_success "Purged ${count} disabled/expired secret(s)"
     else
         log_info "No disabled or expired secrets found to purge"
@@ -4552,11 +5075,12 @@ secret_rename_prefix() {
     local old_p="$1" new_p="$2" count=0 i j
     [ -z "$old_p" ] && { log_error "Usage: mtproxymax secret rename-prefix <old_prefix> <new_prefix>"; return 1; }
     declare -A _planned_seen=()
+    local _moves=""
     for i in "${!SECRETS_LABELS[@]}"; do
         local label="${SECRETS_LABELS[$i]}"
         if [[ "$label" == "$old_p"* ]]; then
             local new_label="${new_p}${label#$old_p}"
-            if ! [[ "$new_label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]]; then
+            if ! [[ "$new_label" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}$ ]]; then
                 log_error "Skipping '${label}' -> '${new_label}' (invalid label format)"
                 continue
             fi
@@ -4571,13 +5095,16 @@ secret_rename_prefix() {
                 continue
             fi
             _planned_seen["$new_label"]=1
+            _moves+="${label}|${new_label}"$'\n'
             log_info "Renaming '${label}' -> '${new_label}'"
             SECRETS_LABELS[$i]="$new_label"
             count=$((count + 1))
         fi
     done
     if [ "$count" -gt 0 ]; then
+        flush_traffic_to_disk 2>/dev/null || true
         save_secrets || return 1
+        _move_user_data "$_moves" || true
         reload_proxy_config || return 1
         log_success "Renamed ${count} secret(s) with prefix '${old_p}'"
     else
@@ -4772,6 +5299,8 @@ secret_tag() {
 secret_untag() {
     local label="$1"
     [ -z "$label" ] && { log_error "Usage: mtproxymax secret untag <label>"; return 1; }
+    [ "$(_get_secret_idx "$label")" != "-1" ] || [ -n "$(secret_get_tags "$label")" ] ||
+        { log_error "Secret '${label}' not found"; return 1; }
     secret_set_tags "$label" ""
     log_success "Tags cleared for '${label}'"
 }
@@ -4978,7 +5507,7 @@ secret_logs() {
 }
 
 # ── Server migration: export/import ──
-MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf")
+MIGRATION_FILES=("$SETTINGS_FILE" "$SECRETS_FILE" "$UPSTREAMS_FILE" "$INSTANCES_FILE" "$_TAGS_FILE" "${INSTALL_DIR}/secrets_archive.conf" "$BANLIST_FILE" "$SPEED_LIMITS_FILE" "$FLEET_FILE" "$SSL_CONF_FILE" "$CLOUD_BACKUP_FILE" "${INSTALL_DIR}/pools.conf" "${INSTALL_DIR}/calendar.conf" "${INSTALL_DIR}/webhooks.conf" "${INSTALL_DIR}/geofence.conf" "${INSTALL_DIR}/decoy.conf" "${INSTALL_DIR}/failover.conf" "${INSTALL_DIR}/eco_mode.conf" "$VOUCHERS_FILE" "$ADMINS_FILE" "${INSTALL_DIR}/templates.conf" "${INSTALL_DIR}/tunings.conf" "${INSTALL_DIR}/secrets_quota_reset.conf" "${INSTALL_DIR}/secrets_disabled.conf")
 
 _stage_archive_credentials() (
     local stage="$1" state="${CONFIG_DIR}/.web-import.json"
@@ -5562,10 +6091,22 @@ secret_set_quota_reset_day() {
     if [ "$day" = "off" ] || [ "$day" = "clear" ] || [ -z "$day" ]; then
         mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
         log_success "Quota reset disabled for '${label}'"
-    elif [[ "$day" =~ ^[0-9]+$ ]] && [ "$day" -ge 1 ] && [ "$day" -le 31 ]; then
+    elif [[ "$day" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$day))" -ge 1 ] && [ "$((10#$day))" -le 31 ]; then
+        day=$((10#$day))
         echo "${label}|${day}" >> "$tmp"
+        # When the day is today or over, this month counts as done: the user must not
+        # get a second quota now
+        local year month last first=""
+        year=$(date +%Y) month=$(date +%m)
+        last=$(_last_day_of_month "$year" "$((10#$month))")
+        if [ "$((10#$(date +%d)))" -ge "$((day < last ? day : last))" ]; then
+            first="${year}-${month}"
+            if [ "$month" = 12 ]; then year=$((year + 1)) month=01; else month=$(printf '%02d' "$((10#$month + 1))"); fi
+            last=$(_last_day_of_month "$year" "$((10#$month))")
+        fi
+        _mark_quota_reset "$first" "$label" || { rm -f "$tmp"; log_error "Could not write ${_QUOTA_RESET_LOG}"; return 1; }
         mv "$tmp" "$_QUOTA_RESET_FILE"; chmod 600 "$_QUOTA_RESET_FILE"
-        log_success "Quota for '${label}' will reset on day ${day} of each month"
+        log_success "Quota for '${label}' will reset on day ${day} of each month (first time: ${year}-${month}-$(printf '%02d' "$((day < last ? day : last))"))"
     else
         rm -f "$tmp"
         log_error "Day must be 1-31, 'off', or 'clear'"
@@ -5586,22 +6127,41 @@ secret_check_quota_resets() {
     mkdir -p "$(dirname "$_QUOTA_RESET_LOG")"
     touch "$_QUOTA_RESET_LOG"; chmod 600 "$_QUOTA_RESET_LOG"
 
-    while IFS='|' read -r label day; do
-        [ -z "$label" ] && continue
-        [[ "$day" =~ ^[0-9]+$ ]] || continue
-        # Clamp configured day to last day of the current month (e.g. day 31 in February → day 28/29)
-        local effective_day="$day"
-        [ "$day" -gt "$last_day" ] && effective_day="$last_day"
-        # Only reset on or after the effective day
-        [ "$today_day" -lt "$effective_day" ] && continue
-        # Already reset this month?
-        awk -v l="$label" -v m="$today_month" -F'|' '$1 == l && $2 == m {found=1} END {exit !found}' "$_QUOTA_RESET_LOG" 2>/dev/null && continue
-        # Reset
-        if secret_reset_traffic "$label" &>/dev/null; then
-            echo "${label}|${today_month}" >> "$_QUOTA_RESET_LOG"
-            log_info "Monthly quota reset for '${label}'"
-        fi
-    done < "$_QUOTA_RESET_FILE"
+    # A day after the end of this month (31 in February) means its last day
+    local label
+    local -a due=()
+    while read -r label; do
+        [ "$(_get_secret_idx "$label")" = "-1" ] || due+=("$label")
+    done < <(awk -F'|' -v d="$today_day" -v last="$last_day" -v m="$today_month" '
+        FILENAME == ARGV[1] { if ($2 == m) done[$1] = 1; next }
+        $1 != "" && $2 ~ /^[0-9]+$/ { e = $2 + 0; if (e > last + 0) e = last + 0; if (d + 0 >= e && !($1 in done)) print $1 }
+    ' "$_QUOTA_RESET_LOG" "$_QUOTA_RESET_FILE")
+    [ ${#due[@]} -gt 0 ] || return 0
+
+    # All of them in one step. Who was off only because the quota was used up is back now.
+    _note_who_is_off "${due[@]}"
+    _OFF_BY_HAND=()
+    _reset_users_traffic "${due[@]}" || return 1
+    _mark_quota_reset "$today_month" "${due[@]}"
+    log_info "Monthly quota reset for: ${due[*]}"
+    _turn_on_if_allowed || return 1
+    if [ ${#_TURNED_ON[@]} -gt 0 ] || [ "${QUOTA_ENFORCEMENT_MODE:-manager}" = "engine" ]; then
+        reload_proxy_config || return 1
+    fi
+}
+
+# Remember month $1 (YYYY-MM, or empty to forget) as the last reset of the users after it
+_mark_quota_reset() {
+    local month="$1" names tmp; shift
+    names=$(printf '%s\n' "$@")
+    mkdir -p "$(dirname "$_QUOTA_RESET_LOG")"
+    touch "$_QUOTA_RESET_LOG"
+    tmp=$(_mktemp "$(dirname "$_QUOTA_RESET_LOG")") || return 1
+    awk -F'|' -v m="$month" '
+        NR == FNR { mine[$1] = 1; if (m != "") print $1 "|" m; next }
+        !($1 in mine)
+    ' - "$_QUOTA_RESET_LOG" > "$tmp" <<< "$names" && mv "$tmp" "$_QUOTA_RESET_LOG" || { rm -f "$tmp"; return 1; }
+    chmod 600 "$_QUOTA_RESET_LOG"
 }
 
 # ── Auto-rotate policy ──
@@ -5622,13 +6182,18 @@ secret_check_auto_rotate() {
     local threshold=$((days * 86400)) label
     # Every rotation saves, and a save can move users in the arrays
     local -a labels=("${SECRETS_LABELS[@]}")
+    local -A _rotated=()
+    local _rl _rt
+    while IFS='|' read -r _rl _rt; do [ -z "$_rl" ] || _rotated["$_rl"]="$_rt"; done < "$_AUTO_ROTATE_LOG"
 
     for label in "${labels[@]}"; do
         i=$(_get_secret_idx "$label")
         [ "$i" != "-1" ] && [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
         # Check last auto-rotate time (if any) or use creation time
-        local last; last=$(awk -F'|' -v u="$label" '$1==u{print $2; exit}' "$_AUTO_ROTATE_LOG")
-        [ -z "$last" ] && last="${SECRETS_CREATED[$i]}"
+        # A rotation by hand sets the creation time: whichever is later counts.
+        local last="${_rotated[$label]:-0}"
+        [[ "$last" =~ ^[0-9]+$ ]] || last=0
+        [ "${SECRETS_CREATED[$i]:-0}" -le "$last" ] 2>/dev/null || last="${SECRETS_CREATED[$i]}"
         [[ "$last" =~ ^[0-9]+$ ]] || continue
         local age=$((now - last))
         if [ "$age" -ge "$threshold" ]; then
@@ -5685,8 +6250,11 @@ template_save() {
     fi
     _valid_uint_limit "$quota_bytes" 9223372036854775807 || { log_error "Quota is too large: '${quota}'"; return 1; }
     quota_bytes="$_VALID_VALUE"
-    if ! [[ "$expires" =~ ^[0-9]+$ ]] && ! _valid_expiry "$expires"; then
-        log_error "Invalid expiry in template: '${expires}'"
+    # A number is a duration in days, counted from the moment the template is used
+    if _valid_uint_limit "$expires" 36500; then
+        expires="$_VALID_VALUE"
+    elif ! _valid_expiry "$expires"; then
+        log_error "Invalid expiry in template: '${expires}' (use days, e.g. 30, a date YYYY-MM-DD, or 0 for never)"
         return 1
     fi
     notes="${notes//|/}"; notes="${notes//$'\r'/}"; notes="${notes//$'\n'/ }"
@@ -5715,6 +6283,7 @@ template_list() {
         [ -z "$name" ] && continue
         local q_fmt="$([ "$quota" = "0" ] && echo "—" || format_bytes "$quota")"
         local e_fmt="$([ "$expires" = "0" ] || [ -z "$expires" ] && echo "never" || echo "${expires%%T*}")"
+        [[ ! "$e_fmt" =~ ^[0-9]+$ ]] || e_fmt="${e_fmt} days"
         printf "  %-16s %-8s %-8s %-12s %-14s\n" "$name" "$conns" "$ips" "$q_fmt" "$e_fmt"
     done < "$_TEMPLATES_FILE"
     echo ""
@@ -5726,6 +6295,7 @@ template_delete() {
     [ -z "$name" ] && { log_error "Usage: mtproxymax template delete <name>"; return 1; }
     [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { log_error "Invalid template name"; return 1; }
     [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
+    awk -F'|' -v n="$name" '$1 == n {found = 1} END {exit !found}' "$_TEMPLATES_FILE" || { log_error "Template '${name}' not found"; return 1; }
 
     local tmp; tmp=$(_mktemp "$INSTALL_DIR") || return 1
     awk -F'|' -v n="$name" '$1 != n' "$_TEMPLATES_FILE" > "$tmp" 2>/dev/null || true
@@ -5733,19 +6303,27 @@ template_delete() {
     log_success "Template '${name}' deleted"
 }
 
+# Read template $1 into _TPL_CONNS, _TPL_IPS, _TPL_QUOTA, _TPL_EXPIRES and _TPL_NOTES
+_load_template() {
+    local name="$1" line _tn
+    [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
+    line=$(awk -F'|' -v n="$name" '$1 == n {print; exit}' "$_TEMPLATES_FILE" 2>/dev/null || true)
+    [ -n "$line" ] || { log_error "Template '${name}' not found"; return 1; }
+    IFS='|' read -r _tn _TPL_CONNS _TPL_IPS _TPL_QUOTA _TPL_EXPIRES _TPL_NOTES <<< "$line"
+    if [[ "$_TPL_EXPIRES" =~ ^[0-9]+$ ]] && _valid_uint_limit "$_TPL_EXPIRES" 36500 && [ "$_VALID_VALUE" != 0 ]; then
+        _TPL_EXPIRES=$(_utc_now_plus "$((_VALID_VALUE * 86400))" '+%Y-%m-%d') || { log_error "Could not calculate the expiry date"; return 1; }
+    fi
+}
+
 # Apply a template to an existing secret
 template_apply() {
     check_root
     local name="$1" label="$2"
     [ -z "$name" ] || [ -z "$label" ] && { log_error "Usage: mtproxymax template apply <name> <label>"; return 1; }
-    [ -f "$_TEMPLATES_FILE" ] || { log_error "No templates saved"; return 1; }
-
-    local line; line=$(awk -F'|' -v n="$name" '$1 == n {print; exit}' "$_TEMPLATES_FILE" 2>/dev/null || true)
-    [ -z "$line" ] && { log_error "Template '${name}' not found"; return 1; }
-
-    local _tn tconns tips tquota texpires tnotes
-    IFS='|' read -r _tn tconns tips tquota texpires tnotes <<< "$line"
-    secret_set_limits "$label" "$tconns" "$tips" "$tquota" "$texpires" "false" || return 1
+    local _TPL_CONNS _TPL_IPS _TPL_QUOTA _TPL_EXPIRES _TPL_NOTES
+    _load_template "$name" || return 1
+    local tnotes="$_TPL_NOTES"
+    secret_set_limits "$label" "$_TPL_CONNS" "$_TPL_IPS" "$_TPL_QUOTA" "$_TPL_EXPIRES" "false" || return 1
     if [ -n "$tnotes" ]; then
         local _idx; _idx=$(_get_secret_idx "$label")
         if [ "$_idx" != "-1" ]; then
@@ -6022,7 +6600,13 @@ run_verify() {
     _check "TLS handshake on proxy port" "echo | timeout 5 openssl s_client -connect 127.0.0.1:${PROXY_PORT} -servername ${PROXY_DOMAIN:-cloudflare.com} 2>&1 | grep -c 'CONNECTED' >/dev/null"
     _check "Domain ${PROXY_DOMAIN:-cloudflare.com} reachable" "curl -fsS --max-time 5 -o /dev/null https://${PROXY_DOMAIN:-cloudflare.com}"
     _check "api.telegram.org reachable" "curl -fsS --max-time 5 -o /dev/null https://api.telegram.org"
-    _check "At least one active secret"  "[ ${#SECRETS_LABELS[@]} -gt 0 ]"
+    local _active=0 _vi _vnow
+    _vnow=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    for _vi in "${!SECRETS_LABELS[@]}"; do
+        [ "${SECRETS_ENABLED[$_vi]}" = true ] && ! _expiry_passed "${SECRETS_EXPIRES[$_vi]:-0}" "$_vnow" || continue
+        _active=$((_active + 1))
+    done
+    _check "At least one active secret"  "[ ${_active} -gt 0 ]"
     _check "Config file exists"          "[ -f '${CONFIG_DIR}/config.toml' ]"
 
     # Telegram bot if configured
@@ -7071,6 +7655,25 @@ check_in_happy_hours() {
     return 1
 }
 
+# Is traffic free now? Happy hours, or a day switched on with `mtproxymax calendar`.
+# The background service gets a copy of this function.
+_in_free_window() {
+    local _k _v _wp="" _hb=""
+    if [ -n "${HAPPY_HOURS_WINDOW:-}" ] && check_in_happy_hours "$HAPPY_HOURS_WINDOW" 2>/dev/null; then return 0; fi
+    [ -s "${INSTALL_DIR}/calendar.conf" ] || return 1
+    while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+        _v="${_v//[^a-z]/}"
+        case "$_k" in wp) _wp="$_v" ;; hb) _hb="$_v" ;; esac
+    done < "${INSTALL_DIR}/calendar.conf"
+    if [ "$_wp" = true ]; then
+        case "$(date +%u 2>/dev/null)" in 5 | 6 | 7) return 0 ;; esac
+    fi
+    if [ "$_hb" = true ]; then
+        case "$(date +%m-%d 2>/dev/null)" in 01-01 | 03-21 | 10-31 | 12-25 | 12-31) return 0 ;; esac
+    fi
+    return 1
+}
+
 apply_qos_rules() {
     [ -z "${PROXY_PORT:-}" ] && return 0
     if command -v iptables >/dev/null 2>&1; then
@@ -7149,14 +7752,14 @@ run_happy_hours() {
             fi
             load_settings
             HAPPY_HOURS_WINDOW="$win"
-            save_settings
-            log_success "Off-peak Happy Hours quota exclusion set to window: ${win}"
+            save_settings || return 1
+            log_success "Off-peak Happy Hours quota exclusion set to window: ${win} (server time, now $(date +%H:%M))"
             ;;
         off|clear|disable)
             check_root
             load_settings
             HAPPY_HOURS_WINDOW=""
-            save_settings
+            save_settings || return 1
             log_success "Off-peak Happy Hours quota exclusion disabled."
             ;;
         status|"")
@@ -7188,27 +7791,27 @@ run_quota_mode() {
             load_settings
             load_secrets
             QUOTA_ENFORCEMENT_MODE="manager"
-            save_settings
-            reload_proxy_config
-            log_success "Quota enforcement set to: manager (Smooth reset without container restart)"
+            save_settings || return 1
+            reload_proxy_config || return 1
+            log_success "Quota enforcement set to: manager (checked every 5 minutes)"
             ;;
         engine)
             check_root
             load_settings
             load_secrets
             QUOTA_ENFORCEMENT_MODE="engine"
-            save_settings
-            restart_proxy_container
-            log_success "Quota enforcement set to: engine (Strict telemt-side config, requires restart on reset)"
+            save_settings || return 1
+            restart_proxy_container || return 1
+            log_success "Quota enforcement set to: engine (the engine cuts a user off at the quota; usage survives restarts, a reset needs no restart)"
             ;;
         status|"")
             load_settings
             echo -e "\n  📊 ${BOLD}Quota Enforcement Mode Configuration:${NC}"
             local cur_mode="${QUOTA_ENFORCEMENT_MODE:-manager}"
             if [ "$cur_mode" = "engine" ]; then
-                echo -e "     Current Mode: ${YELLOW}engine${NC} (Strict C/Rust engine quota in config.toml; restarts on reset)"
+                echo -e "     Current Mode: ${YELLOW}engine${NC} (The engine cuts a user off right at the quota; MTProxyMax also checks every 5 minutes)"
             else
-                echo -e "     Current Mode: ${GREEN}${BOLD}manager${NC} (Smooth MTProxyMax periodic enforcement; 0-disconnect resets)"
+                echo -e "     Current Mode: ${GREEN}${BOLD}manager${NC} (MTProxyMax checks every 5 minutes; a fast user can go a little over)"
             fi
             echo -e "  ${DIM}Usage: mtproxymax quota-mode [manager|engine|status]${NC}\n"
             ;;
@@ -8122,6 +8725,20 @@ run_guest() {
     log_success "Burner link '${guest_label}' created successfully!"
 }
 
+# Replace the row of pool $1 with $2 (empty: delete it)
+_pool_write() {
+    local file="${INSTALL_DIR}/pools.conf" text
+    text=$(awk -v p="$1" -F'|' '$1 != p && $1 != ""' "$file" 2>/dev/null || true)
+    [ -z "$2" ] || text+="${text:+$'\n'}${2}"
+    _replace_file_checked "$file" "${text}${text:+$'\n'}" || { log_error "Could not write ${file}. Nothing was changed."; return 1; }
+}
+
+# A pool that has room again lets its members back in now, not at the next check
+_pools_changed() {
+    load_settings
+    secret_enforce_limits || true
+}
+
 run_pool() {
     local action="${1:-list}"
     local pool_file="${INSTALL_DIR}/pools.conf"
@@ -8176,10 +8793,12 @@ run_pool() {
             if [ "$p_limit_str" != "0" ]; then
                 p_limit=$(parse_human_bytes "$p_limit_str") || { log_error "Invalid pool quota: '${p_limit_str}'"; return 1; }
             fi
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            echo "${p_name}|${p_limit}||${p_notes}" >> "${pool_file}.tmp"
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
-            log_success "Shared quota pool '${p_name}' created (Limit: $(format_bytes "$p_limit"))."
+            # An existing pool keeps its members and gets the new limit
+            local _pn="" _pl="" _pm="" _pno="" _verb="created"
+            if IFS='|' read -r _pn _pl _pm _pno < <(awk -v p="$p_name" -F'|' '$1 == p {print; exit}' "$pool_file"); then _verb="updated"; fi
+            _pool_write "$p_name" "${p_name}|${p_limit}|${_pm}|${p_notes:-$_pno}" || return 1
+            log_success "Shared quota pool '${p_name}' ${_verb} (Limit: $([ "$p_limit" = 0 ] && echo "none" || format_bytes "$p_limit")${_pm:+, members: ${_pm}})."
+            [ -z "$_pm" ] || _pools_changed
             ;;
         add|attach)
             check_root
@@ -8193,24 +8812,46 @@ run_pool() {
             IFS='|' read -r _pn _pl _pm _pno <<< "$line"
             local upd_mems="${_pm}"
             IFS=',' read -ra nm_arr <<< "$new_mems"
+            load_secrets
             for nm in "${nm_arr[@]}"; do
-                [[ ",${upd_mems}," != *",${nm},"* ]] && upd_mems="${upd_mems:+$upd_mems,}$nm"
+                nm="${nm//[[:space:]]/}"
+                [ -n "$nm" ] || continue
+                [ "$(_get_secret_idx "$nm")" != "-1" ] || { log_error "User '${nm}' not found. Nothing was changed."; return 1; }
+                [[ ",${upd_mems}," == *",${nm},"* ]] || upd_mems="${upd_mems:+$upd_mems,}$nm"
             done
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            echo "${_pn}|${_pl}|${upd_mems}|${_pno}" >> "${pool_file}.tmp"
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
+            _pool_write "$p_name" "${_pn}|${_pl}|${upd_mems}|${_pno}" || return 1
             log_success "Attached members '${new_mems}' to pool '${p_name}'."
+            _pools_changed
             ;;
         delete|remove)
             check_root
-            local p_name="$2"
-            [ -z "$p_name" ] && { log_error "Usage: mtproxymax pool delete <pool_name>"; return 1; }
-            awk -v p="$p_name" -F'|' '$1 != p' "$pool_file" > "${pool_file}.tmp" 2>/dev/null || true
-            mv "${pool_file}.tmp" "$pool_file" && chmod 600 "$pool_file"
-            log_success "Pool '${p_name}' deleted."
+            local p_name="$2" members="${3:-}"
+            [ -z "$p_name" ] && { log_error "Usage: mtproxymax pool remove <pool_name> <label1,label2> | pool delete <pool_name>"; return 1; }
+            local _pn _pl _pm _pno
+            IFS='|' read -r _pn _pl _pm _pno < <(awk -v p="$p_name" -F'|' '$1 == p {print; exit}' "$pool_file") ||
+                { log_error "Pool '${p_name}' not found."; return 1; }
+            if [ -n "$members" ]; then
+                if [ "${action,,}" = delete ]; then
+                    log_error "To take members out, use: mtproxymax pool remove ${p_name} ${members}. To delete the pool: mtproxymax pool delete ${p_name}"
+                    return 1
+                fi
+                local rm_arr m left=",${_pm},"
+                IFS=',' read -ra rm_arr <<< "$members"
+                for m in "${rm_arr[@]}"; do
+                    [[ "$left" == *",${m},"* ]] || { log_error "'${m}' is not a member of pool '${p_name}'. Nothing was changed."; return 1; }
+                    left="${left/,${m},/,}"
+                done
+                left="${left#,}"; left="${left%,}"
+                _pool_write "$p_name" "${_pn}|${_pl}|${left}|${_pno}" || return 1
+                log_success "Removed '${members}' from pool '${p_name}'."
+            else
+                _pool_write "$p_name" "" || return 1
+                log_success "Pool '${p_name}' deleted."
+            fi
+            [ -z "$_pm" ] || _pools_changed
             ;;
         *)
-            log_error "Usage: mtproxymax pool [create|add|delete|list]"
+            log_error "Usage: mtproxymax pool [create|add|remove|delete|list]"
             return 1
             ;;
     esac
@@ -8228,15 +8869,16 @@ run_calendar() {
             [ -f "$cal_file" ] && { source "$cal_file" 2>/dev/null || true; }
             
             local wp_st="${YELLOW}DISABLED${NC}"; [ "$wp" = "true" ] && wp_st="${GREEN}ENABLED (Free Weekend Data: Fri 00:00 - Sun 23:59)${NC}"
-            local hb_st="${YELLOW}DISABLED${NC}"; [ "$hb" = "true" ] && hb_st="${GREEN}ENABLED (Holiday Airdrop: +5GB bonus on major holidays)${NC}"
+            local hb_st="${YELLOW}DISABLED${NC}"; [ "$hb" = "true" ] && hb_st="${GREEN}ENABLED (Free data all day on 1 Jan, 21 Mar, 31 Oct, 25 Dec and 31 Dec)${NC}"
             
             echo -e "  ${BOLD}[1] Weekend Free Pass:${NC}  ${wp_st}"
-            echo -e "  ${BOLD}[2] Holiday Bonus Pool:${NC} ${hb_st}"
+            echo -e "  ${BOLD}[2] Holiday Free Pass:${NC}  ${hb_st}"
             echo -e "\n  ${DIM}Usage: mtproxymax calendar [weekend-pass <on|off> | holiday-bonus <on|off> | status]${NC}\n"
             ;;
         weekend-pass|wp)
             check_root
             local val="${2:-on}"
+            case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
             grep -v "^wp=" "$cal_file" > "${cal_file}.tmp" 2>/dev/null || true
             echo "wp=\"$st\"" >> "${cal_file}.tmp"
@@ -8246,11 +8888,12 @@ run_calendar() {
         holiday-bonus|hb)
             check_root
             local val="${2:-on}"
+            case "$val" in on | off | true | false) ;; *) log_error "Use on or off"; return 1 ;; esac
             local st="false"; [ "$val" = "on" ] || [ "$val" = "true" ] && st="true"
             grep -v "^hb=" "$cal_file" > "${cal_file}.tmp" 2>/dev/null || true
             echo "hb=\"$st\"" >> "${cal_file}.tmp"
             mv "${cal_file}.tmp" "$cal_file" && chmod 600 "$cal_file"
-            log_success "Holiday Bonus Pool set to: ${CYAN}${st}${NC}"
+            log_success "Holiday free data (1 Jan, 21 Mar, 31 Oct, 25 Dec, 31 Dec) set to: ${CYAN}${st}${NC}"
             ;;
         off|disable)
             check_root
@@ -8842,22 +9485,58 @@ run_backup_send_tg() {
     fi
 }
 
+# Time of day as HH:MM; returns 1 when there is no such time
+_day_time() {
+    [[ "${1:-}" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || return 1
+    [ "$((10#${BASH_REMATCH[1]}))" -le 23 ] && [ "$((10#${BASH_REMATCH[2]}))" -le 59 ] || return 1
+    printf '%02d:%s\n' "$((10#${BASH_REMATCH[1]}))" "${BASH_REMATCH[2]}"
+}
+
+# "in out": traffic of the last 24 hours from the history of the background service
+_traffic_last_day() {
+    awk -F'|' -v from="$(($(date +%s) - 86400))" '$1 >= from { i += $2; o += $3 } END { printf "%.0f %.0f\n", i, o }' \
+        "${STATS_DIR}/history/global.tsv" 2>/dev/null || echo "0 0"
+}
+
+# Called by the sweep: send the daily report once a day, as soon as its time has come
+daily_report_if_due() {
+    local at sent="" today
+    [ "${DAILY_REPORT_ENABLED:-false}" = "true" ] || return 0
+    [ "${TELEGRAM_ENABLED:-false}" = "true" ] || return 0
+    at=$(_day_time "${DAILY_REPORT_TIME:-08:00}") || at="08:00"
+    [[ ! "$(date +%H:%M)" < "$at" ]] || return 0
+    today=$(date +%Y-%m-%d)
+    [ ! -f "${STATS_DIR}/.daily_report_sent" ] || read -r sent < "${STATS_DIR}/.daily_report_sent" || true
+    [ "$sent" != "$today" ] || return 0
+    run_daily_report send || return 1
+    mkdir -p "$STATS_DIR" 2>/dev/null || true
+    echo "$today" > "${STATS_DIR}/.daily_report_sent"
+}
+
 run_daily_report() {
     load_settings
     local action="${1:-status}"
     case "$action" in
         on|enable)
             check_root
-            local time_spec="${2:-08:00}"
+            local time_spec
+            time_spec=$(_day_time "${2:-08:00}") || { log_error "Invalid time '${2}'. Use HH:MM from 00:00 to 23:59"; return 1; }
             DAILY_REPORT_ENABLED="true"
             DAILY_REPORT_TIME="$time_spec"
-            save_settings
-            log_success "Automated Daily Morning Executive Briefing enabled at ${time_spec}."
+            save_settings || return 1
+            # When the time is over for today, the first report comes tomorrow
+            mkdir -p "$STATS_DIR" 2>/dev/null || true
+            if [[ "$(date +%H:%M)" < "$time_spec" ]]; then rm -f "${STATS_DIR}/.daily_report_sent"
+            else date +%Y-%m-%d > "${STATS_DIR}/.daily_report_sent"; fi
+            log_success "Automated Daily Morning Executive Briefing enabled at ${time_spec} (server time, now $(date +%H:%M); sent within 5 minutes after it)."
+            if [ "${TELEGRAM_ENABLED:-false}" != "true" ] || [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+                log_warn "Nothing is sent until the Telegram bot is set up: mtproxymax telegram setup"
+            fi
             ;;
         off|disable)
             check_root
             DAILY_REPORT_ENABLED="false"
-            save_settings
+            save_settings || return 1
             log_success "Automated Daily Morning Executive Briefing disabled."
             ;;
         run|send)
@@ -8874,6 +9553,13 @@ run_daily_report() {
                     active_users=$((active_users + 1))
                 fi
             done
+            local expiring=0 now_epoch
+            now_epoch=$(date +%s)
+            for i in "${!SECRETS_LABELS[@]}"; do
+                [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
+                _days_left "${SECRETS_EXPIRES[$i]:-0}" "$now_epoch"
+                [ -z "$_DAYS_LEFT" ] || [ "$_DAYS_LEFT" -gt 3 ] || expiring=$((expiring + 1))
+            done
             local uptime_str
             if is_proxy_running; then uptime_str="🟢 Online"; else uptime_str="🔴 Offline"; fi
             local score=100
@@ -8882,8 +9568,13 @@ run_daily_report() {
             local msg="☀️ *MTProxyMax Daily Briefing*\n\n"
             msg+="📈 *Status:* ${uptime_str}\n"
             msg+="👥 *Users:* ${active_users} active (${total_users} total)\n"
+            msg+="⏳ *Expiring within 3 days:* ${expiring}\n"
             msg+="🛡️ *Anti-DPI Score:* ${score}/100\n"
-            msg+="🏎️ *QoS Limit:* ${QOS_LIMIT_MBPS:-Disabled} Mbps\n"
+            local day_in day_out qos="Disabled"
+            read -r day_in day_out < <(_traffic_last_day)
+            msg+="📊 *Traffic (24h):* ↓ $(format_bytes "$day_out")  ↑ $(format_bytes "$day_in")\n"
+            [ "${QOS_LIMIT_MBPS:-0}" -gt 0 ] 2>/dev/null && qos="${QOS_LIMIT_MBPS} Mbps"
+            msg+="🏎️ *QoS Limit:* ${qos}\n"
             msg+="🌐 *Multi-Domain Pool:* $(escape_md "${PROXY_DOMAIN:-Default}")\n"
             # v1.4 LTS details
             load_ssl_config 2>/dev/null || true
@@ -8895,7 +9586,7 @@ run_daily_report() {
             load_cloud_backup_config 2>/dev/null || true
             local cb_brief="Disabled"; [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && cb_brief="Active (${CLOUD_BACKUP_MODE:-telegram})"
             msg+="☁️ *Cloud Backup:* ${cb_brief}"
-            tg_send "$msg"
+            tg_send "$msg" || { log_error "Telegram did not accept the briefing"; return 1; }
             log_success "Daily briefing sent to Telegram."
             ;;
         status|"")
@@ -11013,6 +11704,8 @@ run_proxy_container() {
         return "$_health"
     fi
     log_success "Proxy is running on port ${_ports}"
+    # The new engine counts from 0: give it what each user has left
+    _engine_quota_refresh || true
 
     # Show links for all enabled secrets
     local server_ip=""
@@ -14597,6 +15290,8 @@ telegram_generate_service_script() {
 INSTALL_DIR="${INSTALL_DIR}"
 VERSION="${VERSION}"
 TELEGRAM_HDR
+    # Free traffic hours must mean the same here and in the manager
+    declare -f validate_happy_hours_win check_in_happy_hours _in_free_window >> "$script_path"
     cat >> "$script_path" << 'TELEGRAM_SCRIPT'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
 SECRETS_FILE="${INSTALL_DIR}/secrets.conf"
@@ -15132,6 +15827,8 @@ _prev_total_out=0
 _cum_in=0
 _cum_out=0
 declare -A _prev_user_in _prev_user_out _cum_user_in _cum_user_out
+# Everything seen since this service started, free hours included (for connection.log)
+declare -A _seen_user_in _seen_user_out
 
 apply_pending_traffic_resets() {
     local _pending="${INSTALL_DIR}/relay_stats/.traffic_reset_pending"
@@ -15181,6 +15878,8 @@ apply_pending_traffic_resets() {
 }
 
 load_traffic() {
+    # A user that was renamed or removed must not come back from memory
+    _cum_user_in=() _cum_user_out=() _prev_user_in=() _prev_user_out=()
     if [ -f "$TRAFFIC_FILE" ]; then
         IFS='|' read -r _cum_in _cum_out < "$TRAFFIC_FILE"
     fi
@@ -15389,10 +16088,13 @@ update_traffic() {
         ')
     fi
     _tg_refresh_web_users
-    local transport first_web_sample
+    local transport first_web_sample free=false
+    ! _in_free_window || free=true
     while IFS='|' read -r label transport; do
         [ -n "$label" ] || continue
         first_web_sample=false
+        # Somebody who is off counts as long as the engine still knows the traffic
+        [ "$transport" != off ] || [ -n "${_parsed_ui[$label]+present}" ] || continue
         if [ "$transport" = web ]; then
             # Missing series can occur while a profile is idle or disabled.
             # Keep its last counters so the next sample cannot double count them.
@@ -15406,8 +16108,12 @@ update_traffic() {
         local dou=$((uo - prev_uo))
         [ "$du" -lt 0 ] 2>/dev/null && du=$ui
         [ "$dou" -lt 0 ] 2>/dev/null && dou=$uo
-        _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
-        _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
+        if [ "$free" = false ]; then
+            _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
+            _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
+        fi
+        _seen_user_in["$label"]=$(( ${_seen_user_in["$label"]:-0} + du ))
+        _seen_user_out["$label"]=$(( ${_seen_user_out["$label"]:-0} + dou ))
         if [ "$first_web_sample" = false ]; then
             _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
             _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
@@ -15417,8 +16123,8 @@ update_traffic() {
     done < <(
         if [ -f "$SECRETS_FILE" ]; then
             while IFS='|' read -r label secret created enabled _ || [ -n "$label" ]; do
-                [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] && [ -n "$secret" ] && [ "$enabled" = true ] || continue
-                printf '%s|native\n' "$label"
+                [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] && [ -n "$secret" ] || continue
+                if [ "$enabled" = true ]; then printf '%s|native\n' "$label"; else printf '%s|off\n' "$label"; fi
             done < "$SECRETS_FILE"
         fi
         while IFS='|' read -r label _; do
@@ -18582,7 +19288,7 @@ while true; do
             [[ "$label" =~ ^# ]] && continue
             [ -z "$label" ] && continue
             [ "$enabled" != "true" ] && continue
-            _ci=${_cum_user_in[$label]:-0}; _co=${_cum_user_out[$label]:-0}
+            _ci=${_seen_user_in[$label]:-0}; _co=${_seen_user_out[$label]:-0}
             _pci=${_prev_log_in[$label]:-0}; _pco=${_prev_log_out[$label]:-0}
             _di=$((_ci - _pci)); _do=$((_co - _pco))
             [ "$_di" -le 0 ] && [ "$_do" -le 0 ] && { _prev_log_in[$label]=$_ci; _prev_log_out[$label]=$_co; continue; }
@@ -18597,38 +19303,12 @@ while true; do
         fi
     fi
 
-    # Quota enforcement + expiry checks every 5 min (runs even if Telegram is disabled)
+    # Quotas, pools, expiry and other regular work every 5 min (also without Telegram)
     if [ $((_now - _last_enforcement)) -ge 300 ]; then
         _last_enforcement=$_now
 
-        # Periodic tasks: monthly quota reset, auto-rotate, backup autoclean
+        # Quota, pool and expiry limits, monthly reset, auto-rotate, daily report, autoclean
         "${INSTALL_DIR}/mtproxymax" sweep &>/dev/null || true
-
-        # Quota enforcement (auto-disable secrets that exceeded quota)
-        _quota_file="${INSTALL_DIR}/relay_stats/.quota_alerts_sent"
-        [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
-            [[ "$label" =~ ^# ]] && continue
-            [ -z "$label" ] || [ "$_q" = "0" ] || [ -z "$_q" ] && continue
-            [ "$enabled" != "true" ] && continue
-            total_bytes=$(( ${_cum_user_in[$label]:-0} + ${_cum_user_out[$label]:-0} ))
-            [ "$total_bytes" -le 0 ] && continue
-            pct=$(( (total_bytes * 100) / _q ))
-            if [ "$pct" -ge 100 ] 2>/dev/null; then
-                if ! grep -q "^${label}|100$" "$_quota_file" 2>/dev/null; then
-                    if "${INSTALL_DIR}/mtproxymax" secret disable "$label" &>/dev/null; then
-                        [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "🔴 *Quota Exceeded — Auto-disabled*\n\nSecret *$(_esc "$label")* used $(format_bytes $total_bytes) of $(format_bytes $_q) (${pct}%)\n\nRe-enable: \`mtproxymax secret reenable $label\`"
-                    else
-                        [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "⚠️ *Quota Exceeded*\n\nSecret *$(_esc "$label")* used $(format_bytes $total_bytes) of $(format_bytes $_q) (${pct}%) — cannot auto-disable (last active secret)"
-                    fi
-                    echo "${label}|100" >> "$_quota_file"
-                fi
-            elif [ "$pct" -ge 80 ]; then
-                if ! grep -q "^${label}|80$" "$_quota_file" 2>/dev/null; then
-                    [ "$TELEGRAM_ENABLED" = "true" ] && tg_send "⚠️ *Quota Warning*\n\nSecret *$(_esc "$label")* has used $(format_bytes $total_bytes) of $(format_bytes $_q) (${pct}%)"
-                    echo "${label}|80" >> "$_quota_file"
-                fi
-            fi
-        done < "$SECRETS_FILE"
 
         # Secret expiry warnings
         if [ "$TELEGRAM_ENABLED" = "true" ] && [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
@@ -21210,11 +21890,10 @@ cli_main() {
                             *) [ -z "$_add_label" ] && _add_label="$1" || _add_secret="$1" ;;
                         esac; shift
                     done
-                    secret_add "$_add_label" "$_add_secret" "$_no_restart" || return 1
-                    # Apply template after creating
-                    if [ -n "$_add_template" ]; then
-                        template_apply "$_add_template" "$_add_label" || return 1
-                    fi
+                    local _TPL_CONNS="" _TPL_IPS="" _TPL_QUOTA="" _TPL_EXPIRES="" _TPL_NOTES=""
+                    [ -z "$_add_template" ] || _load_template "$_add_template" || return 1
+                    secret_add "$_add_label" "$_add_secret" "$_no_restart" \
+                        "$_TPL_CONNS" "$_TPL_IPS" "$_TPL_QUOTA" "$_TPL_EXPIRES" "$_TPL_NOTES" || return 1
                     return 0
                     ;;
                 add-batch)
@@ -21371,7 +22050,7 @@ cli_main() {
                     ;;
                 purge-disabled)
                     check_root
-                    secret_purge_disabled
+                    secret_purge_disabled "$1"
                     ;;
                 sub)
                     secret_sub
@@ -21442,7 +22121,7 @@ cli_main() {
                         cat "$_TAGS_FILE" 2>/dev/null | column -t -s'|' 2>/dev/null || cat "$_TAGS_FILE"
                     else
                         local _t; _t=$(secret_get_tags "$_st_label")
-                        echo "  ${_st_label}: ${_t:-${DIM}(none)${NC}}"
+                        echo -e "  ${_st_label}: ${_t:-${DIM}(none)${NC}}"
                     fi
                     ;;
                 logs)
@@ -21690,9 +22369,11 @@ cli_main() {
             # Internal periodic maintenance tasks — called by bot loop and/or cron
             load_settings
             load_secrets
-            secret_check_quota_resets 2>/dev/null
-            secret_check_auto_rotate 2>/dev/null
-            secret_disable_expired >/dev/null 2>&1 || true
+            secret_check_quota_resets 2>/dev/null || true
+            secret_check_auto_rotate 2>/dev/null || true
+            secret_enforce_limits >/dev/null 2>&1 || true
+            _engine_quota_refresh >/dev/null 2>&1 || true
+            daily_report_if_due >/dev/null 2>&1 || true
             sync_domain_cert_len "false" "true" 2>/dev/null || true
             load_cloud_backup_config 2>/dev/null || true
             if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
@@ -21769,36 +22450,6 @@ cli_main() {
                     sysctl -w net.core.rmem_max=131072 >/dev/null 2>&1 || true
                     sysctl -w net.core.wmem_max=131072 >/dev/null 2>&1 || true
                 fi
-            fi
-            if [ -s "${INSTALL_DIR}/pools.conf" ] && [ -f "$STATUS_JSON_FILE" ]; then
-                while IFS='|' read -r p_name p_limit p_members p_notes; do
-                    [ -z "$p_name" ] || [ "$p_limit" -le 0 ] 2>/dev/null && continue
-                    local comb_bytes=0
-                    IFS=',' read -ra mem_arr <<< "$p_members"
-                    for mem in "${mem_arr[@]}"; do
-                        local ub; ub=$(awk -v l="$mem" '$0 ~ "\"" l "\":" {getline; getline; if($0 ~ "bytes_used") {gsub(/[^0-9]/, "", $0); print $0; exit}}' "$STATUS_JSON_FILE" 2>/dev/null || echo 0)
-                        comb_bytes=$(( comb_bytes + ${ub:-0} ))
-                    done
-                    if [ "$comb_bytes" -ge "$p_limit" ]; then
-                        local any_enabled="false"
-                        for ((idx=0; idx<${#SECRETS_LABELS[@]}; idx++)); do
-                            for mem in "${mem_arr[@]}"; do
-                                if [ "${SECRETS_LABELS[$idx]}" = "$mem" ] && [ "${SECRETS_ENABLED[$idx]}" = "true" ]; then
-                                    any_enabled="true"
-                                    break 2
-                                fi
-                            done
-                        done
-                        if [ "$any_enabled" = "true" ]; then
-                            for mem in "${mem_arr[@]}"; do
-                                secret_toggle "$mem" "disable" >/dev/null 2>&1 || true
-                            done
-                            if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
-                                tg_send "⚠️ *Shared Quota Pool Exceeded*\n\nPool *$(_esc "$p_name")* reached limit ($(format_bytes "$p_limit")). All member links paused."
-                            fi
-                        fi
-                    fi
-                done < "${INSTALL_DIR}/pools.conf"
             fi
             ;;
 
@@ -25028,7 +25679,7 @@ show_secrets_menu() {
                         echo -en "  ${BOLD}Conns (0=unlimited):${NC} "; local tc2; read -r tc2
                         echo -en "  ${BOLD}IPs (0=unlimited):${NC} "; local ti; read -r ti
                         echo -en "  ${BOLD}Quota (e.g. 10G, 0=unlimited):${NC} "; local tq; read -r tq
-                        echo -en "  ${BOLD}Expires (YYYY-MM-DD or empty):${NC} "; local te; read -r te
+                        echo -en "  ${BOLD}Expires (days, e.g. 30, or a date YYYY-MM-DD, or empty):${NC} "; local te; read -r te
                         echo -en "  ${BOLD}Notes (optional):${NC} "; local tno; read -r tno
                         template_save "$tn" "${tc2:-0}" "${ti:-0}" "${tq:-0}" "${te:-0}" "$tno" || true
                         ;;
