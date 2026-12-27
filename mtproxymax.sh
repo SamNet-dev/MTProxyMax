@@ -8789,42 +8789,46 @@ run_evacuate() {
     check_root
     echo -e "\n  ── 🚑 ${BOLD}1-Click Emergency Server Migration & Data Sanitization${NC} ──\n"
     local target_ip="${1:-}" target_user="${2:-root}"
-    local conf_files=()
-    for f in secrets.conf pools.conf calendar.conf webhooks.conf geofence.conf decoy.conf failover.conf eco_mode.conf settings.conf upstreams.conf; do
-        [ -f "${INSTALL_DIR}/$f" ] && conf_files+=("$f")
-    done
-    if [ -z "$target_ip" ]; then
-        echo -e "  ${BOLD}Emergency Evacuation Bundle Generator${NC}"
-        log_info "Creating portable backup archive of all secrets, pools, and configs..."
-        mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null && chmod 700 "${INSTALL_DIR}/evacuation" 2>/dev/null || true
-        local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
-        if [ ${#conf_files[@]} -gt 0 ]; then
-            (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) || true
-            chmod 600 "$evac_file" 2>/dev/null || true
-        fi
-        echo ""
-        log_success "Evacuation archive generated: ${CYAN}${evac_file}${NC}"
-        echo -e "  ${DIM}To import on new VPS, transfer via SSH/SCP and extract into /opt/mtproxymax${NC}\n"
-        echo -e "  ${BOLD}Usage for direct SCP transfer:${NC} mtproxymax evacuate <target_vps_ip> [user]${NC}\n"
-    else
+    [ "$target_ip" != bundle ] || target_ip=""
+    if [ -n "$target_ip" ]; then
         [[ "$target_ip" =~ ^[a-zA-Z0-9._-]+$ ]] && [[ "$target_ip" != -* ]] || { log_error "Invalid target host"; return 1; }
         [[ "$target_user" =~ ^[a-zA-Z0-9._-]+$ ]] && [[ "$target_user" != -* ]] || { log_error "Invalid target user"; return 1; }
-        log_info "Initiating direct emergency SSH transfer to ${target_user}@${target_ip}..."
-        if command -v scp >/dev/null 2>&1; then
-            mkdir -p "${INSTALL_DIR}/evacuation" 2>/dev/null && chmod 700 "${INSTALL_DIR}/evacuation" 2>/dev/null || true
-            local evac_file="${INSTALL_DIR}/evacuation/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz"
-            if [ ${#conf_files[@]} -eq 0 ]; then
-                log_error "No configuration files found to evacuate."
-                return 1
-            fi
-            (umask 077 && tar -czf "$evac_file" -C "$INSTALL_DIR" "${conf_files[@]}" 2>/dev/null) && chmod 600 "$evac_file" 2>/dev/null || { log_error "Failed to create evacuation archive."; return 1; }
-            scp -o StrictHostKeyChecking=accept-new "$evac_file" "${target_user}@${target_ip}:/tmp/" || { log_error "SCP transfer failed."; return 1; }
-            log_success "Evacuation archive successfully transferred to ${target_ip}:/tmp/!"
-        else
-            log_error "SCP command not found. Please transfer ${INSTALL_DIR}/evacuation/ archive manually."
-            return 1
-        fi
+        command -v scp >/dev/null 2>&1 || { log_error "SCP command not found. Run 'mtproxymax evacuate' without a target and copy the archive yourself."; return 1; }
     fi
+    command -v openssl >/dev/null 2>&1 || { log_error "openssl is required, because the archive is encrypted"; return 1; }
+
+    # The same content as "migrate export", the same encryption as "backup --encrypt"
+    log_info "Creating an encrypted archive of all users, settings and statistics..."
+    local evac_dir="${INSTALL_DIR}/evacuation" evac_file plain password
+    mkdir -p "$evac_dir" && chmod 700 "$evac_dir" || return 1
+    evac_file="${evac_dir}/mtproxymax_evac_$(date +%Y%m%d_%H%M%S).tar.gz.enc"
+    password=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [ ${#password} -eq 32 ] || { log_error "Could not generate a password"; return 1; }
+    plain=$(_mktemp "$evac_dir") || return 1
+    if ! migrate_export "$plain" >/dev/null || ! (umask 077; MTPMXPW="$password" openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -in "$plain" -out "$evac_file" -pass env:MTPMXPW 2>/dev/null); then
+        rm -f "${plain:?}" "${evac_file:?}"
+        log_error "Failed to create evacuation archive."
+        return 1
+    fi
+    rm -f "${plain:?}"
+    log_success "Encrypted evacuation archive generated: ${CYAN}${evac_file}${NC}"
+
+    local remote="/tmp/${evac_file##*/}"
+    if [ -n "$target_ip" ]; then
+        log_info "Copying it to ${target_user}@${target_ip}..."
+        scp -o StrictHostKeyChecking=accept-new "$evac_file" "${target_user}@${target_ip}:/tmp/" || {
+            log_error "SCP transfer failed. The archive is still on this server."
+            echo -e "  ${BOLD}Password:${NC} ${password}\n"
+            return 1
+        }
+        log_success "Evacuation archive successfully transferred to ${target_ip}:${remote}"
+    else
+        echo -e "  ${DIM}Copy it to /tmp on the new server, or let this do it: mtproxymax evacuate <target_vps_ip> [user]${NC}"
+    fi
+    echo -e "\n  ${BOLD}Password (shown only now):${NC} ${password}\n"
+    echo -e "  ${BOLD}Nothing is changed on the new server yet. Finish the move there:${NC}"
+    echo -e "    1. Install MTProxyMax"
+    echo -e "    2. mtproxymax backup restore-encrypted ${remote}\n"
 }
 
 # ── Operations, Briefings & Onboarding Suite ───────────────────────────────────
@@ -21348,7 +21352,7 @@ show_cli_help() {
     echo -e "    ${GREEN}failover${NC} [on|off|status] Automatic upstream failover & DNS health checks"
     echo -e "    ${GREEN}eco-mode${NC} [on|off|status] CPU & RAM throttling for 256MB micro-server conservation"
     echo -e "    ${GREEN}chaos-test${NC} [drop|latency]  Sandboxed stress benchmarker & high load resilience testing"
-    echo -e "    ${GREEN}evacuate${NC} [ip] [user]      1-click emergency server migration & data sanitization"
+    echo -e "    ${GREEN}evacuate${NC} [ip] [user]      Encrypted archive of everything, copied to a new server"
     echo ""
     echo -e "  ${BOLD}Operations, Briefings & Onboarding Suite:${NC}"
     echo -e "    ${GREEN}backup send-tg${NC} [file]     Push server backup archive directly to Telegram bot chat"
