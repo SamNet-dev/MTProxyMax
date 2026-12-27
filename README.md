@@ -954,6 +954,7 @@ Loading a profile, restoring a snapshot or a backup, and importing a migration w
 - A safety backup of the current state is made first. If that fails, nothing is changed; add `--force` to go on without one.
 - Files that did not exist when the save was made are removed. Vouchers, admins and archived users are never deleted this way.
 - Saves from older versions do not know which files were missing, so newer files stay as they are.
+- Only known data files are taken from a backup or migration archive. The program itself and unknown files are left out, and an archive with links is refused.
 - `migrate import` keeps the replication role of this server.
 - Afterwards the proxy restarts by itself, except after `mtproxymax restore`: run `mtproxymax restart` then.
 

@@ -998,12 +998,14 @@ _replace_files_checked() {
 }
 
 # Finish what a killed _replace_files_checked left in folder $1. Call it with the lock of
-# these files, before you read them.
+# these files, before you read them. Only its own temporary files are moved, and only to a
+# name in the same folder, whatever the list says.
 _finish_replacing() {
     local _t _f
     [ -e "$1/.replace_files" ] || return 0
     while IFS='|' read -r _t _f; do
-        [ -z "$_f" ] || [ ! -f "$1/$_t" ] || mv -f "$1/$_t" "$1/$_f" || true
+        [[ "$_t" =~ ^\.mtproxymax\.[A-Za-z0-9]+$ ]] && [[ "$_f" =~ ^\.?[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || continue
+        [ ! -f "$1/$_t" ] || [ -d "$1/$_f" ] || mv -f "$1/$_t" "$1/$_f" || true
     done < "$1/.replace_files"
     rm -f "$1/.replace_files"
 }
@@ -3525,6 +3527,13 @@ _move_user_data() {
     return "$_rc"
 }
 
+# Save the users and what belongs to them (list $1) as one step, for _uninterrupted: cut
+# off between the two, the data stays under the old name.
+_save_and_move_users() {
+    save_secrets || return 1
+    _move_user_data "$1" || true
+}
+
 # ── Engine quota mode ──
 # The engine counts from 0 each time it starts and knows nothing about a traffic reset or
 # free hours. So it does not get the quota itself, but what the user has left plus what
@@ -3790,8 +3799,7 @@ secret_remove() {
     SECRETS_NOTES=("${new_notes[@]}")
     SECRETS_AD_TAGS=("${new_adtags[@]}")
 
-    save_secrets || return 1
-    _move_user_data "${label}|" || true
+    _uninterrupted --no-lock _save_and_move_users "${label}|" || return 1
 
     if [ "$no_restart" != "true" ]; then
         reload_proxy_config || return 1
@@ -3830,8 +3838,7 @@ _remove_secrets() {
     SECRETS_ENABLED=("${_c[@]}") SECRETS_MAX_CONNS=("${_d[@]}") SECRETS_MAX_IPS=("${_e[@]}")
     SECRETS_QUOTA=("${_f[@]}") SECRETS_EXPIRES=("${_g[@]}") SECRETS_NOTES=("${_h[@]}")
     SECRETS_AD_TAGS=("${_j[@]}")
-    save_secrets || { _REMOVED=(); return 1; }
-    _move_user_data "$_names" || true
+    _uninterrupted --no-lock _save_and_move_users "$_names" || { _REMOVED=(); return 1; }
     for _l in "${_REMOVED[@]}"; do
         log_success "Secret '${_l}' removed"
         audit_log "secret remove ${_l}"
@@ -4597,8 +4604,7 @@ secret_rename() {
     _RENAMED_FROM["$new_label"]="$old_label"
     # Usage, reset day, tags and pool membership move with the user
     flush_traffic_to_disk 2>/dev/null || true
-    save_secrets || return 1
-    _move_user_data "${old_label}|${new_label}" || true
+    _uninterrupted --no-lock _save_and_move_users "${old_label}|${new_label}" || return 1
     audit_log "secret rename ${old_label} → ${new_label}"
     reload_proxy_config || return 1
     log_success "Secret renamed: '${old_label}' → '${new_label}'"
@@ -5760,12 +5766,15 @@ secret_rename_prefix() {
     done
     if [ "$count" -gt 0 ]; then
         flush_traffic_to_disk 2>/dev/null || true
-        save_secrets || return 1
-        # Without those that somebody else removed in the meantime
-        _moves=$(printf '%s\n' "${SECRETS_LABELS[@]}" "" "${_moves%$'\n'}" | awk -F'|' '
-            !body { if ($0 == "") body = 1; else have[$0] = 1; next } $2 in have')
+        _save_prefix_renames() {
+            save_secrets || return 1
+            # Without those that somebody else removed in the meantime
+            _moves=$(printf '%s\n' "${SECRETS_LABELS[@]}" "" "${_moves%$'\n'}" | awk -F'|' '
+                !body { if ($0 == "") body = 1; else have[$0] = 1; next } $2 in have')
+            _move_user_data "$_moves" || true
+        }
+        _uninterrupted --no-lock _save_prefix_renames || return 1
         count=$(printf '%s' "$_moves" | grep -c . || true)
-        _move_user_data "$_moves" || true
         audit_log "secret rename-prefix ${old_p} → ${new_p} (${count} secrets)"
         reload_proxy_config || return 1
         log_success "Renamed ${count} secret(s) with prefix '${old_p}'"
@@ -6110,7 +6119,10 @@ _valid_ip_or_cidr() {
 
 # One spelling for each address or network: no leading zeros, host bits cleared, /32 and
 # /128 left out, IPv6 in eight groups. Returns 1 for something that is no address.
-_canonical_cidr() {
+_canonical_cidr() { _to_canonical_cidr "$1" && printf '%s\n' "$_CIDR"; }
+
+# The same in _CIDR, without a new process for each address of a long list
+_to_canonical_cidr() {
     local _addr="${1%%/*}" _len="" _n _i _out="" _head _tail _fill
     local -a _g=() _t=()
     case "$1" in */*) _len=$((10#${1#*/})) ;; esac
@@ -6121,7 +6133,7 @@ _canonical_cidr() {
         _n=$(( _n & (0xFFFFFFFF << (32 - _len)) & 0xFFFFFFFF ))
         _out="$((_n >> 24)).$((_n >> 16 & 255)).$((_n >> 8 & 255)).$((_n & 255))"
         [ "$_len" -eq 32 ] || _out+="/${_len}"
-        printf '%s\n' "$_out"
+        _CIDR="$_out"
         return 0
     fi
     _len="${_len:-128}"
@@ -6142,7 +6154,7 @@ _canonical_cidr() {
         _out+="${_out:+:}${_n}"
     done
     [ "$_len" -eq 128 ] || _out+="/${_len}"
-    printf '%s\n' "$_out"
+    _CIDR="$_out"
 }
 
 # Print the lines of the banlist that mean the same address as canonical $1
@@ -6150,7 +6162,7 @@ _banlist_matches() {
     local _line
     [ -f "$BANLIST_FILE" ] || return 0
     while read -r _line || [ -n "$_line" ]; do
-        _valid_ip_or_cidr "$_line" && [ "$(_canonical_cidr "$_line")" = "$1" ] && printf '%s\n' "$_line"
+        _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" && [ "$_CIDR" = "$1" ] && printf '%s\n' "$_line"
     done < "$BANLIST_FILE"
     return 0
 }
@@ -6242,38 +6254,43 @@ bans_list() {
     echo ""
 }
 
-# Delete our ban rules whose address is not in the list any more: a rule that somebody saved
-# with iptables-persistent comes back at every boot, also when the ban is over.
-_bans_drop_unlisted() {
-    local _cmd _rule _known=" "
+# Make the ban rules match the file (called on startup / after reboot). A rule that is not in
+# the file goes: somebody saved it with iptables-persistent, so it comes back at every boot.
+# The rules are read once and changed in one step, because iptables needs longer for each
+# call the more rules there are.
+bans_reapply() {
+    local _line _cmd _rules _add _saved _batch
+    local -A _todo=() _have=()
     if [ -f "$BANLIST_FILE" ]; then
-        while read -r _rule || [ -n "$_rule" ]; do
-            _valid_ip_or_cidr "$_rule" && _known+="$(_canonical_cidr "$_rule") " || true
+        while read -r _line || [ -n "$_line" ]; do
+            _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" && _todo["$_CIDR"]=1 || true
         done < "$BANLIST_FILE"
     fi
     for _cmd in iptables ip6tables; do
-        command -v "${_cmd}-save" >/dev/null 2>&1 || continue
-        while read -r _rule; do
-            _valid_ip_or_cidr "$_rule" && [[ "$_known" != *" $(_canonical_cidr "$_rule") "* ]] || continue
-            $_cmd -D INPUT -s "$_rule" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || true
-        done < <("${_cmd}-save" 2>/dev/null | awk '/^-A INPUT -s / && / --comment "?mtproxymax-ban"? / { print $4 }')
+        command -v "$_cmd" >/dev/null 2>&1 || continue
+        _rules="" _have=() _batch=false
+        if _saved=$("${_cmd}-save" 2>/dev/null); then
+            _batch=true
+            while read -r _line; do
+                _valid_ip_or_cidr "$_line" && _to_canonical_cidr "$_line" || continue
+                if [ -n "${_todo["$_CIDR"]:-}" ]; then _have["$_CIDR"]=1
+                else _rules+="-D INPUT -s ${_line} -m comment --comment mtproxymax-ban -j DROP"$'\n'; fi
+            done < <(printf '%s\n' "$_saved" | awk '/^-A INPUT -s / && / --comment "?mtproxymax-ban"? / { print $4 }')
+        fi
+        for _add in "${!_todo[@]}"; do
+            if [ "$_cmd" = iptables ]; then [[ "$_add" != *:* ]] || continue; else [[ "$_add" == *:* ]] || continue; fi
+            [ -n "${_have["$_add"]:-}" ] || _rules+="-I INPUT -s ${_add} -m comment --comment mtproxymax-ban -j DROP"$'\n'
+        done
+        [ -n "$_rules" ] || continue
+        if [ "$_batch" = true ] && command -v "${_cmd}-restore" >/dev/null 2>&1 &&
+           printf '*filter\n%sCOMMIT\n' "$_rules" | "${_cmd}-restore" --noflush 2>/dev/null; then continue; fi
+        # One by one: another program changed the rules meanwhile, or refuses one of them
+        while read -r _line; do
+            [ -n "$_line" ] || continue
+            # shellcheck disable=SC2086
+            [[ "$_line" == -I* ]] && $_cmd ${_line/#-I/-C} 2>/dev/null || $_cmd $_line 2>/dev/null || true
+        done <<< "$_rules"
     done
-}
-
-# Make the ban rules match the file (called on startup / after reboot)
-bans_reapply() {
-    local ip cmd
-    _bans_drop_unlisted
-    [ -f "$BANLIST_FILE" ] || return 0
-    while read -r ip; do
-        [ -z "$ip" ] && continue
-        _valid_ip_or_cidr "$ip" || continue
-        cmd=iptables
-        [[ "$ip" =~ : ]] && cmd=ip6tables
-        command -v "$cmd" >/dev/null 2>&1 || continue
-        $cmd -C INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || \
-        $cmd -I INPUT -s "$ip" -j DROP -m comment --comment "mtproxymax-ban" 2>/dev/null || true
-    done < "$BANLIST_FILE"
 }
 
 # ── Per-user activity log ──
@@ -6358,6 +6375,35 @@ _install_state_files() {
     _release_file_lock "$_lock"
     [ "$_rc" -eq 0 ] || log_error "Some files could not be replaced${_SAFETY_BACKUP:+. The earlier state is in ${_SAFETY_BACKUP}}"
     return "$_rc"
+}
+
+# Leave only our own data files in folder $1, an unpacked archive. It can come from somebody
+# else, so the program itself, unknown names and temporary files are never taken over.
+# Returns 1, with a message, when there are links or devices in it.
+_keep_archive_data() {
+    local _dir="$1" _e _n _left="" _files=" connection.log MANAGED_FILES MIGRATE_VERSION backup_meta.txt "
+    local _dirs=" profiles web_state ${STATS_DIR##*/} ${FLEET_DATA_DIR##*/} ${SSL_DIR##*/} "
+    if [ -n "$(find "$_dir" ! -type f ! -type d 2>/dev/null)" ] ||
+       [ -n "$(find "$_dir" -type f -links +1 2>/dev/null)" ]; then
+        log_error "Links and devices are not permitted in archives. Nothing was changed."
+        return 1
+    fi
+    for _e in "${MIGRATION_FILES[@]}"; do _files+="${_e##*/} "; done
+    for _e in "$_dir"/* "$_dir"/.[!.]* "$_dir"/..?*; do
+        [ -e "$_e" ] || continue
+        _n="${_e##*/}"
+        if [[ "$_n" != *[[:space:]]* ]]; then
+            [ ! -f "$_e" ] || [[ "$_files" != *" $_n "* ]] || continue
+            [ ! -d "$_e" ] || [[ "$_dirs" != *" $_n "* ]] || continue
+        fi
+        printf -v _n '%q' "$_n"
+        _left+=" ${_n}"
+        rm -rf -- "$_e" || return 1
+    done
+    # A save made while the counters were being replaced: finish that here
+    _finish_replacing "${_dir}/${STATS_DIR##*/}"
+    find "$_dir" -type f \( -name '.mtproxymax.*' -o -name '.replace_files*' \) -exec rm -f {} + || return 1
+    [ -z "$_left" ] || log_warn "Not part of a save, so not taken over from the archive:${_left}"
 }
 
 # Users, settings and WEB files, unchecked, as archive $1
@@ -6795,7 +6841,7 @@ _restore_archived_web() (
     trap 'rm -rf -- "$tmp"' EXIT
     mkdir "$tmp/archive" || return 1
     secret_name=$(basename "$SECRETS_FILE")
-    _extract_verified_web_archive "$file" "$tmp/archive" "$secret_name" || return 1
+    _extract_verified_web_archive "$file" "$tmp/archive" "$secret_name" && _keep_archive_data "$tmp/archive" || return 1
     staged_secrets="$tmp/archive/$secret_name"
     if [ ! -f "$staged_secrets" ]; then
         staged_secrets="$tmp/empty-secrets"
@@ -6845,11 +6891,7 @@ migrate_import() {
     chmod 700 "$tmp"
     _TEMP_FILES+=("$tmp")
     tar -xzf "$file" -C "$tmp" 2>/dev/null || { log_error "Invalid tarball"; rm -rf "$tmp"; return 1; }
-    if find "$tmp" -type l 2>/dev/null | grep -c . >/dev/null; then
-        log_error "Symlinks are not permitted in migration archives"
-        rm -rf "$tmp"
-        return 1
-    fi
+    _keep_archive_data "$tmp" || { rm -rf "$tmp"; return 1; }
 
     # Backup current state before overwriting
     if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")" ||
@@ -8161,6 +8203,8 @@ apply_firewall_rules() {
     (
         # Without the lock the rules still have to be applied
         [ "$_FIREWALL_LOCK_HELD" = true ] || _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30 || true
+        # Uninstalled while this command was running
+        [ -d "$INSTALL_DIR" ] || exit 0
         load_settings || true
         "${1:-_apply_firewall_rules_locked}"
     )
@@ -11534,10 +11578,13 @@ _tuning_sync() {
     done
     [ ${#_want[@]} -gt 0 ] || [ ${#_used[@]} -gt 0 ] || [ ${#_was[@]} -gt 0 ] || return 0
 
-    # The notes first: a crash after this must not lose the old values
-    mkdir -p "$_TUNING_DIR" "$_HOST_STATE_DIR" || return 1
-    for _k in "${!_was[@]}"; do _notes+="${_k}=${_was[$_k]}"$'\n'; done
-    _replace_file_checked "$_orig" "$_notes" || { log_error "Could not write ${_orig}"; return 1; }
+    # The notes first: a crash after this must not lose the old values. With "none" there is
+    # nothing new to note, and an uninstall has to work on a full disk.
+    if [ "${1:-}" != none ]; then
+        mkdir -p "$_TUNING_DIR" "$_HOST_STATE_DIR" || return 1
+        for _k in "${!_was[@]}"; do _notes+="${_k}=${_was[$_k]}"$'\n'; done
+        _replace_file_checked "$_orig" "$_notes" || { log_error "Could not write ${_orig}"; return 1; }
+    fi
     for _f in "${_TUNING_FEATURES[@]}"; do
         _file="${_TUNING_DIR:?}/99-mtproxymax-${_f:?}.conf"
         if [ -z "${_texts[$_f]:-}" ]; then
@@ -11564,7 +11611,7 @@ _tuning_sync() {
         [ -n "$_v" ] || _v=$(_tuning_default "$_k") || continue
         [ "$(_sysctl_value "$_k")" = "$_v" ] || sysctl -w "${_k}=${_v}" >/dev/null 2>&1 || true
     done
-    _replace_file_checked "$_orig" "$_notes" || true
+    if [ -n "$_notes" ] || [ "${1:-}" != none ]; then _replace_file_checked "$_orig" "$_notes" || true; else rm -f "$_orig"; fi
 }
 
 # Run function $1 with its arguments while no other command changes the kernel tuning, with
@@ -11606,7 +11653,7 @@ _tuning_switch_locked() {
 
 # After a boot, or after settings came from another server
 _tuning_reapply() {
-    [ "$(id -u)" -eq 0 ] || return 0
+    [ "$(id -u)" -eq 0 ] && [ -d "$INSTALL_DIR" ] || return 0
     _with_tuning_lock _tuning_sync || true
     if [ "${CPU_TUNE_ENABLED:-false}" = "true" ]; then
         if [ -f "${_HOST_STATE_DIR}/cpu-tune.sh" ]; then
@@ -13766,12 +13813,14 @@ apply_host_state() {
 # Run "$@" to its end, also when Ctrl-C is pressed or the SSH connection drops meanwhile.
 # For the steps between "the engine is stopped" and "everything serves again": cut off in
 # the middle, they leave the proxy or its extra ports down. Never put a question or a
-# download in here. While it runs, the regular check leaves the instances alone.
+# download in here. While it runs, the regular check leaves the instances alone. With
+# --no-lock, for steps that do not stop the proxy, others can start and stop it meanwhile.
 _uninterrupted() {
-    local _traps _rc=0 _own_docker=false _lock=""
+    local _traps _rc=0 _own_docker=false _lock="" _with_lock=true
+    if [ "$1" = --no-lock ]; then _with_lock=false; shift; fi
     if [ "${_IN_UNINTERRUPTED:-false}" = true ]; then "$@"; return; fi
     local _IN_UNINTERRUPTED=true
-    if _take_file_lock "${INSTALL_DIR}/.start.lock" 0; then _lock="$_LOCK_FD"; fi
+    if [ "$_with_lock" = true ] && _take_file_lock "${INSTALL_DIR}/.start.lock" 0; then _lock="$_LOCK_FD"; fi
     _traps=$(trap -p HUP INT PIPE)
     trap '' HUP INT PIPE
     # Other programs keep ignoring the signals, but the docker client listens to Ctrl-C
@@ -13874,14 +13923,29 @@ _remove_unlisted_instances() {
     done
 }
 
-# For the regular check: an extra port is down while the proxy itself serves, for example
-# because a restart was killed half way. Then put everything back (also the speed limits).
+# For the regular check: repair what a command left that was killed half way. A restart: the
+# proxy is down although nobody stopped it, or an extra port is down while the proxy itself
+# serves. Then put everything back (also the speed limits). An "instance add": its container
+# is in no list.
 _repair_instances() {
-    local _i _lock _down=false
-    [ -s "$INSTANCES_FILE" ] && [ "$(proxy_state)" = running ] || return 0
+    local _i _lock _down=false _start="${INSTALL_DIR}/.start.lock"
     # Taken: somebody starts, stops or removes instances right now
-    _take_file_lock "${INSTALL_DIR}/.start.lock" 0 || return 0
+    _take_file_lock "$_start" 0 || return 0
     _lock="$_LOCK_FD"
+    _remove_unlisted_instances || true
+    if [ -s "$_start" ]; then
+        # Once: when it does not start, that has another reason
+        : > "$_start"
+        if [ "$(proxy_state)" = stopped ] && ! _stopped_on_purpose; then
+            _release_file_lock "$_lock"
+            start_proxy_container
+            return
+        fi
+    fi
+    if [ ! -s "$INSTANCES_FILE" ] || [ "$(proxy_state)" != running ]; then
+        _release_file_lock "$_lock"
+        return 0
+    fi
     load_instances
     for _i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_ENABLED[$_i]}" = true ] && [ "${INSTANCE_PORTS[$_i]}" != "${PROXY_PORT:-443}" ] &&
@@ -13962,10 +14026,38 @@ _launch_instance_container() {
     return 1
 }
 
-start_proxy_container() {
-    # A restart by somebody else takes the engine away for a moment. Wait until it is over,
-    # or both would start the proxy.
+# A restart by somebody else takes the engine away for a moment. Wait until it is over.
+_wait_for_other_restart() {
+    # This command holds the lock itself
+    [ "${_IN_UNINTERRUPTED:-false}" != true ] || return 0
     if _take_file_lock "${INSTALL_DIR}/.start.lock" 60; then _release_file_lock "$_LOCK_FD"; fi
+}
+
+# A power cut or a kill can stop a change after the setting is saved and before the engine
+# has it. Write the config again. When the engine then does not serve the port, restart it;
+# another difference can wait. Returns the result of the restart.
+_finish_cut_change() {
+    local _before _state
+    # shellcheck disable=SC2046
+    _before=$(echo $(_primary_ports)) _state=$(proxy_state)
+    generate_telemt_config || return 0
+    # shellcheck disable=SC2046
+    if [ "$(echo $(_primary_ports))" != "$_before" ] || { [ "$_state" = starting ] && _engine_restart_pending; }; then
+        log_info "The running engine does not have the saved settings yet; restarting the proxy"
+        restart_proxy_container
+        return
+    fi
+    ! _engine_restart_pending ||
+        log_warn "Some engine settings wait for a restart. When it suits your users: mtproxymax restart"
+}
+
+start_proxy_container() {
+    # Or both would start the proxy
+    _wait_for_other_restart
+    if [ ! -d "$INSTALL_DIR" ]; then
+        log_error "MTProxyMax is not installed"
+        return 1
+    fi
 
     # Clear intentional-stop flag
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null
@@ -13975,7 +14067,8 @@ start_proxy_container() {
             # After a power cut Docker starts the engine itself, but nothing else
             log_info "Proxy is already running"
             apply_host_state
-            return 0
+            _finish_cut_change
+            return
             ;;
     esac
 
@@ -13983,12 +14076,28 @@ start_proxy_container() {
     run_proxy_container
 }
 
+# Docker cannot make a container on a full disk. Returns 1, with a message, when there is too
+# little space, so that nobody stops the engine that runs.
+_docker_has_space() {
+    local _dir _free
+    for _dir in "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" /var/lib/containerd; do
+        [ -n "$_dir" ] && [ -d "$_dir" ] || continue
+        # Docker runs as root and can also use the space that is reserved for root, but not the
+        # 16 MB that ext4 keeps for itself. Both are in size minus used.
+        _free=$(df -Pk "$_dir" 2>/dev/null | awk 'NR == 2 && $4 < 5120 && $2 - $3 < 5120 + 16384 { print $4 }') || continue
+        [[ "$_free" =~ ^[0-9]+$ ]] || continue
+        log_error "The disk is full (${_dir} has ${_free} KB left), and Docker needs about 5 MB for the new container"
+        return 1
+    done
+}
+
 # Returns 0 when the proxy serves again, 1 when the new engine does not stay up, 2 when it
 # is still starting after 25 seconds, 3 when nothing was stopped because it could not work
 restart_proxy_container() {
     # The old engine keeps serving until everything that can fail has worked
     if ! _prepare_proxy_start "$@" || ! _drop_shadowed_instance ||
-       { [ "$(_primary_ports)" = "$PROXY_PORT" ] && ! _check_proxy_port "$PROXY_PORT"; }; then
+       { [ "$(_primary_ports)" = "$PROXY_PORT" ] && ! _check_proxy_port "$PROXY_PORT"; } ||
+       { is_proxy_running && ! _docker_has_space; }; then
         log_error "The proxy was not restarted"
         return 3
     fi
@@ -13996,10 +14105,16 @@ restart_proxy_container() {
 }
 
 _restart_prepared() {
+    local _rc=0
     # An earlier stop left a note for the bot not to start the proxy again
     rm -f /tmp/.mtproxymax_stopped 2>/dev/null || true
+    # Text in the lock file: a restart is going on. When it is killed, the regular check
+    # finds the text without the lock and starts the proxy.
+    { echo restart > "${INSTALL_DIR}/.start.lock"; } 2>/dev/null || true
     _stop_proxy restart 2>/dev/null || true
-    run_proxy_container --prepared
+    run_proxy_container --prepared || _rc=$?
+    { : > "${INSTALL_DIR}/.start.lock"; } 2>/dev/null || true
+    return "$_rc"
 }
 
 # Does the engine container actually see the config file we just wrote?
@@ -14153,6 +14268,8 @@ apply_engine_settings() {
         for _k in "${_changed[@]}"; do printf -v "$_k" '%s' "${_ES_OLD[$_k]-}"; done
         return 1
     fi
+    # Another command can have stopped it for a restart, with the config from before
+    is_proxy_running || _wait_for_other_restart
     if ! is_proxy_running; then
         log_success "$_done"
         log_info "The proxy is not running; this applies when it starts"
@@ -15304,7 +15421,7 @@ _larger_limit() {
 
 _RENEWED=""
 _renew_account() {
-    local label="$1" conns="$2" ips="$3" quota="$4" days="$5"
+    local label="$1" conns="$2" ips="$3" quota="$4" days="$5" code="$6" text
     local idx cur used left=0 expires now hit
     idx=$(_get_secret_idx "$label")
     [ "$idx" != "-1" ] || { log_error "Secret '${label}' not found"; return 1; }
@@ -15340,8 +15457,14 @@ _renew_account() {
         expires=$(_utc_from_epoch "$((expires + days * 86400))" '+%Y-%m-%dT%H:%M:%SZ') && _valid_expiry "$expires" || {
             log_error "Could not calculate the new expiry date"; return 1; }
     fi
+    [ "$quota" = 0 ] || quota=$((quota + left))
+    # Otherwise the account would look the same before and after
+    [ "$quota" = 0 ] || [ "$quota" != "$cur" ] || [ "$expires" != "${SECRETS_EXPIRES[$idx]:-0}" ] || quota=$((quota + 1))
+    # What the account will have, for _finish_voucher_use. The second quota is the one below.
+    text=$(cat "$VOUCHERS_FILE") &&
+        _replace_file_checked "$VOUCHERS_FILE" "${text}"$'\n'"#pending|${code}|${label}|${expires}|${quota}|$((quota ? quota + used : 0))"$'\n' || {
+            log_error "Could not write ${VOUCHERS_FILE}"; return 1; }
     if [ "$quota" != 0 ]; then
-        quota=$((quota + left))
         # Without live counters the usage cannot be reset now: raise the quota instead
         _reset_users_traffic "$label" >/dev/null 2>&1 || quota=$((quota + used))
     fi
@@ -15350,6 +15473,37 @@ _renew_account() {
     if [ "$quota" = 0 ]; then _RENEWED="unlimited data"; else _RENEWED="$(format_bytes "$quota") of data"; fi
     if [ "$expires" = 0 ]; then _RENEWED+=", no expiry"; else _RENEWED+=", valid until ${expires%%T*}"; fi
 }
+
+# A voucher was being added to an account when the command was killed. The line
+#   #pending|code|label|expiry|quota|other possible quota
+# says what the account has once the voucher is in it. Has it that, then mark the code as
+# used; if not, the code stays valid. The caller holds the voucher lock. Returns 1 when the
+# file was not saved.
+_finish_voucher_use() {
+    local _line _code _l _exp _q1 _q2 _i _q _text _used=""
+    _line=$(_get_row "$VOUCHERS_FILE" "#pending")
+    [ -n "$_line" ] || return 0
+    IFS='|' read -r _ _code _l _exp _q1 _q2 <<< "$_line"
+    load_secrets
+    _i=$(_get_secret_idx "$_l")
+    if [ "$_i" != "-1" ]; then
+        _q="${SECRETS_QUOTA[$_i]:-0}"
+        if [ "${SECRETS_EXPIRES[$_i]:-0}" = "$_exp" ] && { [ "$_q" = "$_q1" ] || [ "$_q" = "$_q2" ]; }; then _used="$_l"; fi
+    fi
+    _text=$(awk -F'|' -v c="$_code" -v u="$_used" -v t="$(date -u '+%Y-%m-%d %H:%M:%S UTC')" '
+        BEGIN { OFS = "|" }
+        $1 == "#pending" { next }
+        u != "" && ($1 "") == (c "") && $7 == "ACTIVE" { $7 = "REDEEMED"; $9 = u; $10 = t }
+        { print }' "$VOUCHERS_FILE") && _replace_file_checked "$VOUCHERS_FILE" "$_text"$'\n' || return 1
+    [ -z "$_used" ] || audit_log "voucher: marked as used: ${_code}" || true
+}
+
+# For the regular check
+_finish_voucher_use_if_cut() (
+    grep -c '^#pending|' "$VOUCHERS_FILE" >/dev/null 2>&1 && [ "${REPLICATION_ROLE:-}" != slave ] || return 0
+    # Taken: it is not cut, but going on right now
+    exec 8>"${VOUCHERS_FILE}.lock" && _lock_fd 8 1 && _finish_voucher_use
+)
 
 # Up to v1.5-LTS a used code could stay ACTIVE, for example with a speed limit set. The
 # account made from it proves the use: its note is "Voucher <code>", or it has the code as
@@ -15360,6 +15514,7 @@ _repair_used_vouchers() {
     local -a _v
     local -A _active=() _owner=() _used=()
     [ -s "$VOUCHERS_FILE" ] || return 0
+    _finish_voucher_use || return 1
     while IFS='|' read -r _code _ _ _ _ _ _rest _created _ || [ -n "$_code" ]; do
         [ -n "$_code" ] && [ "$_rest" = ACTIVE ] && [[ "$_created" =~ ^[0-9]{4}(-[0-9]{2}){2}\ [0-9:]{8}\ UTC$ ]] || continue
         _active["$_code"]="$_created"
@@ -15493,10 +15648,23 @@ voucher_redeem() {
         }
     fi
 
+    # Cut off in the middle, the customer could use the same code again
+    _uninterrupted --no-lock _voucher_use
+}
+
+# The part of voucher_redeem that changes something
+_voucher_use() {
     # Create or update the account first. A failed account operation must leave
     # the voucher ACTIVE so that the customer can retry it.
     if grep -q "^${label}|" "$SECRETS_FILE" 2>/dev/null; then
-        if ! _renew_account "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${days:-0}"; then
+        if ! _renew_account "$label" "${conns:-15}" "${ips:-5}" "${quota:-0}" "${days:-0}" "$target"; then
+            # Off the list again, or used after all when only the reload failed
+            _finish_voucher_use || true
+            if [ "$(_get_row "$VOUCHERS_FILE" "$target" | cut -d'|' -f7)" = REDEEMED ]; then
+                exec 8>&-
+                log_success "Applied voucher '${target}' to existing secret '${label}'"
+                return 0
+            fi
             exec 8>&-
             log_error "Voucher '${target}' was not used and stays valid"
             return 1
@@ -15521,6 +15689,7 @@ voucher_redeem() {
     local vouchers
     if ! vouchers=$(awk -F'|' -v c="$target" -v u="$label" -v t="$now_iso" -v recovery="$recovery" '
         BEGIN { OFS="|"; changed=0 }
+        $1=="#pending" { next }
         $1==c && $7=="ACTIVE" { $7="REDEEMED"; $9=u; $10=t; changed++ }
         $1==c && recovery=="true" && $7=="REDEEMED" && $9==u { $10=t; changed++ }
         { print }
@@ -24814,6 +24983,30 @@ uninstall() {
         fi
     fi
 
+    # A command that is still starting something would put its rules and containers back
+    # later, so wait for it and keep the others out
+    local _file _lock_i="" _lock_s="" _rc=0
+    if [ -d "$INSTALL_DIR" ]; then
+        for _file in "${INSTANCES_FILE}.lock" "${INSTALL_DIR}/.start.lock"; do
+            if ! _take_file_lock "$_file" 1 && [ -e "$_file" ]; then
+                log_info "Waiting for another mtproxymax command to finish..."
+                _take_file_lock "$_file" 120 || {
+                    _release_file_lock "$_lock_i"
+                    log_error "Another command is still working on the proxy. Nothing was removed. Try again."
+                    return 1
+                }
+            fi
+            if [ -z "$_lock_i" ]; then _lock_i="$_LOCK_FD"; else _lock_s="$_LOCK_FD"; fi
+        done
+    fi
+    _uninstall_everything || _rc=$?
+    _release_file_lock "$_lock_i"
+    _release_file_lock "$_lock_s"
+    return "$_rc"
+}
+
+_uninstall_everything() {
+    local _FIREWALL_LOCK_HELD=true _lock_f="" _lock_t=""
     # From here on every step is tried, also when an earlier one finds nothing to remove
     set +eo pipefail
 
@@ -24826,6 +25019,8 @@ uninstall() {
     webui_stop 2>/dev/null || true
 
     log_info "Removing geo-blocking, firewall, and kernel rules..."
+    if _take_file_lock "${INSTALL_DIR}/.firewall.lock" 30; then _lock_f="$_LOCK_FD"; fi
+    if _take_file_lock "${INSTALL_DIR}/.kernel-tuning.lock" 30; then _lock_t="$_LOCK_FD"; fi
     _remove_host_state
 
     log_info "Removing containers..."
@@ -24838,6 +25033,8 @@ uninstall() {
 
     log_info "Removing files..."
     [ -n "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ] && rm -rf "$INSTALL_DIR"
+    _release_file_lock "$_lock_f"
+    _release_file_lock "$_lock_t"
     rm -f "$BIN_FILE" /etc/bash_completion.d/mtproxymax /var/log/mtproxymax*.log /var/log/mtproxymax*.err 2>/dev/null || true
     rm -f "$_UPDATE_BADGE" /tmp/.mtproxymax_stopped /tmp/.mtproxymax_update.lock 2>/dev/null || true
 
@@ -24945,6 +25142,11 @@ _with_instances_lock() {
         return 1
     }
     _in_lock="$_LOCK_FD"
+    if [ ! -d "$INSTALL_DIR" ]; then
+        _release_file_lock "$_in_lock"
+        log_error "MTProxyMax was uninstalled meanwhile"
+        return 1
+    fi
     [ ! -f "$INSTANCES_FILE" ] || load_instances
     if load_settings; then "$@" || _in_rc=$?; else _in_rc=1; fi
     _release_file_lock "$_in_lock"
@@ -24966,6 +25168,8 @@ _instance_add_locked() {
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && { log_error "Instance on port ${port} already exists"; return 1; }
     done
+    # No other command adds one now: a container that is not in the list was left by one that was killed
+    ! docker inspect "mtproxymax-${port}" >/dev/null 2>&1 || _remove_unlisted_instances now || true
     _check_proxy_port "$port" && _check_not_redirected "$port" || return 1
 
     local mport
@@ -24978,6 +25182,12 @@ _instance_add_locked() {
         return 1
     fi
 
+    # Cut off in the middle, this would leave an open port that no list shows
+    _uninterrupted --no-lock _instance_add_start
+}
+
+# The part of _instance_add_locked that starts the engine and saves the instance
+_instance_add_start() {
     # Generate config before committing instance state
     local inst_config="${CONFIG_DIR}/config-${port}.toml" cname="mtproxymax-${port}" _health=0
     _generate_instance_config "$port" "$mport" || { rm -f "$inst_config"; return 1; }
@@ -25023,7 +25233,15 @@ _instance_remove_locked() {
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && idx=$i && break
     done
-    [ "$idx" = "-1" ] && { log_error "No instance on port ${port}"; return 1; }
+    if [ "$idx" = "-1" ]; then
+        # An "instance add" that was killed can have left its container
+        if [[ "$port" =~ ^[0-9]+$ ]] && docker inspect "mtproxymax-${port}" >/dev/null 2>&1; then
+            _remove_unlisted_instances now || true
+            docker inspect "mtproxymax-${port}" >/dev/null 2>&1 || return 0
+        fi
+        log_error "No instance on port ${port}"
+        return 1
+    fi
 
     # Stop and remove container. The lock keeps the regular check from starting it again.
     local cname="mtproxymax-${port}" _lock=""
@@ -25162,14 +25380,15 @@ restore_backup() {
     # Extract safely into staging directory first
     local rtmp; rtmp=$(mktemp -d "${INSTALL_DIR}/.rst-stage.XXXXXX") || return 1
     chmod 700 "$rtmp"
-    if ! tar xzf "$backup_file" -C "$rtmp" --exclude='backup_meta.txt' --exclude='./backup_meta.txt' 2>/dev/null; then
+    # "o": the files belong to root, whoever made the archive
+    if ! tar xzof "$backup_file" -C "$rtmp" --exclude='backup_meta.txt' --exclude='./backup_meta.txt' 2>/dev/null; then
         rm -rf "$rtmp"
         log_error "Failed to extract backup archive"
         return 1
     fi
-    if find "$rtmp" -type l 2>/dev/null | grep -c . >/dev/null; then
+    # tar gives the folder the mode that is in the archive
+    if ! _keep_archive_data "$rtmp" || ! chmod 700 "$rtmp"; then
         rm -rf "$rtmp"
-        log_error "Symlinks are not permitted in backup archives"
         return 1
     fi
 
@@ -26466,6 +26685,7 @@ cli_main() {
             secret_enforce_limits >/dev/null 2>&1 || true
             _publish_users_if_changed >/dev/null 2>&1 || true
             _engine_quota_refresh >/dev/null 2>&1 || true
+            _finish_voucher_use_if_cut >/dev/null 2>&1 || true
             _repair_instances >/dev/null 2>&1 || true
             daily_report_if_due >/dev/null 2>&1 || true
             [ "${TLS_PAD_ENABLED:-false}" = "true" ] || sync_domain_cert_len "false" "true" 2>/dev/null || true

@@ -100,7 +100,7 @@ apply_firewall_rules() { :; }
 _note_stopped_on_purpose() { echo note >> "$LOG"; }
 _run_prepared_container() { echo "run $(seen)" >> "$LOG"; }
 : > "$LOG"; restart_proxy_container >/dev/null 2>&1
-check "a restart is protected from the stop to the end" "docker stop --timeout 10 mtproxymax run 3" "$(tr '\n' ' ' < "$LOG" | sed 's/ $//')"
+check "a restart is protected from the stop to the end" "docker stop --timeout 10 mtproxymax run 3" "$(grep -v '^docker info' "$LOG" | tr '\n' ' ' | sed 's/ $//')"
 : > "$LOG"; stop_proxy_container >/dev/null 2>&1
 check "only a real stop is noted as one" "1 1" "$(logged '^note') $(logged 'update --restart=no mtproxymax$')"
 

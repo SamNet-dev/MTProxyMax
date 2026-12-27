@@ -58,7 +58,7 @@ ip6tables() { _model "$RULES6" "$@"; }
 _save() { echo "*filter"; sed 's/^/-A /' "$1"; echo COMMIT; }
 iptables-save() { _save "$RULES"; }
 ip6tables-save() { _save "$RULES6"; }
-_restore() { local _l; while IFS= read -r _l; do [[ "$_l" != "-D "* ]] || { grep -vxF -- "${_l#-D }" "$1" > "$1.new"; cat "$1.new" > "$1"; }; done; }
+_restore() { local _l; while IFS= read -r _l; do [[ "$_l" != "-I "* ]] || _model "$1" ${_l}; [[ "$_l" != "-D "* ]] || { grep -vxF -- "${_l#-D }" "$1" > "$1.new"; cat "$1.new" > "$1"; }; done; }
 iptables-restore() { _restore "$RULES"; }
 ip6tables-restore() { _restore "$RULES6"; }
 nft() { return 1; }
