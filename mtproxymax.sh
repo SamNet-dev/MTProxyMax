@@ -759,6 +759,8 @@ _valid_expiry() {
     _VALID_VALUE=""
     case "$_v" in "" | 0 | never) _VALID_VALUE=0; return 0 ;; esac
     [[ "$_v" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})(T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|[+-]([0-9]{2}):([0-9]{2})))?$ ]] || return 1
+    _VALID_VALUE="${_VALID_EXPIRIES[$_v]:-}"
+    [ -z "$_VALID_VALUE" ] || return 0
     _y=$((10#${BASH_REMATCH[1]})) _m=$((10#${BASH_REMATCH[2]})) _d=$((10#${BASH_REMATCH[3]}))
     [ "$_y" -ge 1970 ] && [ "$_m" -ge 1 ] && [ "$_m" -le 12 ] && [ "$_d" -ge 1 ] || return 1
     if [ -n "${BASH_REMATCH[4]}" ]; then
@@ -775,9 +777,12 @@ _valid_expiry() {
     *) _last=31 ;;
     esac
     [ "$_d" -le "$_last" ] || return 1
-    [[ "$_v" == *T* ]] || _v="${_v}T23:59:59Z"
     _VALID_VALUE="$_v"
+    [[ "$_v" == *T* ]] || _VALID_VALUE="${_v}T23:59:59Z"
+    _VALID_EXPIRIES["$_v"]="$_VALID_VALUE"
 }
+# Dates checked before: the user list is read and written out several times per command
+declare -A _VALID_EXPIRIES=()
 
 # Validate a domain name or comma-separated domain pool
 validate_domain() {
@@ -963,7 +968,7 @@ _save_settings_locked() {
         printf -v "$_sv" '%s' "$_val"
     done
 
-    cat > "$tmp" << SETTINGS_EOF
+    { cat > "$tmp"; } 2>/dev/null << SETTINGS_EOF
 # MTProxyMax Settings — v${VERSION}
 # Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
 # DO NOT EDIT MANUALLY — use 'mtproxymax' to change settings
@@ -1213,7 +1218,7 @@ _save_secrets_locked() {
     local -a _rows=() _labels=() _mine=() _theirs=() _was=()
 
     if [ "$_replace" = true ]; then
-        _DB_LABELS=(); _DB_ROWS=(); _SECRETS_BASE=()
+        _DB_LABELS=(); _DB_ROWS=(); _DB_TEXT=""; _SECRETS_BASE=()
     else
         _read_secrets_file || { log_error "Cannot read ${SECRETS_FILE}. Nothing was saved."; return 1; }
     fi
@@ -1314,6 +1319,7 @@ _save_secrets_locked() {
     # A user's position in them can differ from before the save.
     _DB_LABELS=("${_labels[@]}")
     _DB_ROWS=("${_rows[@]}")
+    _DB_TEXT="${_text}x"
     _use_secret_rows
 }
 
@@ -1360,16 +1366,14 @@ declare -a SECRETS_NOTES=()
 declare -a SECRETS_AD_TAGS=()
 # Rows as read from the file, and the rows this process started from (by label)
 declare -a _DB_LABELS=() _DB_ROWS=() _ROW=()
+# The file content that _DB_LABELS/_DB_ROWS came from, plus an x
+_DB_TEXT=""
 declare -A _SECRETS_BASE=()
 _WEB_RESTORE_LOCK_HELD=false
 
 # Load secrets database
 load_secrets() {
-    _DB_LABELS=()
-    _DB_ROWS=()
-    if [ -f "$SECRETS_FILE" ]; then
-        _read_secrets_file || log_error "Cannot read ${SECRETS_FILE}"
-    fi
+    _read_secrets_file || log_error "Cannot read ${SECRETS_FILE}"
     _use_secret_rows
     _SECRETS_LOADED=true
 
@@ -1384,13 +1388,20 @@ _read_secrets_file() {
     # database cannot overwrite variables (label, quota, created, etc.) in a
     # caller such as voucher_redeem.
     local label secret created enabled max_conns max_ips quota expires notes ad_tag
-    local _max="9223372036854775807" _n
+    local _max="9223372036854775807" _n _text
     local -A _known=()
 
+    if [ ! -e "$SECRETS_FILE" ]; then
+        _DB_LABELS=(); _DB_ROWS=(); _DB_TEXT=""
+        return 0
+    fi
+    { : < "$SECRETS_FILE"; } 2>/dev/null || { _DB_LABELS=(); _DB_ROWS=(); _DB_TEXT=""; return 1; }
+    # One command reads the file several times; with many users only the first is slow
+    _text=$(cat "$SECRETS_FILE"; echo x)
+    [ "$_text" != "$_DB_TEXT" ] || return 0
     _DB_LABELS=()
     _DB_ROWS=()
-    [ -e "$SECRETS_FILE" ] || return 0
-    { : < "$SECRETS_FILE"; } 2>/dev/null || return 1
+    _DB_TEXT="$_text"
 
     while IFS='|' read -r label secret created enabled max_conns max_ips quota expires notes ad_tag || [ -n "$label" ]; do
         [[ "$label" =~ ^[[:space:]]*# ]] && continue
@@ -1405,8 +1416,8 @@ _read_secrets_file() {
 
         # Validate numeric fields on load. The engine rejects leading zeros and numbers
         # above 2^63-1, and then ignores every later change to the user list.
-        for _n in max_conns max_ips quota; do
-            [[ "${!_n:-0}" =~ ^(0|[1-9][0-9]{0,17})$ ]] && { printf -v "$_n" '%s' "${!_n:-0}"; continue; }
+        max_conns="${max_conns:-0}" max_ips="${max_ips:-0}" quota="${quota:-0}"
+        [[ "${max_conns}|${max_ips}|${quota}|" =~ ^((0|[1-9][0-9]{0,17})\|){3}$ ]] || for _n in max_conns max_ips quota; do
             if _valid_uint_limit "${!_n}" "$_max"; then
                 printf -v "$_n" '%s' "$_VALID_VALUE"
             elif [[ "${!_n}" =~ ^[0-9]+$ ]]; then
@@ -2550,14 +2561,20 @@ flush_traffic_to_disk() {
                 esac
             fi
         fi
-        local transport
+        # One pass over the metrics: an awk per user took seconds with 300 users
+        local transport _i _o
+        local -A _live_in=() _live_out=()
+        while IFS='|' read -r label _i _o; do
+            _live_in["$label"]="$_i"; _live_out["$label"]="$_o"
+        done < <(printf '%s\n' "$_metrics" | awk '
+            function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""}
+            /^telemt_user_octets_from_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; i[u]+=$NF}}
+            /^telemt_user_octets_to_client_total\{/ {u=lbl($0,"user"); if(u!=""){a[u]=1; o[u]+=$NF}}
+            END {for(u in a) printf "%s|%.0f|%.0f\n", u, i[u], o[u]}')
         while IFS='|' read -r label transport; do
             [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
             local ui uo
-            ui=$(echo "$_metrics" | awk -v u="$label" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_from_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {if(NR) printf "%.0f", s+0}')
-            uo=$(echo "$_metrics" | awk -v u="$label" 'function lbl(s,k, p,q){p=index(s,k"=\"");if(!p)return"";s=substr(s,p+length(k)+2);q=index(s,"\"");return q?substr(s,1,q-1):""} /^telemt_user_octets_to_client_total\{/ && lbl($0,"user")==u {s+=$NF} END {if(NR) printf "%.0f", s+0}')
-            if [ "$transport" = web ] && [ -z "$ui$uo" ]; then continue; fi
-            ui=${ui:-0}; uo=${uo:-0}
+            ui="${_live_in[$label]:-0}" uo="${_live_out[$label]:-0}"
             [[ "$ui" =~ ^[0-9]+$ ]] || ui=0
             [[ "$uo" =~ ^[0-9]+$ ]] || uo=0
             local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
