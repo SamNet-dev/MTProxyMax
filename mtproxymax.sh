@@ -1183,6 +1183,11 @@ save_secrets() {
     local _replace=false _lock="" _rc=0
     [ "${1:-}" != "--replace" ] || _replace=true
     mkdir -p "$INSTALL_DIR"
+    # A slave without any user can still create its first one
+    if [ "$_replace" != true ] && grep -c '^[^#]' "$SECRETS_FILE" >/dev/null 2>&1 && _refuse_on_slave; then
+        load_secrets
+        return 1
+    fi
 
     # A WEB archive restore already holds this lock for the whole operation.
     if [ "$_WEB_RESTORE_LOCK_HELD" != true ]; then
@@ -1462,6 +1467,7 @@ declare -a UPSTREAM_ENABLED=()
 # Save upstreams database
 save_upstreams() {
     mkdir -p "$INSTALL_DIR"
+    if _refuse_on_slave; then load_upstreams; return 1; fi
 
     local i text="# MTProxyMax Upstreams Database — v${VERSION}
 # Format: NAME|TYPE|ADDR|USER|PASS|WEIGHT|IFACE|ENABLED
@@ -1475,6 +1481,15 @@ save_upstreams() {
         load_upstreams
         return 1
     }
+}
+
+# Users, upstreams and instances of a slave come from its master, so a change made here
+# would be undone by the next sync. Returns 0, after an explanation, when this is a slave.
+_refuse_on_slave() {
+    grep -c "^REPLICATION_ROLE='slave'" "$SETTINGS_FILE" >/dev/null 2>&1 || return 1
+    log_error "Nothing was changed: this server is a replication slave, and the next sync would undo it. Make the change on the master."
+    log_info "Is the master gone for good? Take over with: mtproxymax replication promote" >&2
+    return 0
 }
 
 # Load upstreams database
@@ -11042,6 +11057,7 @@ _prepare_proxy_start() {
         [ -s "${CONFIG_DIR}/config.toml" ]
         return
     fi
+    _drop_foreign_web_state
 
     # Ensure secrets and upstreams are loaded before checking/generating config
     [ "${_SECRETS_LOADED:-false}" != "true" ] && [ -f "$SECRETS_FILE" ] && load_secrets
@@ -11105,8 +11121,36 @@ _stop_all_instances() {
     done
 }
 
+# Remove containers and configs of instances that instances.conf does not list, for example
+# after the master of this slave removed one. Docker would start them at every boot. A very
+# new one can belong to an "instance add" that is still running; "now" removes it as well.
+_remove_unlisted_instances() {
+    [ -f "$INSTANCES_FILE" ] || return 0
+    load_instances
+    local _known=" ${INSTANCE_PORTS[*]} " _names _name _port _cfg
+    _names=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^mtproxymax-[0-9]+$') || _names=""
+    for _name in $_names; do
+        _port="${_name#mtproxymax-}"
+        [[ "$_known" != *" $_port "* ]] || continue
+        # Only containers that run our config
+        docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$_name" 2>/dev/null |
+            grep -cF "$CONFIG_DIR" >/dev/null || continue
+        [ "${1:-}" = now ] || [ -z "$(find "${CONFIG_DIR}/config-${_port}.toml" -mmin -2 2>/dev/null)" ] || continue
+        docker rm -f "$_name" >/dev/null 2>&1 && log_info "Removed the container of the deleted instance on port ${_port}" || true
+    done
+    for _cfg in "${CONFIG_DIR}"/config-*.toml; do
+        [ -f "$_cfg" ] || continue
+        _port="${_cfg##*/config-}"
+        _port="${_port%.toml}"
+        [[ "$_known" != *" $_port "* ]] || continue
+        [ "${1:-}" = now ] || [ -z "$(find "$_cfg" -mmin -2 2>/dev/null)" ] || continue
+        docker inspect "mtproxymax-${_port}" >/dev/null 2>&1 || rm -f "$_cfg"
+    done
+}
+
 _start_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
+    _remove_unlisted_instances || true
     load_instances 2>/dev/null
     local i _failed=0
     for i in "${!INSTANCE_PORTS[@]}"; do
@@ -18970,7 +19014,7 @@ replication_add() {
     REPL_LAST_SYNC+=("0")
     REPL_STATUS+=("unknown")
 
-    save_replication
+    save_replication || return 1
     log_success "Slave '${label}' (${host}:${port}) added"
 }
 
@@ -19021,7 +19065,7 @@ replication_remove() {
     REPL_LAST_SYNC=("${new_last_sync[@]+"${new_last_sync[@]}"}")
     REPL_STATUS=("${new_status[@]+"${new_status[@]}"}")
 
-    save_replication
+    save_replication || return 1
     log_success "Slave '${label}' removed"
 }
 
@@ -19061,6 +19105,104 @@ replication_list() {
     echo ""
 }
 
+# What a master copies to its slaves: names inside INSTALL_DIR. Everything else in that
+# folder belongs to the server it is on, and a sync never copies, changes or deletes it.
+# A new file that slaves need must be added here.
+_REPLICATED_FILES=(
+    mtproxymax secrets.conf upstreams.conf instances.conf tunings.conf templates.conf
+    secrets_tags.conf secrets_archive.conf secrets_quota_reset.conf vouchers.conf pools.conf
+    banlist.conf speed_limits.conf calendar.conf webhooks.conf geofence.conf decoy.conf
+    failover.conf eco_mode.conf
+)
+
+# Runs on a slave, started by its master after a sync: makes the engine use the files that
+# were copied. $1: files that changed, $2: files the master sent, $3: files the master no
+# longer has. Returns 1 when the engine does not work with them; the master shows that.
+replication_apply() {
+    local _changed=" ${1:-} " _list="${INSTALL_DIR}/.replicated_files" _all=" ${_REPLICATED_FILES[*]} "
+    local _f _text="" _i _cfg _restart=false
+    if [ "${REPLICATION_ROLE}" = "master" ]; then
+        log_error "This server is a master itself"
+        return 1
+    fi
+
+    # Delete only what came from the master earlier
+    for _f in ${3:-}; do
+        [[ "$_all" == *" $_f "* ]] && [ "$_f" != mtproxymax ] || continue
+        grep -cxF "$_f" "$_list" >/dev/null 2>&1 || continue
+        rm -f "${INSTALL_DIR:?}/${_f}"
+        _changed+="${_f} "
+    done
+    for _f in ${2:-}; do
+        [[ "$_all" != *" $_f "* ]] || _text+="${_f}"$'\n'
+    done
+    _replace_file_checked "$_list" "$_text" || { log_error "Could not write ${_list} (is the disk full?)"; return 1; }
+
+    _drop_foreign_web_state
+    load_secrets
+    load_upstreams
+    load_instances
+
+    if [[ "$_changed" == *" instances.conf "* ]]; then
+        _remove_unlisted_instances now
+        # Same port, removed and added again: it can have another metrics port
+        for _i in "${!INSTANCE_PORTS[@]}"; do
+            _cfg="${CONFIG_DIR}/config-${INSTANCE_PORTS[$_i]}.toml"
+            [ -f "$_cfg" ] || continue
+            grep -cF "\"127.0.0.1:${INSTANCE_METRICS_PORTS[$_i]}\"" "$_cfg" >/dev/null ||
+                docker rm -f "mtproxymax-${INSTANCE_PORTS[$_i]}" >/dev/null 2>&1 || true
+        done
+    fi
+    # Put back below; addresses that the master unbanned stay out
+    [[ "$_changed" != *" banlist.conf "* ]] || _ipt_delete_by_comment 'mtproxymax-ban' || true
+
+    if [ "$(proxy_state)" = stopped ]; then
+        if [ -e /tmp/.mtproxymax_stopped ]; then
+            generate_telemt_config || return 1
+            log_info "The proxy on this slave was stopped by hand and stays stopped"
+            return 0
+        fi
+        run_proxy_container
+        return
+    fi
+
+    # Users and limits are applied while the engine runs. Only what it reads at the start,
+    # or a new engine version, is worth a restart.
+    case "$_changed" in
+    *" mtproxymax "* | *" upstreams.conf "* | *" tunings.conf "*)
+        generate_telemt_config || return 1
+        if _engine_restart_pending ||
+           [ "$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)" != "$(get_docker_image)" ]; then
+            _restart=true
+        fi
+        ;;
+    esac
+    if [ "$_restart" = true ]; then
+        restart_proxy_container
+        return
+    fi
+    reload_proxy_config || return 1
+    case "$_changed" in
+    *" mtproxymax "* | *" instances.conf "* | *" banlist.conf "* | *" speed_limits.conf "*) apply_host_state ;;
+    esac
+    log_success "Applied without a restart"
+}
+
+# Older masters copied their WEB import record to the slave, but not the config it belongs
+# to. Without a WEB section in config.toml it only keeps the engine from starting.
+_drop_foreign_web_state() {
+    local _state="${CONFIG_DIR}/.web-import.json"
+    [ "${REPLICATION_ROLE:-}" != "master" ] && [ -f "${INSTALL_DIR}/.replicated_files" ] && [ -f "$_state" ] || return 0
+    ! _has_web_section "${CONFIG_DIR}/config.toml" || return 0
+    mv -f "$_state" "${CONFIG_DIR}/.web-import.unused-$(date +%s)" &&
+        log_warn "Put aside a WEB import record of the master; WEB endpoints are not replicated"
+}
+
+# Does this engine config contain a WEB endpoint?
+_has_web_section() {
+    grep -cE '^[[:space:]]*\[\[?[[:space:]]*web[[:space:]]*[].]' "$1" >/dev/null 2>&1
+}
+
 # Generate the self-contained sync daemon script
 replication_generate_sync_script() {
     local script_path="${INSTALL_DIR}/mtproxymax-sync.sh"
@@ -19072,6 +19214,7 @@ replication_generate_sync_script() {
 # Managed by: mtproxymax replication
 
 INSTALL_DIR="${INSTALL_DIR}"
+REPLICATED_FILES=(${_REPLICATED_FILES[*]})
 SYNC_HDR_EOF
     cat >> "$script_path" << 'SYNC_SCRIPT_EOF'
 SETTINGS_FILE="${INSTALL_DIR}/settings.conf"
@@ -19155,8 +19298,17 @@ log_sync() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "${REPLICATION_LOG}"
 }
 
+# The most telling line of what ssh or rsync printed
+first_error() {
+    local lines
+    lines=$(printf '%s\n' "$1" | tr -d '\r' | grep -v '^[[:space:]]*$')
+    { printf '%s\n' "$lines" | grep -iE 'denied|failed|refused|timed out|resolve|no route|unreachable|closed|not found|no space|read-only|error' ||
+        printf '%s\n' "$lines"; } | head -n 1
+}
+
+# $4 is the result of the last sync: after an error everything is applied again
 do_sync() {
-    local host="$1" port="$2" label="$3"
+    local host="$1" port="$2" label="$3" last="${4:-ok}"
     # Verify dependencies at runtime (may be absent on minimal images)
     if ! command -v rsync &>/dev/null; then
         log_sync "ERROR: rsync not found — install rsync on this host"
@@ -19180,11 +19332,59 @@ do_sync() {
     # Always exclude these critical files — must never be overwritten on slave
     exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh" --exclude="mtproxy/config.toml" --exclude="mtproxy/config-*.toml" --exclude="*.pid" --exclude="*.lock" --exclude="exports" --exclude="snapshots" --exclude="evacuation" --exclude=".webui_token")
 
-    local delete_flag=""
-    [ "${REPLICATION_DELETE_EXTRA:-true}" = "true" ] && delete_flag="--delete"
+    # Ask the slave first who it is. A promoted server must keep its own users. Before the
+    # first sync it also saves what it has now, because these files are replaced.
+    local ssh_cmd=(ssh -n -i "$ssh_key" -p "$port" -o BatchMode=yes -o ConnectTimeout=10
+        -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=5 -o ServerAliveCountMax=6
+        "${REPLICATION_SSH_USER}@${host}")
+    local output rc role had
+    output=$("${ssh_cmd[@]}" "cd '${INSTALL_DIR}' 2>/dev/null || { echo mtproxymax-role=none; exit 0; }
+role=\$(sed -n \"s/^REPLICATION_ROLE='\([a-z]*\)'.*/\1/p\" settings.conf 2>/dev/null | tail -n 1)
+echo \"mtproxymax-role=\${role:-unknown}\"
+if [ \"\$role\" != master ] && [ ! -e .replicated_files ] && [ -e settings.conf ]; then
+    umask 077
+    mkdir -p backups && tar -czf \"backups/mtproxymax-before-replication-\$(date +%Y%m%d-%H%M%S).tar.gz\" \$(ls -d settings.conf ${REPLICATED_FILES[*]} 2>/dev/null) &&
+        : > .replicated_files || { echo mtproxymax-backup=failed; exit 0; }
+fi
+echo \"mtproxymax-had=\$(cat .replicated_files 2>/dev/null | tr '\n' ' ')\"" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_sync "ERROR [${label}/${host}]: SSH login failed: $(first_error "$output")"
+        return 1
+    fi
+    role=$(printf '%s\n' "$output" | sed -n 's/^mtproxymax-role=//p' | tail -n 1)
+    had=" $(printf '%s\n' "$output" | sed -n 's/^mtproxymax-had=//p' | tail -n 1) "
+    if [ "$role" = master ]; then
+        log_sync "ERROR [${label}/${host}]: this server is a master now. Nothing was copied, so that its users are kept. Remove it here (mtproxymax replication remove ${label}) or make it a slave again (there: mtproxymax replication setup)"
+        return 1
+    fi
+    if printf '%s\n' "$output" | grep -c '^mtproxymax-backup=failed' >/dev/null; then
+        log_sync "ERROR [${label}/${host}]: could not save the slave's own files before the first sync (disk full?). Nothing was copied"
+        return 1
+    fi
 
-    local output rc
-    output=$(rsync -az ${delete_flag:+"$delete_flag"} --itemize-changes "${exclude_args[@]}" \
+    # Only these files are copied. They come after the excludes, so an exclude still wins.
+    # Nothing is deleted by rsync: the slave removes what it got from here and is gone now.
+    local f p skip present="" gone="" missing=""
+    for f in "${REPLICATED_FILES[@]}"; do
+        exclude_args+=(--include="/${f}")
+        skip=false
+        for p in "${_excludes[@]}"; do
+            p="${p#"${p%%[! ]*}"}"
+            # shellcheck disable=SC2053
+            if [ -n "$p" ] && [[ "$f" == ${p#/} ]]; then skip=true; fi
+        done
+        [ "$skip" = false ] || continue
+        if [ -f "${INSTALL_DIR}/${f}" ]; then present+="${f} "; else missing+="${f} "; fi
+    done
+    exclude_args+=(--exclude="*")
+    if [ "${REPLICATION_DELETE_EXTRA:-true}" = "true" ]; then
+        for f in $missing; do
+            if [[ "$had" == *" $f "* ]]; then gone+="${f} "; fi
+        done
+    fi
+
+    output=$(rsync -az --checksum --itemize-changes "${exclude_args[@]}" \
         --timeout=30 \
         -e "ssh ${ssh_opts}" \
         "${INSTALL_DIR}/" \
@@ -19192,37 +19392,30 @@ do_sync() {
     rc=$?
 
     if [ "${rc:--1}" -ne 0 ]; then
-        log_sync "ERROR [${label}/${host}]: rsync failed (exit ${rc}): $(echo "$output" | tail -1)"
+        log_sync "ERROR [${label}/${host}]: rsync failed (exit ${rc}): $(first_error "$output")"
         return 1
     fi
 
     # itemize-changes: '<' prefix means file was sent to remote
-    if echo "$output" | grep -cE '^[<>]' >/dev/null; then
+    if [ "$last" = "error" ] || [ -n "$gone" ] || echo "$output" | grep -cE '^[<>]' >/dev/null; then
         log_sync "CHANGE [${label}/${host}]: Files synced"
         if [ "${REPLICATION_RESTART_ON_CHANGE}" = "true" ]; then
-            local changed_files needs_restart="false"
-            changed_files=$(echo "$output" | awk '/^[<>]/ {print $2}')
-            while IFS= read -r cf; do
-                [ -z "$cf" ] && continue
-                case "$cf" in
-                    secrets.conf|upstreams.conf|tunings.conf|geo/*|portal/*) ;;
-                    *) needs_restart="true"; break ;;
-                esac
-            done <<< "$changed_files"
-            local r_out r_rc remote_cmd
-            if [ "$needs_restart" = "true" ]; then
-                remote_cmd="${INSTALL_DIR}/mtproxymax restart 2>&1 || /usr/local/bin/mtproxymax restart 2>&1 || docker restart mtproxymax 2>&1"
-            else
-                remote_cmd="if docker inspect -f '{{.State.Running}}' mtproxymax 2>/dev/null | grep -c true >/dev/null; then (${INSTALL_DIR}/mtproxymax secret list >/dev/null 2>&1; docker kill -s HUP mtproxymax 2>&1) || ${INSTALL_DIR}/mtproxymax restart 2>&1; fi"
-            fi
-            r_out=$(ssh -i "${ssh_key}" -p "${port}" \
-                -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-                "${REPLICATION_SSH_USER}@${host}" "$remote_cmd" 2>&1)
+            local changed_files r_out r_rc remote_cmd
+            changed_files=$(echo "$output" | awk '/^[<>]/ {print $2}' | tr '\n' ' ')
+            [ "$last" != "error" ] || changed_files="$present"
+            # The slave runs the script that was just copied. An exclude can keep an older
+            # one there, which only knows how to restart.
+            remote_cmd="m='${INSTALL_DIR}/mtproxymax'
+if ! grep -c '^replication_apply()' \"\$m\" >/dev/null 2>&1; then \"\$m\" restart || /usr/local/bin/mtproxymax restart || docker restart mtproxymax
+elif [ \"\$(id -u)\" = 0 ]; then \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'
+else sudo -n \"\$m\" replication apply '${changed_files}' '${present}' '${gone}'; fi"
+            r_out=$("${ssh_cmd[@]}" "$remote_cmd" 2>&1)
             r_rc=$?
             if [ "${r_rc:--1}" -eq 0 ]; then
-                log_sync "APPLY [${label}/${host}]: $([ "$needs_restart" = "true" ] && echo "Container restarted" || echo "Hot-reloaded")"
+                log_sync "APPLY [${label}/${host}]: $(echo "$r_out" | grep -c 'Applied without a restart' >/dev/null && echo "Hot-reloaded" || echo "Container restarted")"
             else
-                log_sync "WARN [${label}/${host}]: Remote apply failed: $(echo "$r_out" | tail -1)"
+                log_sync "ERROR [${label}/${host}]: the files were copied, but the slave could not apply them: $(first_error "$(echo "$r_out" | sed "s/$(printf '\033')\[[0-9;]*m//g")")"
+                return 1
             fi
         fi
     else
@@ -19255,7 +19448,7 @@ main() {
     local overall=0 i
     for i in "${!REPL_HOSTS[@]}"; do
         [ "${REPL_ENABLED[$i]}" = "true" ] || continue
-        if do_sync "${REPL_HOSTS[$i]}" "${REPL_PORTS[$i]}" "${REPL_LABELS[$i]}"; then
+        if do_sync "${REPL_HOSTS[$i]}" "${REPL_PORTS[$i]}" "${REPL_LABELS[$i]}" "${REPL_STATUS[$i]}"; then
             REPL_LAST_SYNC[$i]=$(date +%s)
             REPL_STATUS[$i]="ok"
         else
@@ -19544,7 +19737,9 @@ replication_setup_wizard() {
             [ -n "$ex" ] && exclude_args+=(--exclude="${ex}")
         done
         exclude_args+=(--exclude="settings.conf" --exclude="replication.conf" --exclude="fleet_data" --exclude=".ssh" --exclude="mtproxy/config.toml" --exclude="mtproxy/config-*.toml" --exclude="*.pid" --exclude="*.lock" --exclude="exports" --exclude="snapshots" --exclude="evacuation" --exclude=".webui_token")
-        rsync -az --dry-run --itemize-changes "${exclude_args[@]}" \
+        for ex in "${_REPLICATED_FILES[@]}"; do exclude_args+=(--include="/${ex}"); done
+        exclude_args+=(--exclude="*")
+        rsync -az --checksum --dry-run --itemize-changes "${exclude_args[@]}" \
             --timeout=10 \
             -e "ssh -i ${REPLICATION_SSH_KEY_PATH} -p ${REPL_PORTS[0]} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
             "${INSTALL_DIR}/" \
@@ -19653,22 +19848,40 @@ replication_sync_now() {
         echo ""
         return 1
     fi
+    if [ "${REPLICATION_ENABLED}" != "true" ]; then
+        log_error "Replication is disabled, nothing was synced. Enable it: mtproxymax replication enable"
+        return 1
+    fi
+    load_replication
+    if [ ${#REPL_HOSTS[@]} -eq 0 ]; then
+        log_error "No slaves configured. Add one: mtproxymax replication add <host>"
+        return 1
+    fi
     # Always regenerate sync script to ensure it reflects the current version
-    replication_generate_sync_script
+    replication_generate_sync_script || return 1
+    local rc=0 i
     if command -v systemctl &>/dev/null && \
         systemctl is-active mtproxymax-sync.timer &>/dev/null; then
         echo -e "  Triggering sync via systemd..."
-        systemctl start mtproxymax-sync.service
-        echo -e "  ${GREEN}Done.${NC}"
-        echo -e "  View logs: ${DIM}mtproxymax replication logs${NC}"
-    elif [ -f "${INSTALL_DIR}/mtproxymax-sync.sh" ]; then
-        echo -e "  Running sync script directly..."
-        bash "${INSTALL_DIR}/mtproxymax-sync.sh"
+        systemctl start mtproxymax-sync.service 2>/dev/null || rc=1
     else
-        log_error "Sync script not found. Run: mtproxymax replication setup"
-        return 1
+        echo -e "  Running sync script directly..."
+        bash "${INSTALL_DIR}/mtproxymax-sync.sh" || rc=1
     fi
+    load_replication
+    for i in "${!REPL_HOSTS[@]}"; do
+        if [ "${REPL_ENABLED[$i]}" != "true" ]; then
+            log_info "${REPL_LABELS[$i]}: disabled, skipped"
+        elif [ "${REPL_STATUS[$i]}" = "ok" ]; then
+            log_success "${REPL_LABELS[$i]}: in sync"
+        else
+            rc=1
+            log_error "${REPL_LABELS[$i]}: $(grep -F "[${REPL_LABELS[$i]}/${REPL_HOSTS[$i]}]" "$REPLICATION_LOG" 2>/dev/null | tail -n 1 | sed 's/^.*\]: //')"
+        fi
+    done
+    echo -e "  View logs: ${DIM}mtproxymax replication logs${NC}"
     echo ""
+    return "$rc"
 }
 
 # Show sync logs
@@ -19708,6 +19921,23 @@ replication_reset() {
     log_success "Replication config removed"
 }
 
+# Turn off the key that replication setup of the old master put on this server
+_lock_out_old_master() {
+    local _file _text _found=false
+    for _file in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+        grep -c '^[^#].* mtproxymax-replication[[:space:]]*$' "$_file" >/dev/null 2>&1 || continue
+        _text=$(sed 's/^\([^#].* mtproxymax-replication[[:space:]]*\)$/# off since replication promote: \1/' "$_file") || continue
+        cp -p "$_file" "${_file}.mtproxymax-bak" 2>/dev/null || true
+        # Same file, so owner and permissions stay
+        printf '%s\n' "$_text" > "$_file" || continue
+        log_success "The old master's key was turned off in ${_file}"
+        _found=true
+    done
+    [ "$_found" = true ] ||
+        log_warn "No key of the old master was found here. If it can still log in, turn replication off there: mtproxymax replication disable"
+    log_info "To use the old master as a slave of this server, run there: mtproxymax replication setup"
+}
+
 # Promote slave to master
 replication_promote() {
     load_settings
@@ -19718,15 +19948,17 @@ replication_promote() {
 
     echo ""
     echo -e "  ${BOLD}Promote this server from Slave to Master?${NC}"
-    echo -e "  ${DIM}Disable the old master first to avoid config conflicts.${NC}"
+    echo -e "  ${DIM}The old master loses its SSH access to this server, so it cannot overwrite the${NC}"
+    echo -e "  ${DIM}users here when it comes back.${NC}"
     echo ""
     echo -en "  Confirm [y/N]: "
     local confirm; read -r confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { log_info "Cancelled"; return 0; }
 
     REPLICATION_ROLE="master"
-    save_settings
+    save_settings || return 1
     log_success "Role changed to: Master"
+    _lock_out_old_master
     if [ ! -f "${REPLICATION_SSH_KEY_PATH}" ]; then
         log_warn "No SSH key found at ${REPLICATION_SSH_KEY_PATH}"
         log_info "Run 'mtproxymax replication setup' to generate a key and configure slaves"
@@ -20318,6 +20550,7 @@ _next_free_metrics_port() {
 
 instance_add() {
     local port="$1" label="${2:-port-${1}}"
+    ! _refuse_on_slave || return 1
     validate_port "$port" || { log_error "Port must be 1-65535"; return 1; }
     [[ "$label" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { log_error "Instance label must be alphanumeric (max 32 chars)"; return 1; }
     [ ! -f "$INSTANCES_FILE" ] || load_instances
@@ -20378,6 +20611,7 @@ instance_add() {
 instance_remove() {
     local port="$1"
     local idx=-1 i
+    ! _refuse_on_slave || return 1
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_PORTS[$i]}" = "$port" ] && idx=$i && break
     done
@@ -22633,6 +22867,10 @@ cli_main() {
                     ;;
                 test)
                     shift; replication_test "${1:-}"
+                    ;;
+                apply) # internal: a master starts this on its slaves
+                    check_root
+                    shift; replication_apply "$@"
                     ;;
                 logs)
                     replication_show_logs
