@@ -14174,7 +14174,7 @@ telegram_send_message() {
 # Format is one "command|description" per line, without the leading slash.
 TG_CMDS_PUBLIC="start|Self-service onboarding and help
 my_status|Check your data quota and expiry (usage: /my_status <label>)
-redeem|Redeem a voucher code (usage: /redeem <code> [label])
+redeem|Redeem a voucher code (usage: /redeem <code>)
 voucher|Alias for /redeem
 support|Send a support request to the server admins"
 
@@ -14275,17 +14275,17 @@ telegram_print_commands() {
     esac
 }
 
-# Push the whole menu: public commands for everyone, the admin control plane for
-# admins, and the privileged commands for superadmins. Entirely best-effort — a
+# Push the whole menu: public commands for everyone, plus vouchers for resellers, and
+# all administrative commands for superadmins. Entirely best-effort — a
 # network failure must never abort setup or the bot daemon.
 telegram_sync_commands() {
     local cid role _rest
     [ "${TELEGRAM_ENABLED:-false}" = "true" ] || return 0
     [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
 
-    local pub admin super
+    local pub reseller super
     pub=$(_tg_commands_json "$TG_CMDS_PUBLIC")
-    admin=$(_tg_commands_json "$TG_CMDS_ADMIN")
+    reseller=$(_tg_commands_json "$(telegram_print_commands reseller)")
     super=$(_tg_commands_json "$TG_CMDS_SUPERADMIN")
 
     _tg_set_commands "" "$pub" || log_warn "Could not register the public command menu"
@@ -14302,7 +14302,7 @@ telegram_sync_commands() {
             if [ "$role" = "superadmin" ]; then
                 _tg_set_commands "{\"type\":\"chat\",\"chat_id\":${cid}}" "$super" || true
             else
-                _tg_set_commands "{\"type\":\"chat\",\"chat_id\":${cid}}" "$admin" || true
+                _tg_set_commands "{\"type\":\"chat\",\"chat_id\":${cid}}" "$reseller" || true
             fi
         done < "${ADMINS_FILE}"
     fi
