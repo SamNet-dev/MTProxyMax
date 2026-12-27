@@ -97,13 +97,12 @@ load_secrets() { :; }
 log_info() { :; }
 log_success() { :; }
 log_error() { :; }
-secret_add() { return 0; }
-secret_edit_note() { return 0; }
 reload_proxy_config() { return 0; }
 
 CAPTURED_EXPIRY=""
-secret_set_limits() {
-    CAPTURED_EXPIRY="$5"
+# The guest is created together with its limits
+secret_add() {
+    CAPTURED_EXPIRY="$7"
     return 0
 }
 

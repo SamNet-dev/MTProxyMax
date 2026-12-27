@@ -42,11 +42,12 @@ check_root() { :; }
 log_info() { :; }
 
 SECRET_ADD_STATUS=0
-TEMPLATE_APPLY_STATUS=0
+TEMPLATE_LOAD_STATUS=0
 SECRET_REMOVE_STATUS=0
 
 secret_add() { return "$SECRET_ADD_STATUS"; }
-template_apply() { return "$TEMPLATE_APPLY_STATUS"; }
+# The template is read before the user is created, so a missing one leaves nothing behind
+_load_template() { return "$TEMPLATE_LOAD_STATUS"; }
 secret_remove() { return "$SECRET_REMOVE_STATUS"; }
 
 cli_main secret add alice
@@ -55,10 +56,10 @@ assert_status "secret add without template reports success" 0 "$?"
 cli_main secret add alice --template standard
 assert_status "secret add with successful template reports success" 0 "$?"
 
-TEMPLATE_APPLY_STATUS=1
+TEMPLATE_LOAD_STATUS=1
 cli_main secret add alice --template missing
 assert_status "secret add propagates template failure" 1 "$?"
-TEMPLATE_APPLY_STATUS=0
+TEMPLATE_LOAD_STATUS=0
 
 SECRET_ADD_STATUS=1
 cli_main secret add duplicate
