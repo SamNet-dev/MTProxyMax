@@ -8830,40 +8830,99 @@ run_webhooks() {
     esac
 }
 
+_failover_enabled() {
+    { cat "${INSTALL_DIR}/failover.conf" 2>/dev/null || true; } | grep -c '^fo_status="enabled"' >/dev/null
+}
+
+# One check, called by every sweep (5 minutes) while failover is on. An enabled upstream
+# that failed 3 checks in a row is switched off, but only when a working one takes over:
+# another enabled upstream, or else the first disabled one that works.
+failover_check() {
+    local _file="${INSTALL_DIR}/relay_stats/.failover_fails" _i _n _f _text="" _good="" _standby="" _dead="" _msg
+    load_upstreams || return 0
+    for _i in "${!UPSTREAM_NAMES[@]}"; do
+        [ "${UPSTREAM_ENABLED[$_i]}" = "true" ] || continue
+        _n="${UPSTREAM_NAMES[$_i]}"
+        if upstream_test "$_n" >/dev/null 2>&1; then
+            _good="${_good:-$_n}"
+            continue
+        fi
+        _f=$({ cat "$_file" 2>/dev/null || true; } | awk -F'|' -v n="$_n" '$1 == n && NF == 2 { f = $2 } END { print f + 1 }')
+        _text+="${_n}|${_f}"$'\n'
+        [ "$_f" -lt 3 ] || _dead+="${_n} "
+    done
+    mkdir -p "${INSTALL_DIR}/relay_stats"
+    _replace_file_checked "$_file" "$_text" || true
+    [ -n "$_dead" ] || return 0
+
+    if [ -z "$_good" ]; then
+        for _i in "${!UPSTREAM_NAMES[@]}"; do
+            [ "${UPSTREAM_ENABLED[$_i]}" != "true" ] || continue
+            if upstream_test "${UPSTREAM_NAMES[$_i]}" >/dev/null 2>&1; then
+                _standby="${UPSTREAM_NAMES[$_i]}"
+                break
+            fi
+        done
+        if [ -z "$_standby" ]; then
+            # Told once, not every 5 minutes
+            if printf '%s' "$_text" | grep -cE '\|3$' >/dev/null && [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
+                tg_send "⚠️ *Upstream failure*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row, and no other upstream works. Nothing was changed." >/dev/null 2>&1 || true
+            fi
+            return 0
+        fi
+    fi
+
+    # The tests take a while; somebody may have changed the list
+    load_upstreams || return 0
+    engine_settings_begin
+    for _i in "${!UPSTREAM_NAMES[@]}"; do
+        _n="${UPSTREAM_NAMES[$_i]}"
+        if [ "$_n" = "$_standby" ]; then UPSTREAM_ENABLED[$_i]="true"; fi
+        if [[ " $_dead" == *" $_n "* ]]; then UPSTREAM_ENABLED[$_i]="false"; fi
+    done
+    [[ " ${UPSTREAM_ENABLED[*]} " == *" true "* ]] || return 0
+    save_upstreams || return 1
+    apply_engine_settings "Failover: ${_dead% } disabled, ${_standby:-$_good} carries the traffic" || return 1
+    _replace_file_checked "$_file" "" || true
+    audit_log "failover: disabled ${_dead% }, using ${_standby:-$_good}"
+    if [ "${TELEGRAM_ENABLED:-false}" = "true" ]; then
+        _msg="🔄 *Upstream failover*\n\n*$(_esc "${_dead% }")* failed 3 checks in a row and is now disabled."
+        _msg+="\n\n✅ Traffic goes through *$(_esc "${_standby:-$_good}")*. The old upstream is not enabled again by itself."
+        tg_send "$_msg" >/dev/null 2>&1 || true
+    fi
+}
+
 run_auto_failover() {
     local action="${1:-status}"
-    local fo_file="${INSTALL_DIR}/failover.conf"
-    touch "$fo_file" 2>/dev/null && chmod 600 "$fo_file" 2>/dev/null || true
-    
+    local fo_file="${INSTALL_DIR}/failover.conf" _i _standby=""
     case "${action,,}" in
         status|"")
-            echo -e "\n  ── 🔄 ${BOLD}Autonomous Upstream Failover & DNS Health Watchdog${NC} ──\n"
-            local fo_status="disabled" fo_mode="backend"
-            if [ -f "$fo_file" ]; then
-                fo_status=$(grep -E '^fo_status=' "$fo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "disabled")
-                fo_mode=$(grep -E '^fo_mode=' "$fo_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r' | tail -1 || echo "backend")
+            load_upstreams
+            for _i in "${!UPSTREAM_NAMES[@]}"; do
+                [ "${UPSTREAM_ENABLED[$_i]}" = "true" ] || _standby+="${_standby:+, }${UPSTREAM_NAMES[$_i]}"
+            done
+            echo -e "\n  ── 🔄 ${BOLD}Autonomous Upstream Failover${NC} ──\n"
+            echo -e "  ${BOLD}Status:${NC}        $(_failover_enabled && echo "${GREEN}ACTIVE${NC}" || echo "${YELLOW}DISABLED${NC}")"
+            echo -e "  ${BOLD}Check:${NC}         every enabled upstream, every 5 minutes"
+            echo -e "  ${BOLD}Action:${NC}        after 3 failed checks in a row it is disabled and a working upstream takes over"
+            echo -e "  ${BOLD}Standby:${NC}       ${_standby:-none} ${DIM}(upstreams that are disabled now)${NC}"
+            if [ "${#UPSTREAM_NAMES[@]}" -lt 2 ]; then
+                echo -e "  ${YELLOW}There is only one upstream, so nothing can take over.${NC} Add one with: mtproxymax upstream add"
             fi
-            
-            local st="${YELLOW}DISABLED${NC}"
-            [ "$fo_status" = "enabled" ] && st="${GREEN}ACTIVE (Mode: ${fo_mode^^})${NC}"
-            
-            echo -e "  ${BOLD}Status:${NC}        ${st}"
-            echo -e "  ${BOLD}Check Policy:${NC}  3 consecutive health ping failures triggers failover"
-            echo -e "  ${BOLD}Action:${NC}        Automatically switch active upstream / rotate backend IP"
-            echo -e "\n  ${DIM}Usage: mtproxymax failover [on|off|status]${NC}\n"
+            echo -e "\n  ${DIM}The switch restarts the proxy, which takes about 10 seconds.${NC}"
+            echo -e "  ${DIM}Usage: mtproxymax failover [on|off|status]${NC}\n"
             ;;
         on|enable)
             check_root
-            echo "fo_status=\"enabled\"" > "$fo_file"
-            echo "fo_mode=\"backend\"" >> "$fo_file"
-            chmod 600 "$fo_file"
-            log_success "Autonomous Upstream Failover watchdog enabled!"
+            _replace_file_checked "$fo_file" $'fo_status="enabled"\nfo_mode="backend"\n' || { log_error "Could not write ${fo_file}"; return 1; }
+            log_success "Upstream failover is on: checked every 5 minutes, switched after 3 failed checks in a row"
+            load_upstreams
+            [ "${#UPSTREAM_NAMES[@]}" -ge 2 ] || log_warn "There is only one upstream, so nothing can take over. Add one with: mtproxymax upstream add"
             ;;
         off|disable)
             check_root
-            echo "fo_status=\"disabled\"" > "$fo_file"
-            chmod 600 "$fo_file"
-            log_success "Autonomous Upstream Failover disabled."
+            _replace_file_checked "$fo_file" $'fo_status="disabled"\n' || { log_error "Could not write ${fo_file}"; return 1; }
+            log_success "Upstream failover is off"
             ;;
         *)
             log_error "Usage: mtproxymax failover [on|off|status]"
