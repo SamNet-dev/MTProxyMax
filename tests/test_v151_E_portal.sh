@@ -121,7 +121,7 @@ for option in --port --bind; do
     check "webui start $option without a value is an error" 1 "$?"
 done
 
-if command -v curl >/dev/null 2>&1; then
+if type -P curl >/dev/null; then
     unset -f curl
     port=$(free_port)
     quiet webui_start --port "$port"
