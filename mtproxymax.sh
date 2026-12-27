@@ -7494,6 +7494,7 @@ run_broadcast() {
 
 run_export_lb() {
     local target="${1:-all}"
+    case "$target" in haproxy|nginx|all) ;; *) log_error "Usage: mtproxymax export-lb [haproxy|nginx]"; return 1 ;; esac
     load_settings
     load_ssl_config 2>/dev/null || true
     local port="${PROXY_PORT:-443}"
@@ -19795,7 +19796,7 @@ replication_status() {
 
     local t_state="inactive"
     if command -v systemctl &>/dev/null; then
-        t_state=$(systemctl is-active mtproxymax-sync.timer 2>/dev/null)
+        t_state=$(systemctl is-active mtproxymax-sync.timer 2>/dev/null) || true
         t_state="${t_state:-inactive}"
         echo -e "  Timer:    $([ "$t_state" = "active" ] && echo "${GREEN}${t_state}${NC}" || echo "${DIM}${t_state}${NC}")"
     fi
