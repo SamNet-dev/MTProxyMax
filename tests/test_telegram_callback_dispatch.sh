@@ -357,8 +357,9 @@ cap_leaks() {
             y:d|y:p|y:f|y:v|y:u|g|g:a|g:b|k|k:e|k:p|k:a|k:s|k:d|k:n|c:tplset|c:tplnew|a:tpldel|c:tpldel)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The four verbs _process_cmd re-checks superadmin for inline:
-            # /mp_remove, /mp_restart, /mp_update, /mp_lockdown.
-            a:rotall|c:rotall|a:restart|c:restart|a:update|c:update|a:lockdown|c:lockdown)
+            # /mp_remove, /mp_restart, /mp_update, /mp_lockdown. And /mp_reach, which
+            # sends the server address to an outside service.
+            a:rotall|c:rotall|a:restart|c:restart|a:update|c:update|a:lockdown|c:lockdown|a:reach|c:reach)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             n|m|m:h|p|p:x)
                 [ "$cap" = "public" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;

@@ -318,7 +318,9 @@ Your proxy traffic looks like normal HTTPS traffic. The **Fake TLS V2** engine i
 - **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards HTTP requests and TLS handshakes without a valid secret to a real website (e.g., `https://cloudflare.com`) instead of closing the connection. Set another site with `mtproxymax cover-shield target <url>`; `cover-shield off` brings back the site from before, and `mtproxymax mask-backend default` goes back to your cover domain.
 - **Stealth Presets (`normal` vs `ultra`):** Anti-replay hardening (`mtproxymax stealth ultra`, restarts the proxy). `ultra` tightens the replay window to 180 seconds, expands the nonce cache to 131,072 entries, and drops unknown SNI probes immediately.
 - **TCP MSS Clamping:** Prevents MTU black hole drops and packet fragmentation by aligning kernel TCP Maximum Segment Size `--clamp-mss-to-pmtu` (`mtproxymax clamp-mss on`).
-- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
+- **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu|tspu-fast`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
+  - `tspu` cuts everything into 92-byte packets, in both directions. That hides the most and is slow: in our test about 18 times as many packets, and a third of the speed at 60 ms delay.
+  - `tspu-fast` **(experimental)** cuts only the first answer of the server and then uses packets of up to 1400 bytes, at about the speed of `off`. The first packet of the client, which contains the cover domain, is **not** cut. So it can fail where `tspu` works: if users cannot connect with it, go back to `client-mss tspu`.
 - **Multi-Port Listener Pool:** Listen on multiple fallback TCP ports simultaneously (e.g., 443, 8443, 2053) using automated kernel NAT redirection without spawning extra container instances (`mtproxymax port-pool add <port>`). SSH ports and ports that another program uses are refused, here and in `port-hop`. The other way round, the portal, a public Web UI and `instance add` refuse a port that leads to the proxy.
 
 ---
@@ -354,7 +356,29 @@ Lockdown switches on the **Kernel SYN Shield**, the **ultra** stealth preset and
 - **Decoy (`mtproxymax decoy [status|off]`):** Shows what scanners without a valid secret get as an answer. MTProxyMax has no decoy website of its own; use `mtproxymax cover-shield` to send probes to a real one.
 - **Country Geo-Fencing (`mtproxymax geofence [allow|block|add|remove|status|off] <codes>`):** `geofence allow DE,FR` lets only these countries in, `geofence block CN` lets all but these in. It is another way to set the same list as [Geo-Blocking](#-geo-blocking). `geofence off` clears the list, and the next country you `add` is blocked again.
 - **Network Fault Test (`mtproxymax chaos-test [drop|latency|restore|status]`):** Adds 5% packet loss or 100 ms latency to the loopback interface with Linux `tc netem`. Only for test servers; `chaos-test restore` removes it.
-- **IP Reputation (`mtproxymax ip-score [check|status]`):** Asks the Spamhaus blocklist about the server's public IPv4 address and shows whether the proxy port is open. It cannot tell whether a country blocks the address.
+- **IP Reputation (`mtproxymax ip-score [check|status]`):** Asks the Spamhaus blocklist about the server's public IPv4 address and shows whether the proxy port is open. It cannot tell whether a country blocks the address; `mtproxymax reach` can give a hint.
+- **Reach (`mtproxymax reach [ir|ru|tr|all|<country codes>]`):** Asks test servers in other countries whether they can open your proxy port. See [Can people in Iran or Russia reach the server?](#-can-people-in-iran-or-russia-reach-the-server)
+
+#### 🔎 Can People in Iran or Russia Reach the Server?
+
+```bash
+mtproxymax reach                        # Iran and Russia, plus 2 other countries to compare
+mtproxymax reach tr de                  # Other countries, by their two-letter code
+mtproxymax reach --port 8443 --json     # Another port, output for scripts
+mtproxymax reach watch on 6             # Check every 6 hours, alert when it changes
+mtproxymax reach watch off
+```
+
+> **This uses an outside service.** `reach` sends the address and port of your proxy to [check-host.net](https://check-host.net), and everybody who has the link of the report can read it. It asks before the first time; scripts say yes with `--yes`. The regular check is off until you switch it on. Users and secrets are never sent.
+
+- Each country gets up to 5 test servers. The answer is *reachable*, *partly reachable* or *NOT reachable*.
+- If the 2 comparison countries cannot open the port either, it is closed for everybody. Then look at the server and its firewall; it is not a block by a country.
+- If Geo-Blocking on this server refuses a country, `reach` says so and does not ask there. Test servers that this server refuses itself (ban list, scanner shield) are left out.
+- **What it cannot prove:** an open port does not prove that Telegram works through it. The test servers are in data centres, and home and mobile networks are often blocked more. A country with one test server is weak evidence.
+- Exit code: `0` reachable everywhere you asked, `1` not reachable somewhere, `2` could not check.
+- **Regular check (`reach watch`):** looks at Iran and Russia. It sends an alert to the Telegram admin and the webhooks only when two checks in a row, about 10 minutes apart, show the same change, and again when the country can connect again. A check that fails, or a port that is closed for everybody, sends nothing; `reach watch status` shows it.
+  - If Geo-Blocking on this server lets in none of the comparison countries (for example `geofence allow IR`), a block and a closed port look the same. Then the alert says only that nobody there can connect any more. A country that this server refuses itself is not checked.
+- In the bot: `/mp_reach`, or the button on the server card (superadmin only). Only IPv4 addresses and domains can be checked.
 
 ---
 
@@ -956,7 +980,7 @@ Loading a profile, restoring a snapshot or a backup, and importing a migration w
 - Files that did not exist when the save was made are removed. Vouchers, admins and archived users are never deleted this way.
 - Saves from older versions do not know which files were missing, so newer files stay as they are.
 - Only known data files are taken from a backup or migration archive. The program itself and unknown files are left out, and an archive with links is refused.
-- `migrate import` keeps the replication role of this server.
+- `migrate import` keeps the replication role of this server, and its own setting for `reach watch`: that check sends the address of the server to an outside service. The other commands take `reach watch` from the save only if you have already said yes to `reach` on this server. If it stays off, they name the command to turn it on.
 - Afterwards the proxy restarts by itself, except after `mtproxymax restore`: run `mtproxymax restart` then.
 
 ---
@@ -1153,6 +1177,7 @@ mtproxymax telegram sync-commands
 | `/mp_traffic` | Per-user traffic breakdown |
 | `/mp_upstreams` | List proxy chains |
 | `/mp_health` | Run diagnostics |
+| `/mp_reach [countries]` | Can people in Iran and Russia open the port? Asks check-host.net |
 | `/mp_digest` | View live executive health, posture, and traffic digest box |
 | `/mp_broadcast <msg>` | Message every known bot user |
 | `/mp_fleet` | Global federation fleet dashboard |
@@ -1573,7 +1598,7 @@ mtproxymax migrate export [file]        # Export all state to a tarball
 mtproxymax migrate import <file> [--force] # Import a tarball (safety backup first)
 ```
 
-The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled.
+The migrate workflow is perfect for server pivots: run `migrate export` on the old server, `scp` the tarball, run `migrate import` on the new server. The replication role of each server is kept. The portal and the Web UI are not started there by the import: it names the commands for those that you had enabled. The same goes for `reach watch`.
 
 </details>
 
@@ -1603,7 +1628,7 @@ mtproxymax auto-rotate [N|off]          # Auto-rotate secrets older than N days
 # Monthly quota reset is per-secret: see `secret quota-reset` in User Secrets
 ```
 
-The background service runs them every 5 minutes on every install, also without the Telegram bot: quotas, pools, expiry, monthly reset, auto-rotate, daily report, cloud backup, DDNS, failover and backup cleanup. No cron job is needed.
+The background service runs them every 5 minutes on every install, also without the Telegram bot: quotas, pools, expiry, monthly reset, auto-rotate, daily report, cloud backup, DDNS, failover, backup cleanup and, if you switched it on, `reach watch`. No cron job is needed.
 
 </details>
 
@@ -1709,7 +1734,7 @@ mtproxymax cover-shield [on|off|status|target <url>] # Forward probes to a real 
 mtproxymax bbr [on|off|status]          # Toggle TCP BBR Congestion Control & ECN tuning
 mtproxymax stealth [ultra|normal|status] # Engine replay window and cache size (restarts the proxy)
 mtproxymax clamp-mss [on|off|status]    # Align TCP MSS to PMTU preventing packet drops
-mtproxymax client-mss [status|off|tspu] # Telemt client-side MSS (off=max speed, tspu=DPI evasion)
+mtproxymax client-mss [status|off|tspu|tspu-fast] # Telemt client-side MSS (off=max speed, tspu=DPI evasion, tspu-fast=experimental)
 mtproxymax domain-pool [<d1,d2,...>]    # Show or set the list of accepted cover domains
 mtproxymax port-pool [add|remove|list]  # Listen on multi-port fallback pool via kernel NAT
 mtproxymax lockdown [on|off|status]     # Engage emergency panic defense posture
@@ -1771,6 +1796,8 @@ mtproxymax decoy [status|off]           # Show what scanners get as an answer
 mtproxymax geofence [allow|block|add|remove|status|off] <CC,CC>  # Only these countries, or all but these
 mtproxymax chaos-test [drop|latency|restore|status]   # Packet loss or latency on loopback, for tests
 mtproxymax ip-score [check|status]      # Ask the Spamhaus blocklist about this server
+mtproxymax reach [ir|ru|tr|all|<CC>] [--port N] [--json] [--yes]  # Can other countries open the port? (check-host.net)
+mtproxymax reach watch [on [hours]|off|status]        # Regular check with an alert when it changes (off by default)
 mtproxymax pool [create|add|remove|delete|list]       # One traffic limit for several users
 mtproxymax calendar [weekend-pass <on|off>|holiday-bonus <on|off>|status|off]  # Free weekend & holiday bonus
 mtproxymax guest <label> <24h|7d|500mb|1gb>           # Link that ends after a time or an amount of traffic

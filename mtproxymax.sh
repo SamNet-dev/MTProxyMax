@@ -201,6 +201,10 @@ WEBUI_ENABLED="false"
 WEBUI_PORT="8440"
 WEBUI_BIND="127.0.0.1"
 
+# Port checks from other countries (check-host.net)
+REACH_CONSENT="false"           # May the address of this server be sent there?
+REACH_WATCH_HOURS="0"           # Check every N hours (1-24); 0 = off
+
 # Auto-rotate and backup retention
 SECRET_AUTO_ROTATE_DAYS="0"     # 0 = disabled; otherwise rotate secrets older than N days
 BACKUP_RETENTION_DAYS="30"      # Auto-clean backups older than N days (0 = keep all)
@@ -951,7 +955,7 @@ _SETTINGS_KEYS=(
     HONEYPOT_ENABLED AUTO_HEAL_ENABLED TCP_FASTPATH_ENABLED RAM_TUNE_ENABLED PORT_HOP_RANGES
     CPU_TUNE_ENABLED SCANNER_SHIELD_ENABLED BBR_ECN_ENABLED ANTI_DPI_SHIELD_ENABLED
     COVER_SHIELD_ENABLED COVER_FALLBACK_TARGET PORTAL_ENABLED PORTAL_PORT PORTAL_BIND WEBUI_ENABLED
-    WEBUI_PORT WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME
+    WEBUI_PORT WEBUI_BIND DAILY_REPORT_ENABLED DAILY_REPORT_TIME REACH_CONSENT REACH_WATCH_HOURS
 )
 # What this process started from: the value in memory after the last load or save, and the
 # text that settings.conf held then. save_settings compares against both.
@@ -1227,6 +1231,9 @@ REPLICATION_RESTART_ON_CHANGE='${REPLICATION_RESTART_ON_CHANGE}'
 REPLICATION_LOG='${REPLICATION_LOG:-/var/log/mtproxymax-sync.log}'
 DAILY_REPORT_ENABLED='${DAILY_REPORT_ENABLED:-false}'
 DAILY_REPORT_TIME='${DAILY_REPORT_TIME:-09:00}'
+# Port checks from other countries (check-host.net)
+REACH_CONSENT='${REACH_CONSENT:-false}'
+REACH_WATCH_HOURS='${REACH_WATCH_HOURS:-0}'
 # Cloudflare Dynamic DNS (DDNS)
 DDNS_ENABLED='${DDNS_ENABLED}'
 DDNS_CF_TOKEN='${DDNS_CF_TOKEN}'
@@ -1347,7 +1354,9 @@ _normalise_settings() {
     [[ "$FAKE_CERT_LEN" =~ ^[1-9][0-9]*$ ]] && [ "$FAKE_CERT_LEN" -ge 256 ] || FAKE_CERT_LEN=2048
     [[ "$PROXY_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || PROXY_CONCURRENCY=8192
     [[ "$PROXY_PROTOCOL" == "true" ]] || PROXY_PROTOCOL="false"
-    case "${CLIENT_MSS:-}" in tspu) ;; *) CLIENT_MSS="" ;; esac
+    case "${CLIENT_MSS:-}" in tspu|tspu-fast) ;; *) CLIENT_MSS="" ;; esac
+    [[ "${REACH_CONSENT:-}" == "true" ]] || REACH_CONSENT="false"
+    [[ "${REACH_WATCH_HOURS:-}" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] || REACH_WATCH_HOURS="0"
     [[ "$GEOBLOCK_MODE" == "whitelist" ]] || GEOBLOCK_MODE="blacklist"
     [[ "$UNKNOWN_SNI_ACTION" == "drop" ]] || UNKNOWN_SNI_ACTION="mask"
     _valid_uint_limit "$TELEGRAM_INTERVAL" 100000 && [ "$_VALID_VALUE" != 0 ] || _VALID_VALUE=6
@@ -2080,6 +2089,13 @@ generate_telemt_config() {
     )
 }
 
+# "tspu" keeps the small segments for the whole connection. With "tspu-fast" the engine uses
+# them only for its first answer, the ServerHello, and 1400 bytes for everything else.
+_client_mss_toml() {
+    echo "client_mss = \"${CLIENT_MSS%-fast}\""
+    [ "$CLIENT_MSS" != tspu-fast ] || echo 'client_mss_bulk = "1400"'
+}
+
 # Who may send a PROXY header, as TOML list items. "none" is an empty list: nobody. An
 # empty setting comes from versions that left the key out, and then the engine trusts
 # everybody. Such a server keeps working; doctor and the settings menu point it out.
@@ -2249,7 +2265,7 @@ proxy_protocol = ${PROXY_PROTOCOL:-false}
 $([ "$PROXY_PROTOCOL" = "true" ] && echo "proxy_protocol_trusted_cidrs = [$(_trusted_cidrs_toml)]")
 metrics_listen = "127.0.0.1:${metrics_port}"
 metrics_whitelist = ["127.0.0.1", "::1"]
-$([ -n "${CLIENT_MSS}" ] && echo "client_mss = \"${CLIENT_MSS}\"")
+$([ -n "${CLIENT_MSS}" ] && _client_mss_toml)
 
 # The manager does not use the engine API. Left out, the engine opens it on every
 # address, without a password, on a port that a second engine then cannot open.
@@ -5345,7 +5361,19 @@ run_doctor() {
     if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} Cloud Backups enabled (${CLOUD_BACKUP_MODE:-telegram} -> ${CLOUD_BACKUP_TARGET:-admin})"
     fi
-    if [ -n "${CLIENT_MSS:-}" ]; then
+    if [ "${REACH_WATCH_HOURS:-0}" != 0 ]; then
+        _reach_watch_load
+        # Green only after a check that worked and that saw nothing wrong
+        if [[ " ${_RW_STATE[*]} " == *" blocked "* || " ${_RW_STATE[*]} " == *" noaccess "* || "$_RW_NOTE" == *"NOT reachable"* ||
+              "$_RW_KIND" == failed || ( -n "$_RW_NOTE" && "$_RW_NOTE" != *reachable* ) ]]; then
+            echo -e "  ${YELLOW}!${NC}  Reach watch: ${_RW_NOTE} — see: mtproxymax reach watch status"
+        else
+            echo -e "  ${GREEN}${SYM_CHECK}${NC} Reach watch on${_RW_NOTE:+ (last check: ${_RW_NOTE})}"
+        fi
+    fi
+    if [ "${CLIENT_MSS:-}" = tspu-fast ]; then
+        echo -e "  ${YELLOW}!${NC}  Telemt Client MSS active (tspu-fast, experimental) — if users cannot connect with it, try: mtproxymax client-mss tspu"
+    elif [ -n "${CLIENT_MSS:-}" ]; then
         echo -e "  ${YELLOW}!${NC}  Telemt Client MSS active (${CLIENT_MSS}) — run 'mtproxymax upload-test' if upload stalls occur"
     fi
 
@@ -6431,7 +6459,7 @@ _absent_when_saved() {
 # full disk stops here with nothing changed; then the files are swapped. Sets
 # _RESTORED_COUNT. Returns 1 when the old files are still there.
 _install_state_files() {
-    local _dir="$1" _f _b _tmp _i _lock _rc=0
+    local _dir="$1" _f _b _tmp _i _lock _rc=0 _REACH_LEFT_OFF="${_REACH_LEFT_OFF:-}"
     local -a _tmps=() _targets=()
     _RESTORED_COUNT=0
     for _f in "${MIGRATION_FILES[@]}"; do
@@ -6440,6 +6468,7 @@ _install_state_files() {
         _tmp=$(_mktemp "$(dirname "$_f")") || { _rc=1; break; }
         _tmps+=("$_tmp") _targets+=("$_f")
         cat "${_dir}/${_b}" 2>/dev/null > "$_tmp" && cmp -s "${_dir}/${_b}" "$_tmp" || { _rc=1; break; }
+        [ "$_f" != "$SETTINGS_FILE" ] || _keep_local_reach "$_tmp" || { _rc=1; break; }
     done
     if [ "$_rc" -ne 0 ]; then
         rm -f "${_tmps[@]}"
@@ -6460,6 +6489,7 @@ _install_state_files() {
         rm -f "$_f" || _rc=1
     done
     _release_file_lock "$_lock"
+    _hint_reach_watch
     [ "$_rc" -eq 0 ] || log_error "Some files could not be replaced${_SAFETY_BACKUP:+. The earlier state is in ${_SAFETY_BACKUP}}"
     return "$_rc"
 }
@@ -6544,6 +6574,34 @@ _keep_local_replication() {
     local _text
     _text=$(grep -v '^REPLICATION_' "$1"; grep '^REPLICATION_' "$SETTINGS_FILE" 2>/dev/null || true)
     _replace_file_checked "$1" "${_text}"$'\n' || { log_error "Could not prepare the settings"; return 1; }
+}
+
+# The yes to "mtproxymax reach" was given for the address of one server, and a save can come
+# from another one. So settings.conf $1, which is about to be installed, brings neither the yes
+# nor the regular check along when this server has no yes of its own. $2 = always: from another
+# server in any case, then the results in the folder next to it are not taken over either.
+# Sets _REACH_LEFT_OFF to the hours when that leaves the regular check off.
+_keep_local_reach() {
+    local _text _dir="${1%/*}" _get="s/^REACH_WATCH_HOURS='\([0-9]*\)'.*/\1/p"
+    [ -f "$1" ] || return 0
+    if [ "${2:-}" != always ]; then
+        ! grep -c "^REACH_CONSENT='true'" "$SETTINGS_FILE" >/dev/null 2>&1 || return 0
+    elif [ -d "${_dir}/relay_stats" ]; then
+        rm -f "${_dir:?}/relay_stats/.reach_state"
+        [ ! -f "$_REACH_STATE" ] || cp -p "$_REACH_STATE" "${_dir}/relay_stats/" || { log_error "Could not prepare the files"; return 1; }
+    fi
+    _text=$(sed -n "$_get" "$1" | tail -n 1)
+    if [[ "$_text" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] &&
+       ! sed -n "$_get" "$SETTINGS_FILE" 2>/dev/null | grep -c '[1-9]' >/dev/null; then
+        _REACH_LEFT_OFF="$_text"
+    fi
+    _text=$(grep -v '^REACH_' "$1"; grep '^REACH_' "$SETTINGS_FILE" 2>/dev/null || true)
+    _replace_file_checked "$1" "${_text}"$'\n' || { log_error "Could not prepare the settings"; return 1; }
+}
+
+_hint_reach_watch() {
+    [ -z "${_REACH_LEFT_OFF:-}" ] ||
+        log_info "The regular reach check was on in this save. It is off here, because it sends the address of this server to check-host.net. To turn it on: mtproxymax reach watch on ${_REACH_LEFT_OFF}"
 }
 
 # The country IP lists are not part of a save or a bundle, so a new server has none
@@ -6817,6 +6875,7 @@ _apply_web_archive() (
     local merge_dirs=false was_running=false activating=false failed=false recovered=true
     [ "$mode" != restore ] || merge_dirs=true
     [ "$mode" != migrate ] || _keep_local_replication "$stage/$(basename "$SETTINGS_FILE")" || return 1
+    _keep_local_reach "$stage/$(basename "$SETTINGS_FILE")" "$([ "$mode" != migrate ] || echo always)" || return 1
     mkdir -p -- "$CONFIG_DIR" || return 1
     _take_file_lock "${INSTALL_DIR}/.secrets.lock" || { log_error "The user list is in use by another command. Try again."; return 1; }
     exec 7>>"${CONFIG_DIR}/.config.lock" || return 1
@@ -6899,6 +6958,7 @@ _apply_web_archive() (
 
     if [ "$failed" = false ]; then
         rm -rf -- "$recovery"
+        _hint_reach_watch
         return 0
     fi
 
@@ -7008,7 +7068,7 @@ _hint_web_services() {
 migrate_import() {
     check_root
     local file="$1"
-    local _force=false
+    local _force=false _REACH_LEFT_OFF=""
     [ "${2:-}" != "--force" ] || _force=true
     [ -z "$file" ] && { log_error "Usage: mtproxymax migrate import <file.tar.gz> [--force]"; return 1; }
     [ -f "$file" ] || { log_error "File not found: ${file}"; return 1; }
@@ -7034,7 +7094,8 @@ migrate_import() {
     _keep_archive_data "$tmp" || { rm -rf "$tmp"; return 1; }
 
     # Backup current state before overwriting
-    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")"; then
+    if ! _safety_backup migrate "$_force" || ! _keep_local_replication "${tmp}/$(basename "$SETTINGS_FILE")" ||
+       ! _keep_local_reach "${tmp}/$(basename "$SETTINGS_FILE")" always; then
         rm -rf "$tmp"
         return 1
     fi
@@ -7913,7 +7974,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score reach webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -8047,7 +8108,7 @@ _mtproxymax_completion() {
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "enable disable update status" -- "${cur}") )
             ;;
         client-mss)
-            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off tspu" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status off tspu tspu-fast" -- "${cur}") )
             ;;
         sni-policy)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "mask drop" -- "${cur}") )
@@ -8081,6 +8142,10 @@ _mtproxymax_completion() {
             ;;
         ip-score)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "check status" -- "${cur}") )
+            ;;
+        reach)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "ir ru tr all watch --port --json --yes" -- "${cur}") )
+            [ "$COMP_CWORD" -eq 3 ] && [ "$prev" = watch ] && COMPREPLY=( $(compgen -W "on off status" -- "${cur}") )
             ;;
         webhook)
             [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "add remove list test" -- "${cur}") )
@@ -8250,10 +8315,12 @@ run_upload_test() {
     # 1. Telemt client_mss Audit
     load_settings 2>/dev/null || true
     printf "  %-35s" "Telemt Client MSS mode:"
-    if [ -n "${CLIENT_MSS:-}" ]; then
+    if [ "${CLIENT_MSS:-}" = tspu-fast ]; then
+        echo -e "${GREEN}tspu-fast${NC} (only the first answer is cut small; uploads and downloads use normal packets)"
+    elif [ -n "${CLIENT_MSS:-}" ]; then
         echo -e "${YELLOW}${CLIENT_MSS}${NC} (anti-censorship segment sizing)"
         echo -e "    ${YELLOW}! Note:${NC} 'tspu' mode can throttle or drop large upload chunks on tunneled/wireguard paths."
-        echo -e "      If users experience upload stalls, run: ${BOLD}mtproxymax client-mss off${NC}"
+        echo -e "      If users experience upload stalls, run: ${BOLD}mtproxymax client-mss off${NC} (or try ${BOLD}tspu-fast${NC})"
         warnings=$((warnings + 1))
     else
         echo -e "${GREEN}off (disabled — max throughput default)${NC}"
@@ -8668,7 +8735,13 @@ run_client_mss() {
             echo -e "  ── ${BOLD}Telemt Client MSS Settings${NC} ──"
             if [ -n "${CLIENT_MSS:-}" ]; then
                 echo -e "  Mode:               ${GREEN}${CLIENT_MSS}${NC} (anti-censorship segment sizing)"
-                echo -e "  Generated TOML:     ${GREEN}client_mss = \"${CLIENT_MSS}\"${NC}"
+                echo -e "  Generated TOML:     ${GREEN}$(_client_mss_toml | tr '\n' ' ')${NC}"
+                case "$CLIENT_MSS" in
+                    tspu) echo -e "  Effect:             the whole connection uses tiny packets (92 bytes): slow uploads and downloads" ;;
+                    tspu-fast)
+                        echo -e "  Effect:             only the first answer of the server is cut into 92 bytes, then up to 1400"
+                        echo -e "                      ${YELLOW}Experimental.${NC} The first packet of the client is not cut, so it can hide less than tspu" ;;
+                esac
             else
                 echo -e "  Mode:               ${DIM}off / disabled${NC} (normal TCP behavior, max throughput — default)"
                 echo -e "  Generated TOML:     ${DIM}<omitted>${NC}"
@@ -8682,7 +8755,7 @@ run_client_mss() {
                 echo -e "\n  ${YELLOW}! Warning:${NC} Both Telemt client_mss and kernel clamp-mss are active."
                 echo -e "    If media downloads are slow, try turning client-mss off: ${BOLD}mtproxymax client-mss off${NC}"
             fi
-            echo -e "\n  ${DIM}Usage: mtproxymax client-mss [status|off|tspu]${NC}"
+            echo -e "\n  ${DIM}Usage: mtproxymax client-mss [status|off|tspu|tspu-fast]${NC}"
             return 0
             ;;
         off|none|clear|disable)
@@ -8705,8 +8778,19 @@ run_client_mss() {
             CLIENT_MSS="tspu"
             apply_engine_settings "Telemt client_mss set to 'tspu' (DPI / censorship circumvention mode)" || return 1
             ;;
+        tspu-fast)
+            check_root
+            load_settings 2>/dev/null || true
+            if ! confirm_settings_restart "Telemt client_mss=tspu-fast (experimental)"; then
+                return 0
+            fi
+            engine_settings_begin
+            CLIENT_MSS="tspu-fast"
+            apply_engine_settings "Telemt client_mss set to 'tspu-fast' (experimental): small packets only for the first answer, full speed after it" || return 1
+            log_info "Test it with a user in the censored network. The packets of the client are not cut in this mode; if it does not connect, go back to 'tspu'."
+            ;;
         *)
-            log_error "Usage: mtproxymax client-mss [status|off|tspu]"
+            log_error "Usage: mtproxymax client-mss [status|off|tspu|tspu-fast]"
             return 1
             ;;
     esac
@@ -10841,13 +10925,821 @@ run_ip_score() {
                 echo -e "  ${BOLD}Reputation Score:${NC} ${YELLOW}${BOLD}${score} / 100${NC}"
             fi
             echo "  ──────────────────────────────────────────────────────────────────────────────────"
-            echo -e "  ${DIM}This cannot show whether a country blocks this address. Test the link from there.${NC}\n"
+            echo -e "  ${DIM}This cannot show whether a country blocks this address. For that: mtproxymax reach${NC}\n"
             ;;
         *)
             log_error "Usage: mtproxymax ip-score [check|status]"
             return 1
             ;;
     esac
+}
+
+# ── Reach: from which countries can people open the proxy port? ───────────────
+# check-host.net has test servers ("nodes") in many countries. It gets the address and port
+# of this proxy and lets some of them open the port. Everything that it answers is outside
+# text: only known fields are used, and only with the characters that they can have.
+
+_REACH_URL="https://check-host.net"
+_REACH_STATE="${STATS_DIR}/.reach_state"
+# Control nodes: countries that do not block Telegram, in this order
+_REACH_CONTROL="de nl fi fr at ch se pl gb us ca es it cz bg hu lt md rs jp sg"
+
+# The values of the JSON text on stdin, one per line: the keys and list numbers that lead to
+# it and the value, with tabs between them. Returns 1 when the text is not complete JSON.
+_json_values() {
+    tr -d '\000-\010\013-\037\177' | LC_ALL=C grep -oE '"([^"\\]|\\.)*"|[][{}:,]|[^][{}:," 	]+' | LC_ALL=C awk '
+        function show(v,   i, p) { for (i = 1; i <= d; i++) p = p key[i] "\t"; print p v; seen = 1 }
+        function text(t) { t = substr(t, 2, length(t) - 2); gsub(/\\\//, "/", t); gsub(/\\u..../, "?", t); gsub(/\\./, " ", t); gsub(/\t/, " ", t); return t }
+        $0 == "{" || $0 == "[" { type[++d] = $0; key[d] = ($0 == "[") ? 0 : ""; name = ($0 == "{"); next }
+        $0 == "}" || $0 == "]" { if (d < 1 || type[d] != ($0 == "}" ? "{" : "[")) { bad = 1; exit }; d--; seen = 1; name = 0; next }
+        $0 == "," { if (type[d] == "[") key[d]++; else name = 1; next }
+        $0 == ":" { name = 0; next }
+        /^"/ { if (d && type[d] == "{" && name) key[d] = text($0); else show(text($0)); next }
+        d == 0 { bad = 1; exit } # text or HTML, no JSON
+        { show($0) }
+        END { exit (bad || d != 0 || !seen) }'
+}
+
+# The answer of check-host.net to path $1 as _json_values in _REACH_ANSWER. Returns 1, with
+# the reason in _REACH_ERROR.
+_reach_get() {
+    local _rc=0 _text
+    _REACH_ANSWER=""
+    # At most 1 MB, and only from there: no other address after a redirect
+    { _text=$(curl -fsS --proto '=https' --connect-timeout 8 --max-time "${2:-10}" --max-filesize 1000000 \
+        -H 'Accept: application/json' "${_REACH_URL}$1" | head -c 1000000; exit "${PIPESTATUS[0]}"); } 2>/dev/null || _rc=$?
+    case "$_rc" in
+        0) ;;
+        22) _REACH_ERROR="check-host.net refused the question. It allows only a few checks in a short time; try again later"; return 1 ;;
+        *) _REACH_ERROR="check-host.net did not answer"; return 1 ;;
+    esac
+    _REACH_ANSWER=$(printf '%s\n' "$_text" | _json_values) || {
+        _REACH_ANSWER=""
+        _REACH_ERROR="check-host.net sent an answer that this version does not understand"
+        return 1
+    }
+}
+
+# Is IPv4 address $1 in the ban list?
+_reach_is_banned() {
+    [ -s "$BANLIST_FILE" ] || return 1
+    awk -v ip="$1" '
+        function num(a,   p) { return split(a, p, ".") == 4 ? ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] : -1 }
+        BEGIN { ip = num(ip) }
+        /^[0-9.]+(\/[0-9]+)?[ \t\r]*$/ {
+            split($1, a, "/"); size = 2 ^ (32 - (a[2] == "" ? 32 : a[2]))
+            if (num(a[1]) >= 0 && int(num(a[1]) / size) == int(ip / size)) { found = 1; exit }
+        }
+        END { exit !found }' "$BANLIST_FILE"
+}
+
+# Does the country filter refuse the people of country $1? Prints how.
+_reach_country_refused() {
+    if [ "$GEOBLOCK_MODE" = whitelist ]; then
+        [[ ",${BLOCKLIST_COUNTRIES,,}," != *",$1,"* ]] || return 1
+        echo "geo-blocking, only ${BLOCKLIST_COUNTRIES^^} may connect"
+    else
+        [[ ",${BLOCKLIST_COUNTRIES,,}," == *",$1,"* ]] || return 1
+        echo "geo-blocking"
+    fi
+}
+
+# Is the country filter for the proxy ports on and working?
+_reach_geo_live() {
+    [ -n "$BLOCKLIST_COUNTRIES" ] && command -v ipset >/dev/null 2>&1 && _firewall_rule_live "${GEOBLOCK_COMMENT}(-default)?"
+}
+
+# Would the firewall of this server itself refuse node address $1? Prints the reason. $2 is
+# true when the rules of the proxy ports apply to the port, $3 when the country filter works.
+# The address of a test server often counts to another country than the one it stands in.
+_reach_refused_by() {
+    local _code _in=false
+    if _reach_is_banned "$1"; then echo "ban list"; return 0; fi
+    [ "$2" = true ] || return 1
+    if [ "${SCANNER_SHIELD_ENABLED:-false}" = true ] && ipset test "$SCANNER_SHIELD_SET" "$1" >/dev/null 2>&1; then
+        echo "scanner shield"
+        return 0
+    fi
+    [ "$3" = true ] || return 1
+    for _code in ${BLOCKLIST_COUNTRIES//,/ }; do
+        if ipset test "${GEOBLOCK_IPSET_PREFIX}${_code}" "$1" >/dev/null 2>&1; then _in=true; break; fi
+    done
+    if [ "$GEOBLOCK_MODE" = whitelist ]; then
+        [ "$_in" = false ] || return 1
+    else
+        [ "$_in" = true ] || return 1
+    fi
+    echo "geo-blocking counts their addresses to another country"
+}
+
+# Where people connect to: sets _REACH_HOST and _REACH_PORT. $1: another port than that of
+# the proxy. Returns 1, with the reason in _REACH_ERROR, when a check would make no sense.
+_reach_target() {
+    _REACH_PORT="${1:-${PROXY_PORT:-443}}"
+    if [ -f "$MAINTENANCE_FILE" ]; then
+        _REACH_ERROR="Maintenance mode is on: this server refuses everybody. Turn it off first: mtproxymax maintenance off"
+        return 1
+    fi
+    if [ -z "${1:-}" ]; then
+        if [ "$(proxy_state)" != running ]; then
+            _REACH_ERROR="The proxy is not running, so nobody can connect. See: mtproxymax status"
+            return 1
+        elif _normal_port_closed; then
+            _REACH_ERROR="Port ${_REACH_PORT} is closed, the engine has only a WEB endpoint. Check the port of your web server: mtproxymax reach --port <port>"
+            return 1
+        fi
+    fi
+    _reach_address
+}
+
+# Sets _REACH_HOST. Returns 1, with the reason in _REACH_ERROR, when check-host.net cannot
+# check the address of this server.
+_reach_address() {
+    _REACH_HOST=$(get_public_ip) || _REACH_HOST=""
+    case "$_REACH_HOST" in
+        "") _REACH_ERROR="The address of this server is not known. Set it with: mtproxymax ip <address>"; return 1 ;;
+        *:*) _REACH_ERROR="The links use an IPv6 address. This check works only with an IPv4 address or a domain"; return 1 ;;
+        0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|2[3-5][0-9].*)
+            [[ ! "$_REACH_HOST" =~ ^[0-9.]+$ ]] || {
+                _REACH_ERROR="${_REACH_HOST} is a private address that nobody can open from the internet. Set the public one: mtproxymax ip <address>"
+                return 1
+            } ;;
+    esac
+    _valid_link_address "$_REACH_HOST" || { _REACH_ERROR="'${_REACH_HOST}' is not an address. Set it with: mtproxymax ip <address>"; return 1; }
+}
+
+# Ask from the countries $@ ("all" or two-letter codes). The caller has called _reach_target
+# and has the lock. Needs up to about 40 seconds. Returns 1, with the reason in
+# _REACH_ERROR, when nothing could be checked. The result is in
+#   _REACH_CODES, _REACH_CONTROLS   the countries, and the control countries
+#   _REACH_NODES[code]              its nodes, with a space after each
+#   _REACH_NAME[code], _REACH_CITY[node], _REACH_REFUSED[code] (why this server refuses it)
+#   _REACH_RESULT[node]             ok|<milliseconds>, fail|<reason>, or nothing: no result
+#   _REACH_VERDICT[code]            see _reach_judge
+declare -A _REACH_NODES=() _REACH_NAME=() _REACH_CITY=() _REACH_REFUSED=() _REACH_RESULT=() _REACH_VERDICT=() \
+    _REACH_OK=() _REACH_BAD=()
+_reach_check() {
+    local _node _code _name _city _ip _why _k _v _n _query="" _id="" _asked="" _left _end _UPTIME _any=false
+    local _proxy_rules=false _geo=false _all=false _list
+    _REACH_CODES="" _REACH_CONTROLS="" _REACH_REPORT="" _REACH_ERROR=""
+    _REACH_NODES=() _REACH_NAME=() _REACH_CITY=() _REACH_REFUSED=() _REACH_RESULT=() _REACH_VERDICT=() _REACH_OK=() _REACH_BAD=()
+
+    _reach_get /nodes/hosts || return 1
+    _list=$(printf '%s\n' "$_REACH_ANSWER" | LC_ALL=C awk -F'\t' '
+        $1 != "nodes" || $2 !~ /^[a-z0-9][a-z0-9.-]*$/ || length($2) > 80 { next }
+        { if (!($2 in known)) { known[$2] = 1; order[++n] = $2 } }
+        $3 == "ip" && $4 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && length($4) < 16 { ip[$2] = $4 }
+        $3 == "location" && $4 == 0 && tolower($5) ~ /^[a-z][a-z]$/ { code[$2] = tolower($5) }
+        $3 == "location" && $4 == 1 { gsub(/[^A-Za-z .-]/, "", $5); name[$2] = substr($5, 1, 30) }
+        $3 == "location" && $4 == 2 { gsub(/[^A-Za-z .-]/, "", $5); city[$2] = substr($5, 1, 30) }
+        END { for (i = 1; i <= n; i++) { x = order[i]; if (code[x] && ip[x]) print x "|" code[x] "|" (name[x] ? name[x] : toupper(code[x])) "|" (city[x] ? city[x] : "-") "|" ip[x] } }')
+    [ -n "$_list" ] || { _REACH_ERROR="check-host.net sent an empty list of test servers"; return 1; }
+
+    if [ "$1" = all ]; then
+        _all=true
+        # shellcheck disable=SC2046
+        set -- $(printf '%s\n' "$_list" | cut -d'|' -f2 | sort -u)
+    fi
+    for _code in "$@"; do
+        [[ " $_REACH_CODES " == *" $_code "* ]] || _REACH_CODES+="${_REACH_CODES:+ }${_code}"
+        _REACH_NAME["$_code"]="${_code^^}"
+    done
+
+    # The rules of the proxy ports also catch ports that are redirected to them
+    # shellcheck disable=SC2046
+    if [[ " $(echo $(_firewall_ports)) " == *" $_REACH_PORT "* ]] || [ -n "$(_redirect_of "$_REACH_PORT")" ]; then _proxy_rules=true; fi
+    if [ "$_proxy_rules" = true ] && _reach_geo_live; then _geo=true; fi
+
+    # At most 5 nodes per country, without those that this server refuses itself
+    while IFS='|' read -r _node _code _name _city _ip; do
+        [[ " $_REACH_CODES $_REACH_CONTROL " == *" $_code "* ]] || continue
+        _REACH_NAME["$_code"]="$_name"
+        if [ "$_geo" = true ] && _why=$(_reach_country_refused "$_code"); then
+            _REACH_REFUSED["$_code"]="$_why" _REACH_VERDICT["$_code"]=refused
+            continue
+        fi
+        # shellcheck disable=SC2086
+        set -- ${_REACH_NODES["$_code"]:-}
+        [ "$#" -lt 5 ] || continue
+        if _why=$(_reach_refused_by "$_ip" "$_proxy_rules" "$_geo"); then
+            _REACH_REFUSED["$_code"]="$_why"
+            continue
+        fi
+        _REACH_NODES["$_code"]+="${_node} " _REACH_CITY["$_node"]="$_city"
+    done <<< "$_list"
+    for _code in $_REACH_CODES; do
+        [ -z "${_REACH_NODES["$_code"]:-}" ] || { _query+="${_REACH_NODES["$_code"]}" _any=true _REACH_REFUSED["$_code"]=""; continue; }
+        [ -n "${_REACH_VERDICT["$_code"]:-}" ] || _REACH_VERDICT["$_code"]=none
+    done
+    # Nothing to ask: every country is refused here or has no node
+    [ "$_any" = true ] || return 0
+    if [ "$_all" = false ]; then
+        for _code in $_REACH_CONTROL; do
+            [ -n "${_REACH_NODES["$_code"]:-}" ] && [[ " $_REACH_CODES " != *" $_code "* ]] || continue
+            _node="${_REACH_NODES["$_code"]%% *}"
+            _REACH_NODES["$_code"]="${_node} " _query+="${_node} "
+            _REACH_CONTROLS+="${_REACH_CONTROLS:+ }${_code}"
+            [[ "$_REACH_CONTROLS" != *" "* ]] || break
+        done
+    fi
+
+    _v=""
+    for _node in $_query; do _v+="&node=${_node}"; done
+    _reach_get "/check-tcp?host=${_REACH_HOST}:${_REACH_PORT}${_v}" 15 || return 1
+    _v=$(printf '%s\n' "$_REACH_ANSWER" | awk -F'\t' '$1 == "ok" { print $2; exit }')
+    _id=$(printf '%s\n' "$_REACH_ANSWER" | awk -F'\t' '$1 == "request_id" { print $2; exit }')
+    if [ "$_v" != 1 ] || ! [[ "$_id" =~ ^[A-Za-z0-9-]{4,64}$ ]]; then
+        _v=$(printf '%s\n' "$_REACH_ANSWER" | awk -F'\t' '$1 == "error" { gsub(/[^A-Za-z0-9 .,:_-]/, "", $NF); print substr($NF, 1, 80); exit }')
+        _REACH_ERROR="check-host.net did not accept the check${_v:+: ${_v}}"
+        return 1
+    fi
+    _REACH_REPORT="${_REACH_URL}/check-report/${_id}"
+    _asked=" $(printf '%s\n' "$_REACH_ANSWER" | awk -F'\t' '$1 == "nodes" && !s[$2]++ { print $2 }' | tr '\n' ' ') "
+
+    # A node that waits for an answer gives up after about 10 seconds
+    _read_uptime
+    _end=$((_UPTIME + 25))
+    while :; do
+        sleep 3
+        _left=false _v=false
+        if _reach_get "/check-result/${_id}" 8; then
+            _v=true
+            while IFS='|' read -r _node _k _n; do
+                [ -n "$_node" ] && [ -n "${_REACH_CITY["$_node"]:-}" ] || continue
+                _REACH_RESULT["$_node"]="${_k}|${_n}"
+            done <<< "$(printf '%s\n' "$_REACH_ANSWER" | LC_ALL=C awk -F'\t' '
+                $2 == 0 && $3 == "time" && $4 ~ /^[0-9.eE-]+$/ { printf "%s|ok|%d\n", $1, $4 * 1000 + 0.5 }
+                $2 == 0 && $3 == "error" { gsub(/[^A-Za-z0-9 .,:-]/, "", $4); print $1 "|fail|" ($4 ? substr($4, 1, 60) : "failed") }
+                $2 == 0 && $3 == "null" { print $1 "|none|" }')"
+        fi
+        for _node in $_query; do
+            if [ -z "${_REACH_RESULT["$_node"]:-}" ] && [[ "$_asked" == *" $_node "* ]]; then _left=true; break; fi
+        done
+        _read_uptime
+        [ "$_left" = true ] && [ "$_UPTIME" -lt "$_end" ] || break
+    done
+    [ ${#_REACH_RESULT[@]} -gt 0 ] || { [ -n "$_REACH_ERROR" ] || _REACH_ERROR="The test servers of check-host.net gave no result in time"; return 1; }
+    _REACH_ERROR=""
+    _reach_judge
+}
+
+# Sets _REACH_VERDICT[code] to reachable, partly, blocked, noanswer (no result), none (no
+# node there that can be asked) or refused (this server refuses the country); _REACH_OK/_REACH_BAD: its nodes that could and
+# could not connect; and _REACH_OPEN: true when anybody could connect, false when nobody
+# could (then the port is closed for everybody), "" when there is nothing to compare with
+_reach_judge() {
+    local _code _node _failed=0
+    _REACH_OPEN=""
+    for _code in $_REACH_CODES $_REACH_CONTROLS; do
+        _REACH_OK["$_code"]=0 _REACH_BAD["$_code"]=0
+        [ -z "${_REACH_VERDICT["$_code"]:-}" ] || continue
+        for _node in ${_REACH_NODES["$_code"]}; do
+            case "${_REACH_RESULT["$_node"]:-}" in
+                ok*) _REACH_OK["$_code"]=$((${_REACH_OK[$_code]} + 1)) _REACH_OPEN=true ;;
+                fail*) _REACH_BAD["$_code"]=$((${_REACH_BAD[$_code]} + 1)) ;;
+            esac
+        done
+        case "$((${_REACH_OK[$_code]} > 0))$((${_REACH_BAD[$_code]} > 0))" in
+            10) _REACH_VERDICT["$_code"]=reachable ;;
+            11) _REACH_VERDICT["$_code"]=partly ;;
+            01) _REACH_VERDICT["$_code"]=blocked _failed=$((_failed + 1)) ;;
+            *) _REACH_VERDICT["$_code"]=noanswer ;;
+        esac
+    done
+    [ -z "$_REACH_OPEN" ] || return 0
+    # Without control nodes ("all") many countries that all fail say the same
+    for _code in $_REACH_CONTROLS; do
+        [ "${_REACH_VERDICT["$_code"]}" != blocked ] || _REACH_OPEN=false
+    done
+    [ -n "$_REACH_CONTROLS" ] || [ "$_failed" -lt 3 ] || _REACH_OPEN=false
+}
+
+# Exit code for the last check: 0 reachable everywhere, 1 not, 2 not everything was checked
+_reach_exit_code() {
+    local _code _rc=0
+    for _code in $_REACH_CODES; do
+        case "${_REACH_VERDICT["$_code"]}" in
+            partly | blocked | refused) return 1 ;;
+            noanswer | none) _rc=2 ;;
+        esac
+    done
+    return "$_rc"
+}
+
+# One word for the whole check
+_reach_overall() {
+    local _rc=0
+    if [ "${_REACH_OPEN:-}" = false ]; then echo closed; return 0; fi
+    _reach_exit_code || _rc=$?
+    case "$_rc" in 0) echo reachable ;; 1) echo not_everywhere ;; *) echo incomplete ;; esac
+}
+
+_reach_names() {
+    local _code _out=""
+    for _code in "$@"; do _out+="${_out:+, }${_REACH_NAME["$_code"]}"; done
+    printf '%s' "$_out"
+}
+
+_reach_show() {
+    local _code _node _r _n _of _weak="" _bad="" _refused="" _line
+    echo ""
+    echo -e "  ${BOLD}${_REACH_HOST}:${_REACH_PORT}${NC}, asked by check-host.net at $(date '+%Y-%m-%d %H:%M')"
+    echo ""
+    for _code in $_REACH_CODES $_REACH_CONTROLS; do
+        _n=$((${_REACH_OK[$_code]:-0} + ${_REACH_BAD[$_code]:-0}))
+        _of="${_REACH_OK["$_code"]:-0} of ${_n} nodes connected"
+        _line="${_REACH_NAME["$_code"]}"
+        [[ " $_REACH_CONTROLS " != *" $_code "* ]] || _line+=" (control)"
+        printf -v _line '%-22s' "$_line"
+        case "${_REACH_VERDICT["$_code"]}" in
+            reachable) echo -e "  ${GREEN}${SYM_CHECK}${NC} ${_line} ${GREEN}reachable${NC}: ${_of}" ;;
+            partly) echo -e "  ${YELLOW}!${NC} ${_line} ${YELLOW}partly reachable${NC}: ${_of}" ;;
+            blocked) echo -e "  ${RED}${SYM_CROSS}${NC} ${_line} ${RED}NOT reachable${NC}: ${_of}" ;;
+            refused) echo -e "  ${RED}${SYM_CROSS}${NC} ${_line} ${RED}refused by this server itself${NC} (${_REACH_REFUSED["$_code"]}), so not asked" ;;
+            none)
+                if [ -n "${_REACH_REFUSED["$_code"]:-}" ]; then
+                    echo -e "  ${YELLOW}?${NC} ${_line} not checked: this server refuses the test servers there (${_REACH_REFUSED["$_code"]})"
+                else
+                    echo -e "  ${YELLOW}?${NC} ${_line} not checked: check-host.net has no test server there"
+                fi ;;
+            *) echo -e "  ${YELLOW}?${NC} ${_line} no result from its test servers" ;;
+        esac
+        for _node in ${_REACH_NODES["$_code"]:-}; do
+            _r="${_REACH_RESULT["$_node"]:-}"
+            case "$_r" in
+                ok*) _r="connected in ${_r#*|} ms" ;;
+                fail*) _r="${_r#*|}" ;;
+                *) _r="no result" ;;
+            esac
+            printf '          %-20s %s\n' "${_REACH_CITY["$_node"]}" "$_r"
+        done
+        [[ " $_REACH_CONTROLS " != *" $_code "* ]] || continue
+        [ "$_n" -ne 1 ] || _weak+=" $_code"
+        [ "${_REACH_VERDICT["$_code"]}" != blocked ] || _bad+=" $_code"
+        [ "${_REACH_VERDICT["$_code"]}" != refused ] || _refused+=" $_code"
+    done
+    echo ""
+    # shellcheck disable=SC2086
+    if [ "${_REACH_OPEN:-}" = false ]; then
+        echo -e "  ${RED}${BOLD}The port is closed for everybody${NC}, also for countries that block nothing."
+        echo -e "  That is this server or a firewall in front of it (security group of the provider), not censorship."
+    elif [ -n "$_bad" ]; then
+        if [ "${_REACH_OPEN:-}" = true ]; then
+            echo -e "  ${RED}${BOLD}Probably blocked in: $(_reach_names $_bad).${NC} Other countries can open the port."
+            echo -e "  What can help there: another port, or a new IP address for this server."
+        else
+            echo -e "  ${YELLOW}Nobody could connect, and no control node in another country gave a result.${NC}"
+            echo -e "  So this can be a block, or a port that is closed for everybody."
+        fi
+    fi
+    # shellcheck disable=SC2086
+    [ -z "$_refused" ] || echo -e "  ${YELLOW}People in $(_reach_names $_refused) cannot connect because of a rule on this server.${NC} See: mtproxymax geoblock list"
+    # shellcheck disable=SC2086
+    set -- $_weak
+    if [ "$#" -gt 5 ]; then
+        echo -e "  ${YELLOW}Weak evidence for $# countries:${NC} only one test server there gave a result."
+    elif [ "$#" -gt 0 ]; then
+        echo -e "  ${YELLOW}Weak evidence for $(_reach_names "$@"):${NC} only one test server there gave a result."
+    fi
+    # Nothing was asked
+    [ -n "$_REACH_REPORT" ] || { echo ""; return 0; }
+    echo -e "  ${DIM}An open port is no proof that Telegram works through it. The test servers are in data${NC}"
+    echo -e "  ${DIM}centres: home and mobile networks can be blocked more, or less. Ask somebody there too.${NC}"
+    echo -e "  ${DIM}Report (everybody with this address can open it): ${_REACH_REPORT}${NC}"
+    echo ""
+}
+
+_reach_json() {
+    local _code _node _r _sep="" _nsep _control
+    printf '{"ok":true,"host":"%s","port":%s,"checked_at":"%s","result":"%s","closed_for_everybody":%s,"report":"%s","countries":[' \
+        "$(_json_escape "$_REACH_HOST")" "$_REACH_PORT" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(_reach_overall)" \
+        "$([ "${_REACH_OPEN:-}" = false ] && echo true || echo false)" "$(_json_escape "$_REACH_REPORT")"
+    for _code in $_REACH_CODES $_REACH_CONTROLS; do
+        _control=false
+        [[ " $_REACH_CONTROLS " != *" $_code "* ]] || _control=true
+        printf '%s{"code":"%s","name":"%s","control":%s,"verdict":"%s","connected":%d,"failed":%d,"refused_by":"%s","nodes":[' "$_sep" \
+            "$_code" "$(_json_escape "${_REACH_NAME["$_code"]}")" "$_control" "${_REACH_VERDICT["$_code"]}" \
+            "${_REACH_OK["$_code"]:-0}" "${_REACH_BAD["$_code"]:-0}" "$(_json_escape "${_REACH_REFUSED["$_code"]:-}")"
+        _sep="," _nsep=""
+        for _node in ${_REACH_NODES["$_code"]:-}; do
+            _r="${_REACH_RESULT["$_node"]:-}"
+            printf '%s{"node":"%s","city":"%s",' "$_nsep" "$_node" "$(_json_escape "${_REACH_CITY["$_node"]}")"
+            case "$_r" in
+                ok*) printf '"connected":true,"ms":%s}' "${_r#*|}" ;;
+                fail*) printf '"connected":false,"error":"%s"}' "$(_json_escape "${_r#*|}")" ;;
+                *) printf '"connected":null}' ;;
+            esac
+            _nsep=","
+        done
+        printf ']}'
+    done
+    printf ']}\n'
+}
+
+# May the address of this server be sent to check-host.net? Asked once and stored. $1: true
+# when the caller has a yes already (--yes). $2: true when nobody can be asked. Returns 1
+# without a yes.
+_reach_consent() {
+    local _reply
+    [ "${REACH_CONSENT:-false}" != true ] || return 0
+    if [ "$1" != true ]; then
+        if [ "${2:-false}" = true ] || { [ "${_IN_MENU:-false}" != true ] && ! [ -t 0 ]; }; then
+            _REACH_ERROR="This sends ${_REACH_HOST:-the address of this server} and the port to check-host.net, a public test service. If that is fine, add --yes (needed only once)"
+            return 1
+        fi
+        echo ""
+        echo -e "  This sends the address and port of your proxy${_REACH_HOST:+ (${BOLD}${_REACH_HOST}:${_REACH_PORT}${NC})} to ${BOLD}check-host.net${NC},"
+        echo -e "  a public test service of somebody else. Its test servers in other countries then try"
+        echo -e "  to open the port. No keys, users or links are sent. The answer is remembered."
+        echo -en "  ${BOLD}Send it? [y/N]:${NC} "
+        read -r _reply || { _reply=""; echo ""; }
+        [[ "$_reply" =~ ^[yY]([eE][sS])?$ ]] || { _REACH_ERROR="Cancelled. Nothing was sent"; return 1; }
+    fi
+    REACH_CONSENT=true
+    save_settings || true
+}
+
+run_reach() {
+    local _port="" _json=false _yes=false _lock _rc=0 _a _codes=""
+    if [ "${1:-}" = watch ]; then shift; _reach_watch "$@"; return; fi
+    # Here 1 means "not reachable", so everything else that goes wrong is 2
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --json) _json=true ;;
+            -y | --yes) _yes=true ;;
+            --port) _port="${2:-}"; shift; validate_port "$_port" || { log_error "--port needs a number from 1 to 65535"; return 2; } ;;
+            --port=*) _port="${1#*=}"; validate_port "$_port" || { log_error "--port needs a number from 1 to 65535"; return 2; } ;;
+            *)
+                [[ "$1" == *[!,\ ]* ]] || { log_error "A country code is empty. Nothing was checked"; return 2; }
+                for _a in ${1//,/ }; do
+                    _a="${_a,,}"
+                    [ "$_a" != uk ] || _a=gb
+                    [[ "$_a" =~ ^([a-z][a-z]|all)$ ]] || {
+                        log_error "'${1}' is not a country code. Usage: mtproxymax reach [ir|ru|tr|all|<country codes>] [--port N] [--json] [--yes]"
+                        return 2
+                    }
+                    _codes+=" $_a"
+                done ;;
+        esac
+        [ "$#" -eq 0 ] || shift
+    done
+    [[ " $_codes " != *" all "* ]] || _codes=all
+    (check_root) || return 2
+    load_settings || return 2
+
+    _REACH_ERROR="" _lock=""
+    if ! _reach_target "$_port" || ! _reach_consent "$_yes" "$_json"; then _rc=2
+    else
+        if [ "$_json" = false ]; then
+            [ -z "$_port" ] || _port_listening "$_port" || [ -n "$(_redirect_of "$_port")" ] ||
+                log_warn "Nothing on this server listens on port ${_port}."
+            log_info "Sending ${_REACH_HOST}:${_REACH_PORT} to check-host.net. The answer takes up to 40 seconds..."
+        fi
+        mkdir -p "$STATS_DIR" 2>/dev/null || true
+        if ! _take_file_lock "${STATS_DIR}/.reach.lock" 60; then
+            _REACH_ERROR="Another check is running. Try again in a minute" _rc=2
+        else
+            _lock="$_LOCK_FD"
+            # shellcheck disable=SC2086
+            _reach_check ${_codes:-ir ru} || _rc=2
+            _release_file_lock "$_lock"
+        fi
+    fi
+    if [ "$_rc" -ne 0 ]; then
+        if [ "$_json" = true ]; then printf '{"ok":false,"error":"%s"}\n' "$(_json_escape "$_REACH_ERROR")"
+        else log_error "${_REACH_ERROR}."; fi
+        return 2
+    fi
+    if [ "$_json" = true ]; then _reach_json; else _reach_show; fi
+    _reach_exit_code
+}
+
+# ── The regular check. The state file has these lines:
+#   checked|<time>|<normal, confirm or failed>|<result in words>
+#   c|<code>|<name>|<state>|<the same as Telegram was told>|<... the webhooks>|<new state to confirm>|<since>
+# The states: ok; blocked: only other countries can connect; noaccess: nobody there can, and
+# there was no other country to compare with, so it is a block or a closed port
+declare -A _RW_NAME=() _RW_STATE=() _RW_TOLD=() _RW_HOOKS=() _RW_NEW=() _RW_SINCE=()
+_reach_watch_load() {
+    local _k _a _b _c _d _e _f _g
+    _RW_CHECKED=0 _RW_KIND="" _RW_NOTE="" _RW_CODES=""
+    _RW_NAME=() _RW_STATE=() _RW_TOLD=() _RW_HOOKS=() _RW_NEW=() _RW_SINCE=()
+    [ -r "$_REACH_STATE" ] || return 0
+    while IFS='|' read -r _k _a _b _c _d _e _f _g; do
+        case "$_k" in
+            checked)
+                [[ "$_a" =~ ^[1-9][0-9]{0,11}$ ]] || continue
+                _RW_CHECKED="$_a" _RW_KIND="$_b" _RW_NOTE="$_c" ;;
+            c)
+                [[ "$_a" =~ ^[a-z][a-z]$ ]] || continue
+                [[ "$_g" =~ ^[1-9][0-9]{0,11}$ ]] || _g=0
+                _RW_CODES+="${_RW_CODES:+ }${_a}"
+                _RW_NAME["$_a"]="$_b" _RW_STATE["$_a"]="$_c" _RW_TOLD["$_a"]="$_d" _RW_HOOKS["$_a"]="$_e" _RW_NEW["$_a"]="$_f" _RW_SINCE["$_a"]="$_g" ;;
+        esac
+    done < "$_REACH_STATE"
+}
+
+_reach_watch_save() {
+    local _c _text="checked|${_RW_CHECKED}|${_RW_KIND}|${_RW_NOTE//[|$'\n']/ }"$'\n'
+    for _c in $_RW_CODES; do
+        _text+="c|${_c}|${_RW_NAME["$_c"]}|${_RW_STATE["$_c"]}|${_RW_TOLD["$_c"]}|${_RW_HOOKS["$_c"]}|${_RW_NEW["$_c"]}|${_RW_SINCE["$_c"]}"$'\n'
+    done
+    # Never create the folder again after an uninstall
+    [ -d "$STATS_DIR" ] || return 1
+    _replace_file_checked "$_REACH_STATE" "$_text"
+}
+
+# Seconds from the last check to the next one: 10 minutes to confirm a change (the sweep
+# comes every 5), half an hour after a check that did not work
+_reach_watch_wait() {
+    case "$_RW_KIND" in
+        confirm) _RW_WAIT=540 ;;
+        failed) _RW_WAIT=1800 ;;
+        *) _RW_WAIT=$((REACH_WATCH_HOURS * 3600 - 60)) ;;
+    esac
+}
+
+# Is there news that did not get out, because Telegram was not reachable?
+_reach_watch_untold() {
+    local _c
+    for _c in $_RW_CODES; do
+        [ "${_RW_STATE["$_c"]}" = "${_RW_TOLD["$_c"]}" ] && [ "${_RW_STATE["$_c"]}" = "${_RW_HOOKS["$_c"]}" ] || return 0
+    done
+    return 1
+}
+
+# Called by every sweep while the watch is on. The check takes up to a minute, so it runs on
+# its own. It must not keep the lock (fd 7) of the background service open.
+_reach_watch_if_due() {
+    [ "${REACH_CONSENT:-false}" = true ] || return 0
+    _reach_watch_load
+    _reach_watch_wait
+    ! _is_recent "$_RW_CHECKED" "$_RW_WAIT" || _reach_watch_untold || return 0
+    "${INSTALL_DIR}/mtproxymax" reach watch run </dev/null >/dev/null 2>&1 7>&- &
+}
+
+# One regular check. An alert needs the same new result in two checks in a row.
+_reach_watch_run() {
+    local _lock _rc=0
+    [ "${REACH_WATCH_HOURS:-0}" != 0 ] && [ "${REACH_CONSENT:-false}" = true ] || return 0
+    [ -d "$STATS_DIR" ] || { [ -d "$INSTALL_DIR" ] && mkdir -p "$STATS_DIR"; } || return 1
+    _take_file_lock "${STATS_DIR}/.reach.lock" 1 || return 0
+    _lock="$_LOCK_FD"
+    _reach_watch_locked || _rc=1
+    _release_file_lock "$_lock"
+    return "$_rc"
+}
+
+_reach_watch_locked() {
+    local _c _v _now _kind=normal
+    _reach_watch_load
+    _reach_watch_wait
+    if _is_recent "$_RW_CHECKED" "$_RW_WAIT"; then
+        if _reach_watch_untold; then _reach_watch_tell; fi
+        return 0
+    fi
+
+    # Noted first as failed: a check that is cut off is not repeated every 5 minutes, and with
+    # a full disk nothing is sent
+    _now=$(date +%s)
+    _RW_CHECKED="$_now" _RW_KIND=failed _RW_NOTE="No result yet: a check is running, or it was cut off"
+    _reach_watch_save || return 1
+    if ! _reach_target || ! _reach_check ir ru; then
+        _RW_NOTE="$_REACH_ERROR"
+        _reach_watch_save || true
+        return 0
+    fi
+
+    for _c in $_REACH_CODES; do
+        if [[ " $_RW_CODES " != *" $_c "* ]]; then
+            _RW_CODES+="${_RW_CODES:+ }${_c}"
+            _RW_STATE["$_c"]="" _RW_TOLD["$_c"]="" _RW_HOOKS["$_c"]="" _RW_NEW["$_c"]="" _RW_SINCE["$_c"]=0
+        fi
+        _RW_NAME["$_c"]="${_REACH_NAME["$_c"]}"
+        # Only clear results count. A port that is closed for everybody is not blocked there.
+        _v=""
+        case "${_REACH_VERDICT["$_c"]}" in
+            reachable) _v=ok ;;
+            blocked) case "$_REACH_OPEN" in true) _v=blocked ;; "") _v=noaccess ;; esac ;;
+        esac
+        if [ -z "$_v" ] || [ "$_v" = "${_RW_STATE["$_c"]}" ]; then
+            _RW_NEW["$_c"]=""
+        elif [ -n "${_RW_STATE["$_c"]}" ] && [ "$_v" != ok ] && [ "${_RW_STATE["$_c"]}" != ok ]; then
+            # Still no connection from there, only the comparison is another one: no news
+            [ "${_RW_TOLD["$_c"]}" = ok ] || _RW_TOLD["$_c"]="$_v"
+            [ "${_RW_HOOKS["$_c"]}" = ok ] || _RW_HOOKS["$_c"]="$_v"
+            _RW_STATE["$_c"]="$_v" _RW_NEW["$_c"]=""
+        elif [ -z "${_RW_STATE["$_c"]}" ]; then
+            _RW_STATE["$_c"]="$_v" _RW_TOLD["$_c"]="$_v" _RW_HOOKS["$_c"]="$_v" _RW_NEW["$_c"]="" _RW_SINCE["$_c"]="$_now"
+        elif [ -n "${_RW_NEW["$_c"]}" ]; then
+            _RW_STATE["$_c"]="$_v" _RW_NEW["$_c"]="" _RW_SINCE["$_c"]="$_now"
+        else
+            _RW_NEW["$_c"]="$_v" _kind=confirm
+        fi
+    done
+    _RW_KIND="$_kind"
+    _RW_NOTE=$(_reach_watch_words)
+    _reach_watch_tell
+}
+
+# Save the state and send what Telegram and the webhooks do not know yet. When Telegram does
+# not take it, the next sweep tries again.
+_reach_watch_tell() {
+    local _to _c _v _msg _icon _text
+    # Without the note the same alert would come again and again
+    _reach_watch_save || return 1
+    _reach_watch_untold || return 0
+    [ -n "${_REACH_HOST:-}" ] || _REACH_HOST=$(get_public_ip) || _REACH_HOST="this server"
+    for _to in telegram webhooks; do
+        _msg=""
+        for _c in $_RW_CODES; do
+            if [ "$_to" = telegram ]; then _v="${_RW_TOLD["$_c"]}"; else _v="${_RW_HOOKS["$_c"]}"; fi
+            [ "$_v" != "${_RW_STATE["$_c"]}" ] || continue
+            case "${_RW_STATE["$_c"]}" in
+                blocked) _icon="🔴" _text="cannot open the port any more. Other countries can, so it is probably blocked there." ;;
+                noaccess) _icon="🔴" _text="cannot open the port any more. There was no other country to compare with, so either it is blocked there, or the port is closed for everybody." ;;
+                *) _icon="🟢" _text="can open the port again." ;;
+            esac
+            [ "$((${_REACH_OK[$_c]:-1} + ${_REACH_BAD[$_c]:-1}))" -ne 1 ] || _text+=" (Weak evidence: only one test server there gave a result.)"
+            _msg+="\n${_icon} *${_RW_NAME["$_c"]}* ${_text}"
+        done
+        [ -n "$_msg" ] || continue
+        if [ "${TELEGRAM_ALERTS_ENABLED:-true}" = true ]; then
+            _msg="🌍 *Reach of* $(escape_md "${_REACH_HOST}:${PROXY_PORT:-443}")\n${_msg}\n\nSeen in two checks by check-host.net. Its test servers are in data centres; home networks can differ. More: mtproxymax reach"
+            if [ "$_to" = webhooks ]; then
+                webhook_send "$(printf '%b' "$_msg")" 2>/dev/null || true
+            elif [ "${TELEGRAM_ENABLED:-false}" = true ]; then
+                telegram_send_message "$_msg" >/dev/null 2>&1 || continue
+            fi
+        fi
+        for _c in $_RW_CODES; do
+            if [ "$_to" = telegram ]; then _RW_TOLD["$_c"]="${_RW_STATE["$_c"]}"; else _RW_HOOKS["$_c"]="${_RW_STATE["$_c"]}"; fi
+        done
+    done
+    _reach_watch_save
+}
+
+# The last check in words, e.g. "Iran: NOT reachable, Russia: reachable"
+_reach_watch_words() {
+    local _c _w _out=""
+    if [ "$_REACH_OPEN" = false ]; then echo "The port is closed for everybody (this server or a firewall in front of it)"; return 0; fi
+    for _c in $_REACH_CODES; do
+        case "${_REACH_VERDICT["$_c"]}" in
+            reachable) _w="reachable" ;;
+            partly) _w="partly reachable" ;;
+            blocked) _w="NOT reachable" ;;
+            refused) _w="refused by this server (${_REACH_REFUSED["$_c"]})" ;;
+            none) _w="not checked${_REACH_REFUSED["$_c"]:+, this server refuses its test servers (${_REACH_REFUSED["$_c"]})}" ;;
+            *) _w="no result" ;;
+        esac
+        _out+="${_out:+, }${_REACH_NAME["$_c"]}: ${_w}"
+    done
+    printf '%s\n' "$_out"
+}
+
+# What the regular check cannot see because of the country filter of this server, one sentence
+# per line
+_reach_watch_limits() {
+    local _c _refused=0
+    _reach_geo_live || return 0
+    for _c in ir:Iran ru:Russia; do
+        _reach_country_refused "${_c%:*}" >/dev/null || continue
+        echo "${_c#*:} is not checked, because this server refuses it itself (geo-blocking)."
+        _refused=$((_refused + 1))
+    done
+    [ "$_refused" -lt 2 ] || { echo "So nothing can be checked, and no alert can come."; return 0; }
+    for _c in $_REACH_CONTROL; do _reach_country_refused "$_c" >/dev/null || return 0; done
+    echo "This server lets in none of the countries to compare with (geo-blocking). So an alert can mean a block, or a port that is closed for everybody."
+}
+
+_reach_watch() {
+    local _action="${1:-status}" _hours _c _w _was _yes=false
+    case "$_action" in
+        run)
+            # Internal, started by the sweep
+            check_root
+            load_settings
+            _reach_watch_run
+            ;;
+        on | enable)
+            check_root
+            load_settings || return 1
+            shift
+            _hours=6
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -y | --yes) _yes=true ;;
+                    *)
+                        _valid_uint_limit "$1" 24 && [ "$_VALID_VALUE" -ge 1 ] || { log_error "'${1}' is not a number of hours from 1 to 24. Usage: mtproxymax reach watch on [hours]"; return 1; }
+                        _hours="$_VALID_VALUE" ;;
+                esac
+                shift
+            done
+            _REACH_PORT="${PROXY_PORT:-443}"
+            _reach_address || { log_error "${_REACH_ERROR}. Nothing was changed."; return 1; }
+            _reach_consent "$_yes" || { log_error "${_REACH_ERROR}."; return 1; }
+            _was="${REACH_WATCH_HOURS:-0}"
+            REACH_WATCH_HOURS="$_hours"
+            save_settings || return 1
+            # Old results would look like a change
+            [ "$_was" != 0 ] || rm -f "$_REACH_STATE"
+            log_success "Reach watch is on: every ${_hours} hour(s) check-host.net opens the proxy port from Iran and Russia"
+            log_info "The first check notes how it is now. After that you get an alert when a country is blocked or free again, seen in two checks about 10 minutes apart."
+            _reach_target || log_warn "At the moment nothing can be checked: ${_REACH_ERROR}. No alert can come until that is solved."
+            while IFS= read -r _w; do [ -z "$_w" ] || log_warn "$_w"; done <<< "$(_reach_watch_limits)"
+            if { [ "${TELEGRAM_ENABLED:-false}" != true ] && [ ! -s "${INSTALL_DIR}/webhooks.conf" ]; } || [ "${TELEGRAM_ALERTS_ENABLED:-true}" != true ]; then
+                log_warn "Nobody gets an alert: set up the Telegram bot (mtproxymax telegram setup) or a webhook, with alerts on. The result is also in: mtproxymax reach watch status"
+            fi
+            telegram_service_running || log_warn "The background service that does the checks is not running. Start it with: $(_service_start_cmd mtproxymax-telegram)"
+            ;;
+        off | disable)
+            check_root
+            load_settings || return 1
+            REACH_WATCH_HOURS=0
+            save_settings || return 1
+            rm -f "$_REACH_STATE"
+            log_success "Reach watch is off. Nothing is sent to check-host.net any more, except when you run 'mtproxymax reach'."
+            ;;
+        status)
+            load_settings
+            _reach_watch_load
+            echo -e "\n  ${BOLD}Reach watch${NC} (Iran and Russia, by check-host.net)\n"
+            if [ "${REACH_WATCH_HOURS:-0}" = 0 ]; then
+                echo -e "  Status:      ${YELLOW}OFF${NC}"
+            else
+                echo -e "  Status:      ${GREEN}ON${NC}, every ${REACH_WATCH_HOURS} hour(s)"
+                if [ "$_RW_CHECKED" = 0 ]; then
+                    echo -e "  Last check:  none yet. The first one comes within 5 minutes"
+                else
+                    _reach_watch_wait
+                    echo -e "  Last check:  $(_local_from_epoch "$_RW_CHECKED" '+%Y-%m-%d %H:%M'), next about $(_local_from_epoch "$((_RW_CHECKED + _RW_WAIT + 60))" '+%H:%M')"
+                    echo -e "  Result:      ${_RW_NOTE}"
+                fi
+                while IFS= read -r _w; do [ -z "$_w" ] || echo -e "  ${YELLOW}!${NC} ${_w}"; done <<< "$(_reach_watch_limits)"
+                # The last check can have no clear result, so this can differ from it
+                [ -z "$_RW_CODES" ] || echo -e "\n  Last clear result (a change counts when two checks see it):"
+                for _c in $_RW_CODES; do
+                    case "${_RW_STATE["$_c"]}" in
+                        ok) _w="${GREEN}reachable${NC}" ;;
+                        blocked) _w="${RED}NOT reachable${NC}" ;;
+                        noaccess) _w="${RED}NOT reachable${NC} (blocked there, or closed for everybody)" ;;
+                        *) _w="not known yet"; _RW_SINCE["$_c"]=0 ;;
+                    esac
+                    [ "${_RW_SINCE["$_c"]}" = 0 ] || _w+=" since $(_local_from_epoch "${_RW_SINCE["$_c"]}" '+%Y-%m-%d %H:%M')"
+                    [ -z "${_RW_NEW["$_c"]}" ] || _w+=", the last check saw a change; a second one confirms it"
+                    printf '  %-12s %b\n' "${_RW_NAME["$_c"]}:" "$_w"
+                done
+            fi
+            echo -e "\n  ${DIM}Usage: mtproxymax reach watch [on <hours>|off|status]${NC}\n"
+            ;;
+        *)
+            log_error "Usage: mtproxymax reach watch [on <hours 1-24>|off|status]"
+            return 1
+            ;;
+    esac
+}
+
+show_reach_menu() {
+    local _choice _codes _hours
+    while true; do
+        load_settings
+        clear_screen
+        draw_header "REACH: WHO CAN OPEN THE PORT?"
+        echo ""
+        echo -e "  ${DIM}Test servers of check-host.net in other countries open port ${PROXY_PORT:-443} of this proxy.${NC}"
+        echo ""
+        echo -e "  Regular check: $([ "${REACH_WATCH_HOURS:-0}" = 0 ] && echo "${YELLOW}OFF${NC}" || echo "${GREEN}ON${NC}, every ${REACH_WATCH_HOURS} hour(s)")"
+        echo ""
+        echo -e "  ${DIM}[1]${NC} Check now from Iran and Russia"
+        echo -e "  ${DIM}[2]${NC} Check now from other countries"
+        echo -e "  ${DIM}[3]${NC} Turn the regular check with alerts $([ "${REACH_WATCH_HOURS:-0}" = 0 ] && echo on || echo off)"
+        echo -e "  ${DIM}[4]${NC} Result of the regular check"
+        echo -e "  ${DIM}[0]${NC} Back"
+        _choice=$(read_choice "Choice" "0")
+        case "$_choice" in
+            1) run_reach || true; press_any_key ;;
+            2)
+                echo -en "  ${BOLD}Country codes (e.g. tr ae pk), or all:${NC} "
+                read -r _codes || { _prompt_cancelled; continue; }
+                [ -n "$_codes" ] || continue
+                # No options from here
+                _codes="${_codes//-/_}"
+                run_reach "$_codes" || true
+                press_any_key
+                ;;
+            3)
+                if [ "${REACH_WATCH_HOURS:-0}" != 0 ]; then _reach_watch off || true; press_any_key; continue; fi
+                echo -en "  ${BOLD}Every how many hours, 1-24 [6]:${NC} "
+                read -r _hours || { _prompt_cancelled; continue; }
+                _hours="${_hours//-/_}"
+                _reach_watch on "${_hours:-6}" || true
+                press_any_key
+                ;;
+            4) _reach_watch status; press_any_key ;;
+            0|"") return ;;
+            *) ;;
+        esac
+    done
 }
 
 # ── Suite 4: Enterprise DevOps & Autonomous Resilience Suite ───────────────────
@@ -11974,7 +12866,7 @@ run_cert_check() {
 _CLONE_SKIP_KEYS=" CUSTOM_IP PROXY_BIND_IPV4 PROXY_BIND_IPV6 REPLICATION_ENABLED REPLICATION_ROLE
  REPLICATION_SYNC_INTERVAL REPLICATION_SSH_PORT REPLICATION_SSH_USER REPLICATION_DELETE_EXTRA
  REPLICATION_SSH_KEY_PATH REPLICATION_EXCLUDE REPLICATION_RESTART_ON_CHANGE REPLICATION_LOG
- TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND "
+ TELEGRAM_ENABLED DDNS_ENABLED PORTAL_ENABLED WEBUI_ENABLED WEBUI_BIND REACH_CONSENT REACH_WATCH_HOURS "
 # Settings that give access to an account
 _CLONE_SECRET_KEYS=" TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DDNS_CF_TOKEN DDNS_CF_ZONE_ID DDNS_RECORD_NAME "
 
@@ -18411,12 +19303,13 @@ mp_fleet|Global federation fleet dashboard
 mp_voucher|Generate or list vouchers
 reply|Reply to a support ticket (usage: /reply <chat_id> <message>)"
 
-# Superadmins additionally get the four commands _process_cmd gates on role.
+# Superadmins additionally get the commands _process_cmd gates on role.
 TG_CMDS_SUPERADMIN="${TG_CMDS_ADMIN}
 mp_remove|Remove or revoke a secret (usage: /mp_remove <label>)
 mp_restart|Restart the proxy
 mp_update|Check for and apply updates
-mp_lockdown|Emergency lockdown toggle (usage: /mp_lockdown on/off)"
+mp_lockdown|Emergency lockdown toggle (usage: /mp_lockdown on/off)
+mp_reach|From which countries can the proxy port be opened (usage: /mp_reach ir ru)"
 
 # Render a "command|description" table as the JSON array the Bot API expects.
 _tg_commands_json() {
@@ -18992,7 +19885,7 @@ load_tg_settings() {
                 TELEGRAM_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
-                LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|DDNS_ENABLED|DDNS_RECORD_NAME)
+                LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|REACH_CONSENT|DDNS_ENABLED|DDNS_RECORD_NAME)
                     printf -v "$key" '%s' "$val" ;;
             esac
         fi
@@ -20645,6 +21538,22 @@ _process_cmd() {
             _tg_update_card "" "$(_tg_check_update)"
             tg_send_to_kb "$chat_id" "${hdr}${_TG_CARD}" "$(_kb_json)"
             ;;
+        /mp_reach|/mp_reach\ *)
+            [ "$role" != "superadmin" ] && { tg_send_to "$chat_id" "${hdr}⛔ Permission denied: superadmin required."; return; }
+            load_tg_settings
+            local _codes; _codes=$(printf '%s' "${rest,,}" | tr -s ', ' '-')
+            _codes="${_codes:-ir-ru}"
+            if ! [[ "$_codes" =~ ^(all|[a-z][a-z](-[a-z][a-z]){0,9})$ ]]; then
+                tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_reach [country codes, at most 10], for example: /mp\\_reach ir tr"
+            elif [ "${REACH_CONSENT:-false}" = "true" ]; then
+                _tg_reach "$chat_id" "$_codes" || true
+            else
+                _UI_ROLE="$role"
+                _kb_reset
+                _kb_row "✅ Yes, check|c:reach:${_codes}" "❌ Cancel|m"
+                tg_send_to_kb "$chat_id" "${hdr}🌍 *Check the reach?*\n\n${_REACH_NOTE}" "$(_kb_json)"
+            fi
+            ;;
         /mp_limits|/mp_limits\ *)
             load_tg_settings
             [ ! -f "$SECRETS_FILE" ] && { tg_send_to "$chat_id" "${hdr}📋 No secrets configured."; return; }
@@ -20786,7 +21695,7 @@ _process_cmd() {
             _tg_broadcast "$chat_id" "$rest"
             ;;
         /mp_help|/mp_help\ *)
-            tg_send_to_kb "$chat_id" "${hdr}📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR (one user: /mp\_link <label>)\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
+            tg_send_to_kb "$chat_id" "${hdr}📋 *MTProxyMax Commands (${VERSION})*\n\n*Public Self-Service:*\n/start — Self-service onboarding\n/my\_status <label> — Check data quota & expiry\n/voucher <code> — Redeem voucher code\n/support <msg> — Send ticket to helpdesk\n\n*Admin Control Plane:*\n/mp\_fleet — Global Federation Fleet Dashboard\n/mp\_voucher create <cnt> <qta> <dys> — Generate vouchers\n/mp\_voucher list — List vouchers\n/mp\_status — Proxy status\n/mp\_secrets — List secrets\n/mp\_link — Get proxy links + QR (one user: /mp\_link <label>)\n/mp\_add <label> — Add secret\n/mp\_remove / /mp\_revoke <label> — Remove secret\n/mp\_rotate <label> — Rotate secret\n/mp\_enable <label> — Enable secret\n/mp\_disable <label> — Disable secret\n/mp\_limits — Show user limits\n/mp\_setlimit — Set user limits\n/mp\_upstreams — List upstreams\n/mp\_traffic — Traffic report\n/mp\_health — Health check\n/mp\_reach [countries] — Who can open the port\n/mp\_lockdown [on|off] — Emergency shield\n/mp\_digest — System digest report\n/mp\_broadcast <msg> — Broadcast to all users\n/reply <chat\_id> <msg> — Reply to support ticket\n/mp\_restart — Restart proxy\n/mp\_update — Check for updates\n/mp\_help — This help" "$(_tg_button_bar "$chat_id")"
             ;;
     esac
 }
@@ -21070,16 +21979,56 @@ _tg_broadcast() {
 }
 _TG_BROADCAST_PID=""
 
-# At the start of the bot: tell the administrators whose broadcast the restart cut off
+# Check from other countries whether the port can be opened. That takes up to a minute, so
+# it runs in the background. $2: the country codes with "-" between them, or "all".
+# Returns 1, with a message, when another check is running.
+_REACH_NOTE="This sends the address and port of the proxy to check-host.net, a public test service of somebody else. Its test servers in other countries then try to open the port. No keys, users or links are sent."
+_tg_reach() {
+    local chat="$1" codes="$2"
+    if [ -n "$_TG_REACH_PID" ] && kill -0 "$_TG_REACH_PID" 2>/dev/null; then
+        tg_send_to "$chat" "⏳ Another check is running, so this one was not started. Try again in a minute."
+        return 1
+    fi
+    tg_send_to "$chat" "🌍 Asking check-host.net. You get the result here, usually within a minute."
+    (
+        # The lock of the daemon must not stay with this process
+        exec 7>&-
+        # Still there at the next start of the bot: this check was cut off
+        _mark="${INSTALL_DIR}/relay_stats/.reach_ask.${BASHPID}"
+        printf '%s\n' "$chat" > "$_mark"
+        # shellcheck disable=SC2086
+        _res=$("${INSTALL_DIR}/mtproxymax" reach ${codes//-/ } --yes </dev/null 2>&1 | _tg_reach_lines)
+        tg_send_to "$chat" "🌍 *Reach*\n\n$(_esc "${_res:-No answer from the check. Look at the server.}")"
+        rm -f "$_mark"
+    ) >/dev/null 2>&1 &
+    _TG_REACH_PID=$!
+}
+_TG_REACH_PID=""
+
+# The output of "mtproxymax reach" for a chat: without colours, test servers and line breaks
+# in the middle of a sentence
+_tg_reach_lines() {
+    sed 's/\x1b\[[0-9;]*m//g; /^ *\[i\]/d; /^          /d; s/^ *\[[^]]*\] */❌ /; s/^ *✓ /✅ /; s/^ *✗ /❌ /; s/^ *! /⚠️ /; s/^ *? /❔ /; s/^ *//; s/  */ /g; s/ :/:/' | awk '
+        /^(✅|❌|⚠|❔)/ { if (part) print part; part = ""; print; next }
+        $0 == "" { if (part) print part; part = ""; if (seen) print ""; next }
+        /^(An open port is|Report )/ { if (part) print part; print ""; part = "" }
+        { part = part (part ? " " : "") $0; seen = 1 }
+        END { if (part) print part }' | awk 'NF || !blank { print } { blank = !NF }'
+}
+
+# At the start of the bot: tell the administrators whose broadcast or reach check the restart
+# cut off
 _tg_report_cut_broadcasts() {
-    local _f _pid _chat
-    for _f in "${INSTALL_DIR}/relay_stats/.broadcast."*; do
+    local _f _pid _chat _text
+    for _f in "${INSTALL_DIR}/relay_stats/.broadcast."* "${INSTALL_DIR}/relay_stats/.reach_ask."*; do
         [ -f "$_f" ] || continue
         _pid="${_f##*.}"
         # With OpenRC it can still be running
         [ "$_pid" = "$$" ] || ! grep -c 'mtproxymax-telegram' "/proc/${_pid}/cmdline" >/dev/null 2>&1 || continue
         IFS= read -r _chat < "$_f"
-        tg_send_to "$_chat" "⚠️ The bot was restarted while it sent your broadcast, so only a part of the users received it. If you send it again, those who have it get it twice." && rm -f "$_f"
+        _text="⚠️ The bot was restarted while it sent your broadcast, so only a part of the users received it. If you send it again, those who have it get it twice."
+        [[ "$_f" != */.reach_ask.* ]] || _text="⚠️ The bot was restarted during your reach check, so there is no result. To check again: /mp\\_reach"
+        tg_send_to "$_chat" "$_text" && rm -f "$_f"
     done
 }
 
@@ -21183,7 +22132,9 @@ c:restart=superadmin
 a:update=superadmin
 c:update=superadmin
 a:lockdown=superadmin
-c:lockdown=superadmin"
+c:lockdown=superadmin
+a:reach=superadmin
+c:reach=superadmin"
 
 _tg_cap_rank() {
     case "$1" in
@@ -21887,6 +22838,7 @@ _cb_render_confirm() {
         rotall)  pretty="Rotate all secrets" ;;
         restart) pretty="Restart the proxy" ;;
         update)  pretty="Apply the update" ;;
+        reach)   pretty="Check the reach" ;;
         lockdown)
             case "$label" in
                 on)  pretty="Activate lockdown" ;;
@@ -21906,6 +22858,7 @@ _cb_render_confirm() {
             callback_target="${callback_target:-_}"
             cancel_data="g"
             ;;
+        reach) label="" callback_target="_" cancel_data="y" ;;
     esac
     if [ "$verb" = "tpldel" ]; then
         cancel_data="k:e:${label}:0"
@@ -21919,6 +22872,7 @@ _cb_render_confirm() {
         rotall)  _extra="\n\nEvery client on every secret will have to reconnect." ;;
         restart) _extra="\n\nThe proxy is briefly unreachable to all users." ;;
         update)  _extra="\n\nThe installed script is replaced and the proxy may restart." ;;
+        reach)   _extra="\n\n${_REACH_NOTE}" ;;
         lockdown) _extra="\n\nThis hardens the kernel posture and tightens the proxy immediately." ;;
         disable)
             local _c=0
@@ -21930,7 +22884,7 @@ _cb_render_confirm() {
         remove) _extra="\n\nThe key stops working immediately and cannot be restored." ;;
         rotate) _extra="\n\nEvery client using this key must reconnect." ;;
     esac
-    local _msg="⚠️ *${pretty} ${label}?*${_extra}"
+    local _msg="⚠️ *${pretty}${label:+ ${label}}?*${_extra}"
     _kb_reset
     _kb_row "✅ Yes, ${pretty,,}|c:${verb}:${callback_target}" "❌ Cancel|${cancel_data}"
     _cb_edit "$_msg" "$(_kb_json)"
@@ -22090,6 +23044,13 @@ _cb_exec_global() {
             fi
             _cb_render_tools
             ;;
+        reach)
+            [ "$arg" != _ ] || arg="ir-ru"
+            [[ "$arg" =~ ^(all|[a-z][a-z](-[a-z][a-z]){0,9})$ ]] || { _CB_TOAST="Unknown action"; return 1; }
+            if _tg_reach "$_CB_CHAT" "$arg"; then _CB_TOAST="The result comes as a new message"
+            else _CB_TOAST="Another check is running. Try again in a minute"; fi
+            _cb_render_engine
+            ;;
         *) _CB_TOAST="Unknown action"; return 1 ;;
     esac
     return 0
@@ -22107,7 +23068,7 @@ _cb_exec_global() {
 _cb_exec_action() {
     local verb="$1" label="$2" page="${3:-0}" out=""
     case "$verb" in
-        rotall|restart|update|lockdown)
+        rotall|restart|update|lockdown|reach)
             # Targetless global verbs run before the label checks below: they
             # have no secret to validate, and for lockdown the second field is
             # the mode ("on"/"off") rather than a page.
@@ -22275,6 +23236,7 @@ _cb_render_engine() {
     _kb_row "🔄 Refresh|y"        "$(_cb_can y d && printf '📊 Digest|y:d')"
     _kb_row "$(_cb_can y p && printf '🌐 Upstreams|y:p')" "$(_cb_can y f && printf '🛰 Fleet|y:f')"
     _kb_row "$(_cb_can y v && printf '🎟 Vouchers|y:v')"  "$(_cb_can y u && printf '⬆️ Updates|y:u')"
+    _kb_row "$(_cb_can a reach && printf '🌍 Reach from Iran and Russia|a:reach:_')"
     _kb_row "🏠 Menu|m"
     _cb_edit "$_msg" "$(_kb_json)"
 }
@@ -25959,7 +26921,8 @@ show_cli_help() {
     echo -e "    ${GREEN}syn-shield${NC} [on|off|status] Drop new connections above 25 per second (burst 60) per IP"
     echo -e "    ${GREEN}stealth${NC} [ultra|normal|status]  Switch stealth defense preset (anti-replay tuning)"
     echo -e "    ${GREEN}clamp-mss${NC} [on|off|status] Toggle TCP MSS Clamping (--clamp-mss-to-pmtu)"
-    echo -e "    ${GREEN}client-mss${NC} [status|off|tspu]  Configure Telemt client-side MSS (off=normal TCP, tspu=DPI evasion)"
+    echo -e "    ${GREEN}client-mss${NC} [status|off|tspu|tspu-fast]  Packet size towards clients (off=normal TCP, tspu=tiny packets against DPI, slow)"
+    echo -e "                               tspu-fast (experimental)=tiny packets only for the first answer, then full speed"
     echo -e "    ${GREEN}resources${NC} [status|clear|set <cpus|none> <mem|none>] Container CPU/memory limits"
     echo -e "    ${GREEN}mask-backend${NC} [host:port]  Show or set mask backend for non-proxy traffic"
     echo -e "    ${GREEN}mask-relay-bytes${NC} [N|0|clear]  Max bytes per direction on mask relay (0=unlimited)"
@@ -26080,6 +27043,10 @@ show_cli_help() {
     echo -e "    ${GREEN}auto-sni${NC} [test|apply|status]  Measure cover domains and switch to the fastest"
     echo -e "    ${GREEN}dc-optimize${NC} [benchmark|apply|status]  Measure the latency to the Telegram datacenters"
     echo -e "    ${GREEN}ip-score${NC} [check|status]   Is this IP on the Spamhaus blocklist, is the port open"
+    echo -e "    ${GREEN}reach${NC} [ir|ru|tr|all|<country codes>] [--port N] [--json] [--yes]  Can people in these countries open the port?"
+    echo -e "                               Sends the server address and port to check-host.net (asks first, --yes for scripts)"
+    echo -e "                               Exit code: 0 reachable from all, 1 not from all, 2 could not be checked"
+    echo -e "    ${GREEN}reach watch${NC} [on <hours>|off|status]  Check from Iran and Russia every 1-24 hours (default 6), alert on a change"
     echo ""
     echo -e "  ${BOLD}Enterprise DevOps & Autonomous Resilience Suite:${NC}"
     echo -e "    ${GREEN}webhook${NC} [add|remove|list|test] [url] Discord, Slack & DingTalk real-time event dispatching"
@@ -26500,6 +27467,8 @@ cli_main() {
     # Without root nothing below can read the settings, so its answers would be wrong
     case "$cmd" in
         help|--help|-h|version|--version|completion) ;;
+        # Its exit code 1 means "not reachable"
+        reach) [ ! -d "$INSTALL_DIR" ] || [ -x "$INSTALL_DIR" ] || (check_root) || return 2 ;;
         *) [ ! -d "$INSTALL_DIR" ] || [ -x "$INSTALL_DIR" ] || check_root ;;
     esac
 
@@ -27135,6 +28104,7 @@ cli_main() {
             fi
             [ "${AUTO_HEAL_ENABLED:-false}" = "true" ] && run_heal auto >/dev/null 2>&1 || true
             if _failover_enabled; then failover_check >/dev/null 2>&1 || true; fi
+            [ "${REACH_WATCH_HOURS:-0}" = 0 ] || _reach_watch_if_due || true
             # The Web UI takes the address for its links from the file that this keeps fresh
             [ "${WEBUI_ENABLED:-false}" != "true" ] || _server_address >/dev/null 2>&1 || true
             ;;
@@ -27352,6 +28322,10 @@ cli_main() {
 
         ip-score|reputation)
             run_ip_score "$@"
+            ;;
+
+        reach)
+            run_reach "$@"
             ;;
 
         webhook|webhooks)
@@ -28404,11 +29378,13 @@ show_stealth_menu() {
             9)
                 echo -e "\n  ── ${BOLD}Telemt Client MSS Mode${NC} ──"
                 echo -e "  ${DIM}[1] Off / Disabled (normal TCP behavior, max throughput — default)${NC}"
-                echo -e "  ${DIM}[2] TSPU (DPI / censorship circumvention mode)${NC}"
+                echo -e "  ${DIM}[2] TSPU (DPI / censorship circumvention mode; slows uploads and downloads)${NC}"
+                echo -e "  ${DIM}[3] TSPU fast (experimental: only the first answer in small packets, then full speed)${NC}"
                 local _mchoice; _mchoice=$(read_choice "Choice" "0")
                 case "$_mchoice" in
                     1) run_client_mss off ;;
                     2) run_client_mss tspu ;;
+                    3) run_client_mss tspu-fast ;;
                     *) log_warn "No changes made" ;;
                 esac
                 press_any_key
@@ -30229,6 +31205,7 @@ show_proxy_menu() {
         echo -e "  ${DIM}[3]${NC} Restart proxy"
         echo -e "  ${DIM}[4]${NC} View logs"
         echo -e "  ${DIM}[5]${NC} Health check"
+        echo -e "  ${DIM}[6]${NC} Reach: from which countries can the port be opened?"
         maintenance_status
         echo -e "  ${DIM}[m]${NC} Toggle maintenance mode"
         echo -e "  ${DIM}[0]${NC} Back"
@@ -30241,6 +31218,7 @@ show_proxy_menu() {
             3) restart_proxy_container || true; press_any_key ;;
             4) echo -e "  ${DIM}Press Ctrl+C to stop...${NC}"; docker logs -f --tail 30 "$CONTAINER_NAME" 2>&1 || true; press_any_key ;;
             5) health_check || true; press_any_key ;;
+            6) show_reach_menu ;;
             m|M)
                 if [ -f "$MAINTENANCE_FILE" ]; then
                     maintenance_off
@@ -31528,6 +32506,7 @@ show_info_telegram() {
     echo -e "  /mp_upstreams      List upstream routes"
     echo -e "  /mp_traffic        Detailed traffic breakdown"
     echo -e "  /mp_health         Run health diagnostics"
+    echo -e "  /mp_reach          From which countries can the port be opened"
     echo -e "  /mp_restart        Restart the proxy"
     echo -e "  /mp_update         Check for script updates"
     echo -e "  /mp_help           Show all commands"
