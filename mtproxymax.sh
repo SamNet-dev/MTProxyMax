@@ -23085,12 +23085,12 @@ _tg_periodic_report() {
                 local _used=$(( ${_cum_user_in[$_seclabel]:-0} + ${_cum_user_out[$_seclabel]:-0} ))
                 [ $(( (_used * 100) / _q )) -ge 80 ] && _q80=$(( _q80 + 1 ))
             fi
-            if [ -n "$_ex" ] && [ "$_ex" != "0" ]; then
+            # As in the daily briefing: whole days, and not who expired already or is off
+            if [ "$_en" = true ] && [ -n "$_ex" ] && [ "$_ex" != "0" ]; then
                 local _ee
                 _ee=$(_iso_to_epoch "$_ex")
-                if [ "${_ee:-0}" -gt 0 ] 2>/dev/null; then
-                    local _dl=$(( (_ee - now) / 86400 ))
-                    [ "$_dl" -ge 0 ] && [ "$_dl" -le 3 ] && _exp3=$(( _exp3 + 1 ))
+                if [ "${_ee:-0}" -gt "$now" ] 2>/dev/null; then
+                    [ $(( (_ee - now) / 86400 )) -le 3 ] && _exp3=$(( _exp3 + 1 ))
                 fi
             fi
         done < "$SECRETS_FILE"
