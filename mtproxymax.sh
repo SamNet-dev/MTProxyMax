@@ -4118,7 +4118,7 @@ run_doctor() {
     load_ssl_config 2>/dev/null || true
     if [ "${SSL_ENABLED:-false}" = "true" ] && [ -n "${SSL_DOMAIN:-}" ]; then
         if [ -f "${SSL_DIR}/${SSL_DOMAIN}.crt" ]; then
-            echo -e "  ${GREEN}${SYM_CHECK}${NC} SSL Shield active for ${SSL_DOMAIN}"
+            echo -e "  ${GREEN}${SYM_CHECK}${NC} SSL Shield: self-signed certificate for ${SSL_DOMAIN}"
         else
             echo -e "  ${RED}${SYM_CROSS}${NC} SSL Shield enabled for ${SSL_DOMAIN} but cert file missing"
             issues=$((issues + 1))
@@ -5504,7 +5504,7 @@ show_server_info() {
     local repl_role="${REPLICATION_ROLE:-standalone}"
     local ssl_st="disabled"
     load_ssl_config 2>/dev/null || true
-    [ "${SSL_ENABLED:-false}" = "true" ] && ssl_st="active (${SSL_DOMAIN})"
+    [ "${SSL_ENABLED:-false}" = "true" ] && ssl_st="self-signed certificate (${SSL_DOMAIN})"
     local qos_st="disabled"
     load_speed_limits 2>/dev/null || true
     [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && qos_st="active (${#SPEED_LIMIT_TARGETS[@]} rule(s))"
@@ -7360,7 +7360,7 @@ EOF
         if [ "${SSL_ENABLED:-false}" = "true" ] && [ -n "${SSL_DOMAIN:-}" ]; then
             cat <<EOF
 
-# Optional: TLS Termination using MTProxyMax SSL Shield certificate
+# Optional: TLS Termination using the self-signed MTProxyMax certificate
 # frontend ft_mtproxy_ssl
 #     bind *:8443 ssl crt ${SSL_DIR}/${SSL_DOMAIN}.crt
 #     mode tcp
@@ -7399,7 +7399,7 @@ EOF
         if [ "${SSL_ENABLED:-false}" = "true" ] && [ -n "${SSL_DOMAIN:-}" ]; then
             cat <<EOF
 
-    # Optional: TLS Termination using MTProxyMax SSL Shield
+    # Optional: TLS Termination using the self-signed MTProxyMax certificate
     # server {
     #     listen 8443 ssl;
     #     ssl_certificate ${SSL_DIR}/${SSL_DOMAIN}.crt;
@@ -8903,7 +8903,7 @@ run_daily_report() {
             msg+="🌐 *Multi-Domain Pool:* $(escape_md "${PROXY_DOMAIN:-Default}")\n"
             # v1.4 LTS details
             load_ssl_config 2>/dev/null || true
-            local ssl_brief="Disabled"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_brief="Active ($(escape_md "${SSL_DOMAIN}"))"
+            local ssl_brief="Disabled"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_brief="Self-signed ($(escape_md "${SSL_DOMAIN}"))"
             msg+="🔐 *SSL Shield:* ${ssl_brief}\n"
             load_speed_limits 2>/dev/null || true
             local sl_brief="None"; [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && sl_brief="${#SPEED_LIMIT_TARGETS[@]} rule(s)"
@@ -14248,7 +14248,7 @@ fleet_status() {
     echo ""
 }
 
-# ── Section 13i: Suite 3 — Automated ACME / Let's Encrypt Certificate Management (ssl-shield) ──
+# ── Section 13i: Suite 3 — Self-Signed Certificates (ssl-shield) ──
 
 load_ssl_config() {
     SSL_DOMAIN=""
@@ -14276,34 +14276,58 @@ ssl_issue() {
     [ -z "$domain" ] && { log_error "Usage: mtproxymax ssl issue <domain_name> [admin_email]"; return 1; }
     [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] || { log_error "Invalid domain name: ${domain}"; return 1; }
 
-    mkdir -p "$SSL_DIR"
-    log_info "Provisioning SSL certificate for ${domain} (${email})..."
+    [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]] || { log_error "Invalid email address: ${email}"; return 1; }
+    command -v openssl &>/dev/null || { log_error "openssl is required to create a certificate"; return 1; }
 
-    # Try openssl standalone generation or zero-dependency ACME
-    if command -v openssl &>/dev/null; then
-        openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout "${SSL_DIR}/${domain}.key" -out "${SSL_DIR}/${domain}.crt" -subj "/CN=${domain}/emailAddress=${email}" 2>/dev/null || true
-    fi
+    mkdir -p "$SSL_DIR" || return 1
+    log_info "Creating a self-signed SSL certificate for ${domain} (${email})..."
 
-    if [ -f "${SSL_DIR}/${domain}.crt" ]; then
-        SSL_DOMAIN="$domain"
-        SSL_EMAIL="$email"
-        SSL_ENABLED="true"
-        save_ssl_config
-        log_success "SSL Certificate generated and saved to ${SSL_DIR}/${domain}.crt"
-    else
+    # A configuration file, because old openssl versions have no -addext. An existing
+    # certificate is replaced only when the new one is complete.
+    local tmp
+    tmp=$(mktemp -d "${SSL_DIR}/.new.XXXXXX") || { log_error "Cannot write to ${SSL_DIR}"; return 1; }
+    if ! cat > "$tmp/openssl.cnf" <<CNF || ! openssl req -x509 -nodes -sha256 -days 365 -newkey rsa:2048 -config "$tmp/openssl.cnf" -keyout "$tmp/key" -out "$tmp/crt" 2>/dev/null || ! chmod 600 "$tmp/key" || ! mv -f "$tmp/key" "${SSL_DIR}/${domain}.key" || ! mv -f "$tmp/crt" "${SSL_DIR}/${domain}.crt"; then
+[req]
+prompt = no
+distinguished_name = subject
+x509_extensions = extensions
+[subject]
+CN = ${domain}
+emailAddress = ${email}
+[extensions]
+subjectAltName = DNS:${domain}
+basicConstraints = critical, CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+CNF
+        rm -rf "${tmp:?}"
         log_error "Failed to generate SSL certificate for ${domain}"
         return 1
     fi
+    rm -rf "${tmp:?}"
+
+    SSL_DOMAIN="$domain"
+    SSL_EMAIL="$email"
+    SSL_ENABLED="true"
+    save_ssl_config
+    log_success "Self-signed certificate saved to ${SSL_DIR}/${domain}.crt (valid for 365 days)"
+    log_warn "Browsers do not trust it, and nothing renews it. For a public website use certbot or Caddy instead."
 }
 
 ssl_status() {
     load_ssl_config
-    echo -e "\n  🔐 ${BOLD}Let's Encrypt / SSL Shield Status:${NC}\n"
+    echo -e "\n  🔐 ${BOLD}SSL Shield Status (self-signed certificate):${NC}\n"
     if [ "${SSL_ENABLED:-false}" = "true" ] && [ -f "${SSL_DIR}/${SSL_DOMAIN}.crt" ]; then
-        echo -e "    Status:     ${GREEN}🟢 ACTIVE (HTTPS Enabled)${NC}"
+        local expires=""
+        if command -v openssl &>/dev/null; then
+            expires=$(openssl x509 -noout -enddate -in "${SSL_DIR}/${SSL_DOMAIN}.crt" 2>/dev/null | cut -d= -f2) || expires=""
+        fi
+        echo -e "    Status:     ${GREEN}🟢 CERTIFICATE CREATED${NC} (self-signed: browsers do not trust it)"
+        [ -z "$expires" ] || echo -e "    Expires:    ${expires}"
         echo -e "    Domain:     ${BOLD}${SSL_DOMAIN}${NC}"
         echo -e "    Email:      ${SSL_EMAIL}"
-        echo -e "    Cert Path:  ${SSL_DIR}/${SSL_DOMAIN}.crt\n"
+        echo -e "    Cert Path:  ${SSL_DIR}/${SSL_DOMAIN}.crt"
+        echo -e "    ${DIM}The proxy itself does not use it. It is for a server that you put in front of it.${NC}\n"
     else
         echo -e "    Status:     ${YELLOW}🔴 DISABLED / NO CERTIFICATE${NC}"
         echo -e "    To issue:   ${GREEN}mtproxymax ssl issue <domain_name>${NC}\n"
@@ -16518,7 +16542,7 @@ _process_cmd() {
 📈 *Total Traffic*: $(format_human_bytes ${_cum_out:-0}) DL / $(format_human_bytes ${_cum_in:-0}) UL"
             # v1.4 LTS digest additions
             load_ssl_config 2>/dev/null || true
-            local ssl_d="Off"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_d="Active (${SSL_DOMAIN})"
+            local ssl_d="Off"; [ "${SSL_ENABLED:-false}" = "true" ] && ssl_d="Self-signed (${SSL_DOMAIN})"
             msg+="\n🔐 *SSL Shield*: ${ssl_d}"
             load_speed_limits 2>/dev/null || true
             [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && msg+="\n🚀 *HTB QoS*: ${#SPEED_LIMIT_TARGETS[@]} rule(s)"
@@ -21267,7 +21291,7 @@ show_cli_help() {
     echo ""
     echo -e "  ${BOLD}Enterprise Fleet & Cloud Integration (v1.4 LTS):${NC}"
     echo -e "    ${GREEN}fleet${NC} [status|collect]         Multi-Server Federation Telemetry Dashboard"
-    echo -e "    ${GREEN}ssl${NC} [issue|status|clear]       Automated Let's Encrypt / ACME Certificate Management"
+    echo -e "    ${GREEN}ssl${NC} [issue|status|clear]       Create a self-signed certificate"
     echo -e "    ${GREEN}backup-cloud${NC} [toggle|push|status|off] Automated Off-Site Cloud & Telegram Backups"
     echo ""
     echo -e "  ${BOLD}Telegram:${NC}"
@@ -24156,7 +24180,7 @@ show_fleet_menu() {
 show_ssl_menu() {
     while true; do
         clear_screen
-        draw_header "AUTOMATED LET'S ENCRYPT / ACME SSL SHIELD"
+        draw_header "SSL SHIELD: SELF-SIGNED CERTIFICATE"
         echo ""
         ssl_status
         echo -e "  ${BRIGHT_CYAN}[1]${NC} Issue / Refresh Certificate for Domain"
@@ -24169,9 +24193,9 @@ show_ssl_menu() {
             1)
                 echo -en "  ${BOLD}Enter Domain Name (e.g. proxy.example.com):${NC} "
                 local dom; read -r dom
-                echo -en "  ${BOLD}Enter Admin Email for ACME alerts:${NC} "
+                echo -en "  ${BOLD}Enter Admin Email (shown in the certificate):${NC} "
                 local em; read -r em
-                ssl_issue "$dom" "$em"
+                ssl_issue "$dom" "$em" || true
                 press_any_key
                 ;;
             2)
@@ -24241,7 +24265,7 @@ show_enterprise_menu() {
         echo -e "  ${BRIGHT_CYAN}[3]${NC} Self-Service Status Portal Management"
         echo -e "  ${BRIGHT_CYAN}[4]${NC} Automated Hostile Scanner Shield"
         echo -e "  ${BRIGHT_CYAN}[5]${NC} Fleet Federation Telemetry Dashboard"
-        echo -e "  ${BRIGHT_CYAN}[6]${NC} Automated Let's Encrypt / ACME SSL Shield"
+        echo -e "  ${BRIGHT_CYAN}[6]${NC} SSL Shield (self-signed certificate)"
         echo -e "  ${BRIGHT_CYAN}[7]${NC} Automated Off-Site Cloud & Telegram Backups"
         echo -e "  ${BRIGHT_CYAN}[8]${NC} Admin Web UI Control Plane"
         echo -e "  ${DIM}[0]${NC} Back"
