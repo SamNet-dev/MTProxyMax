@@ -31,9 +31,10 @@ check() {
 
 LOG="$TEST_ROOT/commands.log"
 : > "$LOG"
-# A rule that is looked up (-C) is never there yet
-iptables() { [ "$1" = -C ] && return 1; echo "iptables $*" >> "$LOG"; }
-ip6tables() { [ "$1" = -C ] && return 1; echo "ip6tables $*" >> "$LOG"; }
+# A rule that is looked up (-C) or deleted (-D) is never there, and no chain exists (-S)
+no_rule() { case " $* " in *" -C "* | *" -D "* | *" -S "*) return 0 ;; *) return 1 ;; esac; }
+iptables() { no_rule "$@" && return 1; echo "iptables $*" >> "$LOG"; }
+ip6tables() { no_rule "$@" && return 1; echo "ip6tables $*" >> "$LOG"; }
 ipset() { [ "$1" = restore ] && cat >/dev/null; return 0; }
 DOCKER_RUN=0
 docker() { case "$1" in run) echo "docker run" >> "$LOG"; return "$DOCKER_RUN" ;; *) return 1 ;; esac; }
@@ -50,7 +51,7 @@ echo "Protections"
 check "a ban is accepted" 0 "$(rc ban_ip 192.0.2.0/24)"
 check "a ban drops the packets" 1 "$(logged '^iptables -I INPUT -s 192.0.2.0/24 -j DROP')"
 quiet ban_ip 2001:db8::1
-check "an IPv6 ban drops the packets" 1 "$(logged '^ip6tables -I INPUT -s 2001:db8::1 -j DROP')"
+check "an IPv6 ban drops the packets" 1 "$(logged '^ip6tables -I INPUT -s 2001:db8:0:0:0:0:0:1 -j DROP')"
 : > "$LOG"; bans_reapply
 check "bans come back at start" 2 "$(logged ' -j DROP')"
 check "a wrong address is not banned" 1 "$(rc ban_ip 300.1.1.1)"
@@ -63,8 +64,8 @@ PROXY_PORT=443 BLOCKLIST_COUNTRIES=zz GEOBLOCK_MODE=blacklist
 check "a blocked country is dropped" 1 "$(logged '^iptables .*mtpmax_zz .*-j DROP')"
 GEOBLOCK_MODE=whitelist
 : > "$LOG"; quiet geoblock_reapply_all
-check "an allowed country is accepted" 1 "$(logged '^iptables .*mtpmax_zz .*-j ACCEPT')"
-check "all other countries are dropped" 1 "$(logged 'default -j DROP')"
+check "with an allowed country, everybody outside it is dropped" 1 "$(logged '^iptables .*! --match-set mtpmax_zz src .*default -j DROP')"
+check "an allowed country gets no drop rule of its own" 1 "$(logged ' -j DROP')"
 GEOBLOCK_MODE=blacklist BLOCKLIST_COUNTRIES=""
 
 # ── Links and keys ───────────────────────────────────────────
@@ -161,14 +162,17 @@ quiet telegram_generate_service_script
 PATH="$BIN:$PATH" bash "$INSTALL_DIR/mtproxymax-telegram.sh" </dev/null >/dev/null 2>&1 &
 DAEMON=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    grep -c '^secret disable' "$TEST_ROOT/daemon.log" >/dev/null 2>&1 && break
+    grep -c '^sweep$' "$TEST_ROOT/daemon.log" >/dev/null 2>&1 && break
     sleep 0.5
 done
 sleep 0.5
 kill "$DAEMON" 2>/dev/null; wait "$DAEMON" 2>/dev/null; DAEMON=""
-check "a user over the quota is turned off" 1 "$(grep -c '^secret disable over$' "$TEST_ROOT/daemon.log")"
-check "other users stay on" 0 "$(grep -c '^secret disable \(under\|nolimit\)' "$TEST_ROOT/daemon.log")"
-check "the periodic tasks run too" yes "$(grep -c '^sweep$' "$TEST_ROOT/daemon.log" >/dev/null && echo yes)"
+check "the service runs the periodic tasks" yes "$(grep -c '^sweep$' "$TEST_ROOT/daemon.log" >/dev/null && echo yes)"
+# The task that the sweep does first
+is_proxy_running() { return 1; }
+unset -f timeout; quiet secret_enforce_limits
+check "a user over the quota is turned off" 1 "$(grep -c '^over|.*|false|' "$SECRETS_FILE")"
+check "other users stay on" 2 "$(grep -c '^\(under\|nolimit\)|.*|true|' "$SECRETS_FILE")"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

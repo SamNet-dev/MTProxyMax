@@ -55,11 +55,10 @@ MOCK_ROOT="$TEST_TMPDIR/sysroot"
 mkdir -p "$MOCK_ROOT/lxcfs" "$MOCK_ROOT/proc/self" "$MOCK_ROOT/cgroup/lxc/100/app" "$MOCK_ROOT/sysctl.d"
 use_mock_root() {
     eval "$(declare -f "$1" | sed -e "s#/var/lib/lxcfs/proc/#${MOCK_ROOT}/lxcfs/#g" \
-        -e "s#/proc/#${MOCK_ROOT}/proc/#g" -e "s#/sys/fs/cgroup#${MOCK_ROOT}/cgroup#g" \
-        -e "s#/etc/sysctl.d#${MOCK_ROOT}/sysctl.d#g")"
+        -e "s#/proc/#${MOCK_ROOT}/proc/#g" -e "s#/sys/fs/cgroup#${MOCK_ROOT}/cgroup#g")"
 }
 use_mock_root detect_system_ram_mb
-use_mock_root run_ram_tune
+_TUNING_DIR="$MOCK_ROOT/sysctl.d" _HOST_STATE_DIR="$MOCK_ROOT/state"
 free() { echo "Mem: 65536 1 1 0 0 1"; }
 meminfo() { printf 'MemTotal: %15d kB\nMemFree: 1 kB\n' "$(($1 * 1024))"; }
 meminfo 65536 > "$MOCK_ROOT/proc/meminfo"
@@ -75,7 +74,14 @@ rm -r "$MOCK_ROOT/cgroup/lxc"; echo max > "$MOCK_ROOT/cgroup/memory.max"
 
 # The tuning must follow the detected size
 SYSCTL_LOG="$TEST_TMPDIR/sysctl.log"
-sysctl() { echo "$*" >> "$SYSCTL_LOG"; }
+# Remembers what is written (-w) and reads it back (-n)
+sysctl() {
+    echo "$*" >> "$SYSCTL_LOG"
+    case "$1" in
+        -w) echo "${2#*=}" > "$TEST_TMPDIR/sysctl.${2%%=*}" ;;
+        -n) cat "$TEST_TMPDIR/sysctl.$2" 2>/dev/null || echo 1 ;;
+    esac
+}
 for size in 512:8388608 2048:16777216 65536:33554432; do
     : > "$SYSCTL_LOG"
     meminfo "${size%:*}" > "$MOCK_ROOT/proc/meminfo"

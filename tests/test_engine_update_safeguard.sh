@@ -1,6 +1,6 @@
 #!/bin/bash
-# An update must not stop a working proxy: the real self_update, with a fake download
-# and a fake engine image.
+# An update must not stop a working proxy: the real self_update and its second half
+# (_finish_update, run by the new script), with a fake download and a fake engine image.
 set -o pipefail
 
 if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
@@ -48,41 +48,42 @@ is_proxy_running() { [ "$RUNNING" = true ]; }
 restart_proxy_container() { echo restart >> "$RESTARTS"; }
 ensure_background_service() { return 1; }
 telegram_service_running() { return 0; }
-update() { : > "$RESTARTS"; echo "$1" | self_update >/dev/null 2>&1; }
+update() { echo "$1" | self_update >/dev/null 2>&1; }
+engine() { : > "$RESTARTS"; _finish_update </dev/null >/dev/null 2>&1; }
 restarts() { grep -c . "$RESTARTS"; }
 installed() { cmp -s "$INSTALL_DIR/mtproxymax" "$1" && echo yes || echo no; }
 
 echo "Update"
 
 # ── The engine ───────────────────────────────────────────────
-cp "$SCRIPT" "$REMOTE"
-IMAGE_RESULT=1; update n
+IMAGE_RESULT=1; engine
 check "no engine image: the update is an error" 1 "$?"
 check "no engine image: the running proxy is not touched" 0 "$(restarts)"
-IMAGE_RESULT=0; update n
+IMAGE_RESULT=0; engine
 check "a new engine image: the update works" 0 "$?"
 check "a new engine image: the proxy restarts once" 1 "$(restarts)"
-RUNNING=false; update n
+RUNNING=false; engine
 check "a stopped proxy stays stopped" 0 "$(restarts)"
-RUNNING=true ENGINE="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"; update n
+RUNNING=true ENGINE="${TELEMT_MIN_VERSION}-${TELEMT_COMMIT}"; engine
 check "the same engine: no restart" 0 "$(restarts)"
 
 # ── The script ───────────────────────────────────────────────
 # A harmless new version, so that its post-update step does nothing on this machine
 {
-    printf '#!/bin/bash\nVERSION="99.0"\nGITHUB_REPO="SamNet-dev/MTProxyMax"\n[ "$1" = post-update ] && echo done > "%s/post-update"\nexit 0\n' "$TEST_ROOT"
-    awk 'BEGIN { for (i = 0; i < 400; i++) print "# filler line to pass the size check" }'
+    printf '#!/bin/bash\nVERSION="99.0"\nGITHUB_REPO="SamNet-dev/MTProxyMax"\n[ "$1" = version ] && echo v99.0\n[ "$1" = post-update ] && echo "$*" > "%s/post-update"\nexit 0\n' "$TEST_ROOT"
+    awk 'BEGIN { for (i = 0; i < 4000; i++) print "# filler line to pass the size check"; print "# END OF MTPROXYMAX" }'
 } > "$REMOTE"
 update n
 check "without a yes the old script stays" yes "$(installed "$SCRIPT")"
-printf 'if\n' >> "$REMOTE"; update y
+cp "$REMOTE" "$REMOTE.ok"
+{ echo if; cat "$REMOTE.ok"; } > "$REMOTE"; update y
 check "a broken download is an error" 1 "$?"
 check "a broken download is not installed" yes "$(installed "$SCRIPT")"
-sed '$d' "$REMOTE" > "$REMOTE.ok"; head -5 "$REMOTE.ok" > "$REMOTE"; update y
+sed '$d' "$REMOTE.ok" > "$REMOTE"; update y
 check "a cut-off download is not installed" yes "$(installed "$SCRIPT")"
 mv "$REMOTE.ok" "$REMOTE"; update y
 check "with a yes the new script is installed" yes "$(installed "$REMOTE")"
-check "the new script finishes the update" done "$(cat "$TEST_ROOT/post-update" 2>/dev/null)"
+check "the new script finishes the update" "post-update --engine" "$(cat "$TEST_ROOT/post-update" 2>/dev/null)"
 check "the old script is in the backups" yes "$(cmp -s "$BACKUP_DIR"/mtproxymax.v* "$SCRIPT" && echo yes)"
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"

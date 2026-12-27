@@ -88,8 +88,10 @@ check "a voucher that cannot work creates no user" "1 a t1 g1 o1 ACTIVE" "$rc $(
 
 # ── Labels and wrong input ───────────────────────────────────
 users a b
-quiet cli secret add --help; rc=$?
+quiet cli secret add --no-such-option; rc=$?
 check "an option is not a user name" "1 a b " "$rc $(names)"
+quiet cli secret add --help; rc=$?
+check "asking for help creates no user" "0 a b " "$rc $(names)"
 quiet cli secret rename a -x; rc=$?
 check "nor a new name" "1 a b " "$rc $(names)"
 quiet cli secret sort bogus; rc1=$?
