@@ -193,9 +193,11 @@ mtproxymax webui stop               # Stop the Admin Web UI service
   # Open http://127.0.0.1:8440 in your local browser and paste your token
   ```
 - **What you can manage from the UI:**
-  - Live server KPIs (`Running/Stopped`, Engine version, Port, Native/WEB user counts, Portal v2 status)
+  - **Overview:** server status, connections and speed of the last 15 minutes, and a chart of the last 30 days for the server or one user. The 15 minutes are collected by the open page and start again when you reload it.
   - Searchable unified user roster covering both **MTProto** secrets and **Telemt WEB** users
   - One-click **Add User**, **Copy Link**, **Enable/Disable**, **Rotate Secret**, and **Remove**
+  - **Vouchers:** list and filter, create up to 50 at once, copy, and revoke unused codes. A replication slave refuses changes here too.
+  - **Backups:** list, create and download. The files hold all keys, and only `.tar.gz.enc` files are encrypted. The browser stores a download on your computer. Restoring is only possible on the server: `mtproxymax restore <file>`, or `mtproxymax backup restore-encrypted <file>` for a `.tar.gz.enc` file.
   - Live Telemt WEB listener status, recent `audit.log` viewer, and instant **Export HTML / Export CSV** reports
 - **Optional reverse proxy:** If exposing over HTTPS, terminate TLS in NGINX/Caddy with IP allowlisting while keeping `mtproxymax webui` bound to `127.0.0.1:8440`.
 
@@ -901,12 +903,29 @@ mtproxymax status        # Overview with connections count
 - Active connections per user
 - Cumulative tracking across restarts
 
-Cumulative counters only ever grow, so they cannot answer *"how much moved
-today, and is that more or less than yesterday?"*. For that the Telegram bot
+**Traffic per day**, for the server and each user, for 90 days:
+
+```bash
+mtproxymax traffic daily                  # Last 30 days with a bar chart, and the users with the most traffic
+mtproxymax traffic daily alice --days 7   # One user
+mtproxymax traffic daily --days 90 --json # For scripts
+```
+
+- Recording starts with the update to this version. Days before that are not known.
+- The days get the same bytes as the totals, at the same moment. A quota or traffic reset, a restart and a rename do not change them. Traffic in free hours counts here, but not for the quota.
+- Days follow the clock and time zone of the server. The background service writes once a minute, so up to a minute around midnight can count for the next day, and a crash of the engine or a power cut can lose the last minute.
+- Days with `no data`: the background service or the server was off.
+- Removing a user deletes the days of that user. The server total keeps them.
+- Backups and `migrate export` include the days. Replication does not: each server counts its own traffic.
+
+The Telegram bot has a history of its own, for hours instead of days: it
 records a rolling history of 5-minute samples (see
 [Traffic history](#traffic-history)) and reports **windowed** figures — 24h/7d/30d
 totals, period-over-period change, peak and average rate, top talkers, and an
-hourly sparkline — both in the periodic report and in the 📈 Traffic view.
+hourly sparkline — both in the periodic report and in the 📈 Traffic view. Its
+windows are the last 24 hours and not a calendar day, and it does not get the
+traffic that a command counts between two samples, so its numbers can be a
+little lower. For exact days use `traffic daily`.
 
 The periodic report is activity-aware: with no traffic in the window it
 collapses to a one-line heartbeat rather than repeating a dashboard of zeroes.
@@ -1835,6 +1854,7 @@ mtproxymax ssl [issue <domain>|status|clear]          # Self-signed certificate 
 
 ```bash
 mtproxymax traffic                      # Per-user traffic breakdown and server total
+mtproxymax traffic daily [user] [--days N] [--json]  # Traffic per day, up to 90 days
 mtproxymax traffic reset-all [-y]       # Reset both server-wide total and all user counters
 mtproxymax traffic reset-users          # Reset all per-user traffic counters
 mtproxymax traffic reset-global [-y]    # Reset server-wide total counter only
@@ -1911,6 +1931,7 @@ mtproxymax update --check               # Only report whether there is an update
 | `/opt/mtproxymax/webhooks.conf` | Multi-channel webhook endpoint URLs |
 | `/opt/mtproxymax/failover.conf` | Upstream failover on/off |
 | `/opt/mtproxymax/eco_mode.conf` | Lightweight memory conservation mode status |
+| `/opt/mtproxymax/relay_stats/daily_traffic` | Traffic per day of the last 90 days (`daily_traffic_now`: today) |
 | `/opt/mtproxymax/backups/` | Automatic backups (auto-cleaned via `BACKUP_RETENTION_DAYS`) |
 
 </details>

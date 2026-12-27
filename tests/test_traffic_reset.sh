@@ -65,13 +65,14 @@ secret_reset_traffic alice no_reload
 assert_eq "user reset succeeds" 0 "$?"
 assert_eq "user cumulative row is removed" "bob|3000|4000" "$(cat "$STATS_DIR/user_traffic")"
 assert_eq "user live baseline is saved" "alice|120|340" "$(grep '^alice|' "$STATS_DIR/user_traffic_snapshot")"
-assert_eq "daemon reset command is queued" "user|alice|120|340" "$(cat "$STATS_DIR/.traffic_reset_pending")"
+assert_eq "daemon reset command is queued" "user|alice|120|340" "$(tail -1 "$STATS_DIR/.traffic_reset_pending")"
 
 # Extract and exercise the exact self-contained daemon helper. Its stale
 # in-memory counters must be replaced before save_traffic writes again.
 telegram_generate_service_script
 awk '/^apply_pending_traffic_resets\(\)/,/^}/' "$INSTALL_DIR/mtproxymax-telegram.sh" > "$TEST_TMPDIR/apply-reset.sh"
 source "$TEST_TMPDIR/apply-reset.sh"
+load_traffic() { :; }  # for the "flush" that a reset queues first
 _cum_user_in[alice]=1000
 _cum_user_out[alice]=2000
 _prev_user_in[alice]=10
@@ -89,7 +90,7 @@ run_traffic_reset_global --force
 assert_eq "global reset succeeds" 0 "$?"
 assert_eq "global cumulative counter is zero" "0|0" "$(cat "$STATS_DIR/cumulative_traffic")"
 assert_eq "global live baseline is saved" "170|410" "$(cat "$STATS_DIR/global_traffic_snapshot")"
-assert_eq "global daemon reset is queued" "global|170|410" "$(cat "$STATS_DIR/.traffic_reset_pending")"
+assert_eq "global daemon reset is queued" "global|170|410" "$(tail -1 "$STATS_DIR/.traffic_reset_pending")"
 
 _cum_in=999
 _cum_out=888
@@ -115,7 +116,7 @@ printf 'bob|1\n' > "$INSTALL_DIR/secrets_quota_reset.conf"
 secret_check_quota_resets
 assert_eq "monthly reset records the current period" "bob|$(date +%Y-%m)" "$(cat "$STATS_DIR/.quota_reset_log")"
 assert_eq "monthly reset clears the user's disk counter" "" "$(cat "$STATS_DIR/user_traffic")"
-assert_eq "monthly reset queues daemon synchronization" "user|bob|50|70" "$(cat "$STATS_DIR/.traffic_reset_pending")"
+assert_eq "monthly reset queues daemon synchronization" "user|bob|50|70" "$(tail -1 "$STATS_DIR/.traffic_reset_pending")"
 _cum_user_in[bob]=3000
 _cum_user_out[bob]=4000
 apply_pending_traffic_resets
