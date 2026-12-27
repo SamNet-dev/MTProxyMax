@@ -6871,14 +6871,33 @@ tune_set() {
     fi
 
     mkdir -p "$INSTALL_DIR"
-    engine_settings_begin
-    local text
-    text=$(grep -v "^${param}|" "$_TUNE_FILE" 2>/dev/null || true)
-    _replace_file_checked "$_TUNE_FILE" "${text}${text:+$'\n'}${param}|${value}"$'\n' || {
-        log_error "Could not write ${_TUNE_FILE}. Nothing was changed."
+    _tune_store "Tune '${param}' = ${value}" "$param" "$value"
+}
+
+# Give parameter $2 the value $3, or remove its line without a value, restart the engine
+# with it and print $1. $2 "all" removes every line. One command at a time until the engine
+# runs again: an undo writes the whole file back.
+_tune_store() {
+    local _lock _text="" _rc=0
+    _take_file_lock "${INSTALL_DIR}/.tunings.lock" 90 || {
+        log_error "Another command is changing the engine tuning. Nothing was changed. Try again."
         return 1
     }
-    apply_engine_settings --restart "Tune '${param}' = ${value}"
+    _lock="$_LOCK_FD"
+    engine_settings_begin
+    if [ "$2" != all ]; then
+        _text=$(awk -F'|' -v p="$2" '$1 != p' "$_TUNE_FILE" 2>/dev/null) || _text=""
+        _text+="${_text:+$'\n'}"
+        [ -z "${3:-}" ] || _text+="${2}|${3}"$'\n'
+    fi
+    if _replace_file_checked "$_TUNE_FILE" "$_text"; then
+        apply_engine_settings --restart "$1" || _rc=1
+    else
+        log_error "Could not write ${_TUNE_FILE}. Nothing was changed."
+        _rc=1
+    fi
+    _release_file_lock "$_lock"
+    return "$_rc"
 }
 
 tune_clear() {
@@ -6891,19 +6910,11 @@ tune_clear() {
         return 0
     fi
 
-    engine_settings_begin
     if [ "$param" = "all" ]; then
-        rm -f "$_TUNE_FILE"
-        apply_engine_settings --restart "All tunings cleared"
+        _tune_store "All tunings cleared" all
     else
         [[ "$param" =~ ^[A-Za-z0-9_]+$ ]] || { log_error "Invalid param name '${param}'"; return 1; }
-        local text
-        text=$(awk -F'|' -v p="$param" '$1 != p' "$_TUNE_FILE" 2>/dev/null || true)
-        _replace_file_checked "$_TUNE_FILE" "${text}${text:+$'\n'}" || {
-            log_error "Could not write ${_TUNE_FILE}. Nothing was changed."
-            return 1
-        }
-        apply_engine_settings --restart "Tune '${param}' cleared"
+        _tune_store "Tune '${param}' cleared" "$param"
     fi
 }
 
