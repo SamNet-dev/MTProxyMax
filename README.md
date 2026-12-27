@@ -1913,7 +1913,7 @@ A repair release after a full review of the script. The engine is unchanged (`3.
   - A start uses the engine that the server has, until `update` has fetched the pinned one. Only a server without any engine downloads or builds one at start.
   - If a restored or imported bind address does not exist on the server, the proxy listens on all addresses and says so.
   - `restore` removes extra ports that are not in the backup. In menus, Ctrl-D cancels, and Enter keeps the current value or takes the default that is shown.
-  - Ctrl-C or a lost SSH connection no longer cuts a start, stop, restart, `instance add`, rename or voucher in half: the command finishes. After a killed restart, the regular check starts the proxy and its extra ports again within 5 minutes.
+  - Ctrl-C or a lost SSH connection no longer cuts a start, stop, restart, `instance add`, rename or voucher in half: it is finished, or nothing has changed yet. After a killed restart, the regular check starts the proxy and its extra ports again within 5 minutes.
   - `restart` keeps the old engine running when the disk is too full for a new container. `start` on a running proxy restarts the engine when it does not serve the saved port, for example after a power cut.
   - `restore`, `migrate import`, `profile load` and `snapshot restore` make a safety backup first and stop if that fails (`--force` goes on). This also covers servers with a WEB endpoint. Files that did not exist at save time are removed, but never vouchers, admins or archived users. `migrate import` keeps the replication role of the server.
   - `restore` and `migrate import` take over only known data files, and refuse archives with links.
