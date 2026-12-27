@@ -10695,6 +10695,45 @@ is_proxy_running() {
     [ "$_state" = "true" ]
 }
 
+# The ports that the primary engine opens for clients, one per line. Usually PROXY_PORT.
+# An imported WEB config can list its own [[server.listeners]]; the engine then opens
+# only those, and a web server in front of it may own PROXY_PORT.
+_primary_ports() {
+    local _found
+    _found=$(awk -v def="${PROXY_PORT:-443}" '
+        function flush() { if (open) print (port == "" ? def : port); open = 0; port = "" }
+        /^\[/ { flush(); list = 0 }
+        /^\[\[server\.listeners\]\]/ { open = 1; next }
+        open && /^port *=/ { port = $0; gsub(/[^0-9]/, "", port) }
+        /^listeners *= *\[/ { list = 1 }
+        list && /\{/ {
+            port = def
+            if (match($0, /[{ ,]port *= *[0-9]+/)) { port = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", port) }
+            print port; port = ""
+        }
+        END { flush() }' "${CONFIG_DIR}/config.toml" 2>/dev/null | sort -un) || _found=""
+    printf '%s\n' "${_found:-${PROXY_PORT:-443}}"
+}
+
+# Would another process keep the primary engine from opening port $1?
+_port_blocked() {
+    local _p="$1" _pid _bind="${PROXY_BIND_IPV4:-0.0.0.0}" _hex
+    _port_listening "$_p" || return 1
+    # The primary itself may hold it
+    _pid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || _pid=0
+    if [ "${_pid:-0}" -gt 0 ] 2>/dev/null && _pid_listens_on "$_pid" "$_p"; then return 1; fi
+    # The same port on another address of this server is no problem
+    if [ "$_bind" != 0.0.0.0 ] && [ -n "$(_listening_sockets "$_p")" ]; then
+        # shellcheck disable=SC2046,SC2183
+        _hex=$(printf '%02X%02X%02X%02X' $(printf '%s' "$_bind" | awk -F. '{ print $4, $3, $2, $1 }'))
+        awk -v p="$(printf '%04X' "$_p")" -v own="$_hex" '
+            $4 == "0A" { split($2, a, ":"); if (a[2] == p && (a[1] == own || a[1] ~ /^0+$/)) f = 1 }
+            END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+        return
+    fi
+    return 0
+}
+
 # Socket numbers that listen on TCP port $1, from the kernel's own tables
 _listening_sockets() {
     awk -v p="$(printf '%04X' "$1")" '
@@ -10723,16 +10762,19 @@ _pid_listens_on() {
 #   restarting  it exits and Docker starts it again and again
 #   stopped     not running, or no such container
 # is_proxy_running only tells whether Docker keeps the container up, which is also true
-# in a crash loop. Usage: proxy_state [container] [port]
+# in a crash loop. Usage: proxy_state [container] [port]; leave both out for the primary
 proxy_state() {
-    local _cname="${1:-${CONTAINER_NAME:-mtproxymax}}" _port="${2:-${PROXY_PORT:-443}}"
-    local _info _status _restarts _pid
+    local _cname="${1:-${CONTAINER_NAME:-mtproxymax}}" _port="${2:-}"
+    local _info _status _restarts _pid _open=false
     _info=$(docker inspect -f '{{.State.Status}} {{.RestartCount}} {{.State.Pid}}' "$_cname" 2>/dev/null) || _info=""
     read -r _status _restarts _pid <<< "$_info"
     case "$_status" in
         restarting) echo restarting ;;
         running)
-            if _pid_listens_on "${_pid:-0}" "$_port"; then
+            for _port in ${_port:-$(_primary_ports)}; do
+                if _pid_listens_on "${_pid:-0}" "$_port"; then _open=true; break; fi
+            done
+            if [ "$_open" = true ]; then
                 echo running
             elif [ "${_restarts:-0}" -gt 0 ] 2>/dev/null; then
                 echo restarting
@@ -10748,7 +10790,7 @@ proxy_state() {
 # keeps crashing, 2 when it is still starting after $3 seconds (default 25).
 # Usage: _wait_proxy_healthy [container] [port] [seconds]
 _wait_proxy_healthy() {
-    local _cname="${1:-$CONTAINER_NAME}" _port="${2:-$PROXY_PORT}" _end=$((SECONDS + ${3:-25}))
+    local _cname="${1:-$CONTAINER_NAME}" _port="${2:-}" _end=$((SECONDS + ${3:-25}))
     local _state _restarts
     while :; do
         _state=$(proxy_state "$_cname" "$_port")
@@ -10779,7 +10821,9 @@ _engine_last_error() {
 
 # Print why an engine container does not serve. $1: return code of _wait_proxy_healthy
 _explain_unhealthy() {
-    local _cname="${2:-$CONTAINER_NAME}" _port="${3:-$PROXY_PORT}" _err
+    local _cname="${2:-$CONTAINER_NAME}" _port="${3:-}" _err
+    # shellcheck disable=SC2046
+    [ -n "$_port" ] || _port=$(echo $(_primary_ports))
     _err=$(_engine_last_error "$_cname")
     if [ "$1" = 2 ]; then
         log_error "The engine is up, but port ${_port} is still not open"
@@ -10793,7 +10837,7 @@ _explain_unhealthy() {
 # Can the primary proxy listen on port $1? Refuses ports this manager uses itself and
 # ports held by another process. Prints the reason. Check this before you save anything.
 _check_proxy_port() {
-    local _p="$1" _i _cid
+    local _p="$1" _i
     validate_port "$_p" || { log_error "Port must be 1-65535"; return 1; }
     if [ "$_p" = "${PROXY_METRICS_PORT:-9090}" ]; then
         log_error "Port ${_p} is the proxy's own metrics port"; return 1
@@ -10810,10 +10854,7 @@ _check_proxy_port() {
             log_error "Port ${_p} is used by the extra instance on port ${INSTANCE_PORTS[$_i]}"; return 1
         fi
     done
-    _port_listening "$_p" || return 0
-    # The primary itself may hold it
-    _cid=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null) || _cid=0
-    if [ "${_cid:-0}" -gt 0 ] 2>/dev/null && _pid_listens_on "$_cid" "$_p"; then return 0; fi
+    _port_blocked "$_p" || return 0
     log_error "Port ${_p} is already in use by another process"
     return 1
 }
@@ -10859,16 +10900,19 @@ run_proxy_container() {
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
     # Check port availability. The container just removed can need a moment to let go.
-    if ! is_port_available "$PROXY_PORT"; then
+    local _ports
+    # shellcheck disable=SC2046
+    _ports=$(echo $(_primary_ports))
+    if [ "$_ports" = "$PROXY_PORT" ] && _port_blocked "$PROXY_PORT"; then
         sleep 2
-        if ! is_port_available "$PROXY_PORT"; then
+        if _port_blocked "$PROXY_PORT"; then
             log_error "Port ${PROXY_PORT} is already in use by another process"
             return 1
         fi
     fi
 
     # Run container
-    log_info "Starting telemt proxy on port ${PROXY_PORT}..."
+    log_info "Starting telemt proxy on port ${_ports}..."
 
     local _docker_args=(
         --name "$CONTAINER_NAME"
@@ -10945,9 +10989,9 @@ run_proxy_container() {
 
     # The engine needs about 10 seconds before it opens its port. Until then a bad
     # address, a busy port or a config error looks like a good start.
-    log_info "Waiting for the engine to open port ${PROXY_PORT}..."
+    log_info "Waiting for the engine to open port ${_ports}..."
     local _health=0
-    _wait_proxy_healthy "$CONTAINER_NAME" "$PROXY_PORT" || _health=$?
+    _wait_proxy_healthy || _health=$?
 
     # Bans, geo-blocking, shields, limits and instances: also when the engine is not
     # there yet, because Docker keeps trying to start it.
@@ -10957,7 +11001,7 @@ run_proxy_container() {
         _explain_unhealthy "$_health"
         return "$_health"
     fi
-    log_success "Proxy is running on port ${PROXY_PORT}"
+    log_success "Proxy is running on port ${_ports}"
 
     # Show links for all enabled secrets
     local server_ip=""
@@ -11129,7 +11173,8 @@ start_proxy_container() {
 # is still starting after 25 seconds, 3 when nothing was stopped because it could not work
 restart_proxy_container() {
     # The old engine keeps serving until everything that can fail has worked
-    if ! _prepare_proxy_start "$@" || ! _check_proxy_port "$PROXY_PORT"; then
+    if ! _prepare_proxy_start "$@" ||
+       { [ "$(_primary_ports)" = "$PROXY_PORT" ] && ! _check_proxy_port "$PROXY_PORT"; }; then
         log_error "The proxy was not restarted"
         return 3
     fi
@@ -11860,15 +11905,18 @@ health_check() {
     esac
 
     # Port check
-    if is_port_available "$PROXY_PORT"; then
-        if is_proxy_running; then
-            echo -e "  Port ${PROXY_PORT}:     $(draw_status stopped 'Not listening')"
+    local _port
+    for _port in $(_primary_ports); do
+        if is_port_available "$_port"; then
+            if is_proxy_running; then
+                echo -e "  Port ${_port}:     $(draw_status stopped 'Not listening')"
+            else
+                echo -e "  Port ${_port}:     $(draw_status true 'Available')"
+            fi
         else
-            echo -e "  Port ${PROXY_PORT}:     $(draw_status true 'Available')"
+            echo -e "  Port ${_port}:     $(draw_status running 'Listening')"
         fi
-    else
-        echo -e "  Port ${PROXY_PORT}:     $(draw_status running 'Listening')"
-    fi
+    done
 
     # Metrics endpoint
     if curl -s --max-time 2 "http://127.0.0.1:${PROXY_METRICS_PORT}/metrics" &>/dev/null; then
@@ -26780,7 +26828,7 @@ _started_by_background_service() {
     local _daemon _pid=$$ _stat
     _daemon=$(cat "${INSTALL_DIR}/mtproxymax-telegram.pid" 2>/dev/null) || return 1
     [ -n "$_daemon" ] || return 1
-    while [ "${_pid:-0}" -gt 1 ] 2>/dev/null; do
+    while [ "${_pid:-0}" -gt 0 ] 2>/dev/null; do
         [ "$_pid" != "$_daemon" ] || return 0
         _stat=$(cat "/proc/${_pid}/stat" 2>/dev/null) || return 1
         # pid (name) state ppid; the name can contain spaces
