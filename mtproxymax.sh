@@ -194,7 +194,7 @@ SCANNER_SHIELD_ENABLED="false"
 BBR_ECN_ENABLED="false"
 ANTI_DPI_SHIELD_ENABLED="false"
 COVER_SHIELD_ENABLED="false"
-COVER_FALLBACK_TARGET="https://cloudflare.com"
+COVER_FALLBACK_TARGET="" # empty: the cover domain. Up to v1.5-LTS always https://cloudflare.com
 COVER_PREV_MASK="" # host|port|sni|masking from before the cover shield
 PORTAL_ENABLED="false"
 PORTAL_PORT="8080"
@@ -2165,6 +2165,39 @@ _render_user_tables() {
     }
 }
 
+# Where the engine sends connections that are no proxy clients: _PROBE_HOST and _PROBE_PORT
+_PROBE_HOST="" _PROBE_PORT=""
+_probe_site() {
+    _PROBE_HOST="${MASKING_HOST:-}" _PROBE_PORT="${MASKING_PORT:-443}"
+    # The site of the cover shield counts only without a site from mask-backend
+    if [ -z "$_PROBE_HOST" ] && [ "${COVER_SHIELD_ENABLED:-false}" = "true" ] && [ -n "${COVER_FALLBACK_TARGET:-}" ]; then
+        local _t="${COVER_FALLBACK_TARGET#*://}" # strip https:// or http://
+        _t="${_t%%/*}"                           # strip path
+        _PROBE_HOST="$_t" _PROBE_PORT="443"
+        if [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\](:([0-9]+))?$ ]]; then
+            _PROBE_HOST="${BASH_REMATCH[1]}" _PROBE_PORT="${BASH_REMATCH[3]:-443}"
+        elif [[ "$_t" == *":"* ]] && [[ "${_t//[^:]/}" = ":" ]]; then
+            _PROBE_HOST="${_t%%:*}" _PROBE_PORT="${_t#*:}"
+        fi
+    fi
+    if [ -z "$_PROBE_HOST" ]; then
+        _PROBE_HOST="${PROXY_DOMAIN:-cloudflare.com}"
+        _PROBE_HOST="${_PROBE_HOST%%,*}"
+        _PROBE_HOST="${_PROBE_HOST// /}"
+    fi
+}
+
+# The same as host:port
+_probe_site_text() {
+    _probe_site
+    printf '%s:%s\n' "$(_url_host "$_PROBE_HOST")" "$_PROBE_PORT"
+}
+
+# Host $1 as it stands in an address: IPv6 in brackets
+_url_host() {
+    case "$1" in *:*) printf '[%s]\n' "$1" ;; *) printf '%s\n' "$1" ;; esac
+}
+
 # Write the engine config for the loaded settings, users and upstreams to file $1.
 # Returns 1 when the file is not complete.
 _render_telemt_config() {
@@ -2173,32 +2206,13 @@ _render_telemt_config() {
     local domain="${raw_domain%%,*}"
     domain="${domain// /}"
     local mask_enabled="${MASKING_ENABLED:-true}"
-    local mask_host="${MASKING_HOST:-}"
-    local mask_port="${MASKING_PORT:-443}"
     local unknown_sni="${UNKNOWN_SNI_ACTION:-mask}"
     if [ "${COVER_SHIELD_ENABLED:-false}" = "true" ]; then
         mask_enabled="true"
         unknown_sni="mask"
-        # Fallback to COVER_FALLBACK_TARGET only if no explicit MASKING_HOST is set
-        if [ -z "$mask_host" ] && [ -n "${COVER_FALLBACK_TARGET:-}" ]; then
-            local _t="${COVER_FALLBACK_TARGET#*://}" # strip https:// or http://
-            _t="${_t%%/*}"                           # strip path
-            if [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
-                mask_host="${BASH_REMATCH[1]}"
-                mask_port="${BASH_REMATCH[2]}"
-            elif [[ "$_t" =~ ^\[([0-9a-fA-F:]+)\]$ ]]; then
-                mask_host="${BASH_REMATCH[1]}"
-                mask_port="443"
-            elif [[ "$_t" == *":"* ]] && [[ "${_t//[^:]/}" = ":" ]]; then
-                mask_host="${_t%%:*}"
-                mask_port="${_t#*:}"
-            else
-                mask_host="$_t"
-                mask_port="443"
-            fi
-        fi
     fi
-    mask_host="${mask_host:-$domain}"
+    _probe_site
+    local mask_host="$_PROBE_HOST" mask_port="$_PROBE_PORT"
     local ad_tag="${AD_TAG:-}"
     ad_tag=$(echo "$ad_tag" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     [[ "$ad_tag" =~ ^[0-9a-f]{32}$ ]] || ad_tag=""
@@ -5461,6 +5475,11 @@ run_doctor() {
         echo -e "  ${YELLOW}!${NC}  Domain ${domain} unreachable (engine will use fallback cert)"
         issues=$((issues + 1))
     fi
+    local _cover
+    if _cover=$(_cover_site_problem); then
+        echo -e "  ${YELLOW}!${NC}  ${_cover}"
+        issues=$((issues + 1))
+    fi
 
     if [ "$PROXY_PROTOCOL" = "true" ] && [ -z "$PROXY_PROTOCOL_TRUSTED_CIDRS" ]; then
         echo -e "  ${YELLOW}!${NC}  PROXY protocol is accepted from everybody: any client can fake its address. Turn it off and on in the settings menu to set the trusted addresses"
@@ -8228,6 +8247,8 @@ run_verify() {
     _check "Port ${PROXY_PORT} listening" _port_listening "$PROXY_PORT"
     _check "Metrics endpoint responds"  curl -fsS --max-time 3 "http://127.0.0.1:${PROXY_METRICS_PORT:-9090}/metrics" -o /dev/null
     _check "TLS handshake on proxy port" _verify_tls "${_domains[0]}"
+    local _cover
+    ! _cover=$(_cover_site_problem) || echo -e "  ${YELLOW}!${NC}  ${_cover}"
     # As in doctor, every answer counts, also "403 Forbidden": the engine needs only the TLS part
     for _dom in "${_domains[@]}"; do
         _check "Domain ${_dom} reachable" curl -s --max-time 5 -o /dev/null "https://${_dom}"
@@ -11146,15 +11167,16 @@ run_geo_fence() {
 
 # What the engine really does with connections that are no proxy clients
 _show_probe_answer() {
-    local _host="${MASKING_HOST:-${PROXY_DOMAIN:-cloudflare.com}}"
     if [ "${MASKING_ENABLED:-true}" != "true" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
         echo -e "     Probes on port ${PROXY_PORT:-443}: ${YELLOW}connection closed (masking is off)${NC}"
         return 0
     fi
-    echo -e "     Probes on port ${PROXY_PORT:-443}: ${GREEN}forwarded to ${_host%%,*}:${MASKING_PORT:-443}${NC} (masking)"
+    echo -e "     Probes on port ${PROXY_PORT:-443}: ${GREEN}forwarded to $(_probe_site_text)${NC} (masking)"
     if [ "${UNKNOWN_SNI_ACTION:-mask}" = "drop" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
         echo -e "     Probes with another domain name: ${CYAN}dropped${NC}"
     fi
+    local _problem
+    ! _problem=$(_cover_site_problem) || echo -e "     ${YELLOW}Warning:${NC} ${_problem}"
 }
 
 run_decoy_web() {
@@ -13763,7 +13785,7 @@ run_honeypot() {
             _masking_on || _was_masking=false
             MASKING_ENABLED="true"
             HONEYPOT_ENABLED="true"
-            apply_engine_settings "Masking is on: probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || return 1
+            apply_engine_settings "Masking is on: probes are forwarded to $(_probe_site_text)" || return 1
             [ "$_was_masking" = true ] || _warn_dd_links_stop
             ;;
         off|disable)
@@ -14468,6 +14490,49 @@ _parse_cover_target() {
     _COVER_PORT="$_VALID_VALUE"
 }
 
+# For cover-shield off
+_remember_mask_before_shield() {
+    [ -z "${COVER_PREV_MASK:-}" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ] || return 0
+    COVER_PREV_MASK="${MASKING_HOST:-}|${MASKING_PORT:-443}|${UNKNOWN_SNI_ACTION:-mask}|${MASKING_ENABLED:-true}"
+}
+
+# cover-shield on without a site: the one that the admin chose earlier, or the cover domain
+_COVER_OLD_DEFAULT="https://cloudflare.com"
+_use_saved_cover_target() {
+    case "${COVER_FALLBACK_TARGET:-}" in
+        "" | "$_COVER_OLD_DEFAULT")
+            _remember_mask_before_shield
+            COVER_FALLBACK_TARGET="" ;;
+        *) _use_cover_target "$COVER_FALLBACK_TARGET" ;;
+    esac
+}
+
+# Print what is wrong with the site that gets the probes, if it is not the cover domain:
+# a censor sends the domain name from the links. Returns 1 when nothing is wrong or known.
+_cover_site_problem() {
+    local _name="${PROXY_DOMAIN:-cloudflare.com}" _site _out _what
+    _name="${_name%%,*}"
+    _name="${_name// /}"
+    _masking_on && command -v openssl >/dev/null 2>&1 || return 1
+    _probe_site
+    [ "${_PROBE_HOST,,}" != "${_name,,}" ] || return 1
+    _site=$(_probe_site_text)
+    _out=$(echo | timeout 8 openssl s_client -connect "$_site" -servername "$_name" -verify_hostname "$_name" 2>&1) || true
+    case "$_out" in
+        *verify_hostname*) return 1 ;; # an old openssl does not know the option
+        *"BEGIN CERTIFICATE"*)
+            [[ "$_out" == *[Hh]"ostname mismatch"* ]] || return 1
+            _what="shows the certificate of another site" ;;
+        *CONNECTED*) _what="refuses the TLS handshake" ;;
+        *) _what="does not answer" ;;
+    esac
+    printf 'Probes go to %s, which %s when a censor asks for %s. That gives the proxy away. To send them to your cover domain: mtproxymax mask-backend default\n' "$_site" "$_what" "$_name"
+}
+_warn_cover_site() {
+    local _problem
+    ! _problem=$(_cover_site_problem) || log_warn "$_problem"
+}
+
 # Make $1 the cover site, and remember what probes got before, for cover-shield off
 _use_cover_target() {
     local _target="${1//\'/}"
@@ -14476,9 +14541,9 @@ _use_cover_target() {
         log_error "'${1}' is not a usable site. Examples: https://example.com, https://example.com:8443, https://[2001:db8::1]:443. Nothing was changed."
         return 1
     fi
-    if [ -z "${COVER_PREV_MASK:-}" ] && [ "${COVER_SHIELD_ENABLED:-false}" != "true" ]; then
-        COVER_PREV_MASK="${MASKING_HOST:-}|${MASKING_PORT:-443}|${UNKNOWN_SNI_ACTION:-mask}|${MASKING_ENABLED:-true}"
-    fi
+    _remember_mask_before_shield
+    # Without a port it would look like the value that v1.5-LTS saved for everybody
+    [ "$_target" != "$_COVER_OLD_DEFAULT" ] || _target+=":443"
     COVER_FALLBACK_TARGET="$_target"
     MASKING_HOST="$_COVER_HOST"
     MASKING_PORT="$_COVER_PORT"
@@ -14510,7 +14575,7 @@ _set_mask_backend() {
     engine_settings_begin
     COVER_PREV_MASK=""
     if [ "$_MB_HOST" = default ]; then
-        MASKING_HOST="" MASKING_PORT="443"
+        MASKING_HOST="" MASKING_PORT="443" COVER_FALLBACK_TARGET=""
         apply_engine_settings "Mask backend is the cover domain again"
         return
     fi
@@ -14537,9 +14602,8 @@ run_cover_shield() {
             check_root
             [ -z "${PROXY_PORT:-}" ] && { log_error "PROXY_PORT not configured"; return 1; }
             engine_settings_begin
-            _use_cover_target "${target:-${COVER_FALLBACK_TARGET:-https://cloudflare.com}}" || return 1
+            if [ -n "$target" ]; then _use_cover_target "$target"; else _use_saved_cover_target; fi || return 1
             log_info "Activating Reverse-Proxy Cover Shield (Active Probe Defense)..."
-            log_info "Fallback Target configured to: ${COVER_FALLBACK_TARGET}"
             UNKNOWN_SNI_ACTION="mask"
             if [ "${MASKING_ENABLED:-true}" != true ]; then
                 # The engine takes only FakeTLS clients then, and the links follow this setting
@@ -14547,7 +14611,8 @@ run_cover_shield() {
                 log_warn "Traffic masking was off. The cover shield turns it on, so links that start with 'dd' stop working: send your users the new ones (mtproxymax secret link <label>)"
             fi
             COVER_SHIELD_ENABLED="true"
-            apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to ${COVER_FALLBACK_TARGET})" || return 1
+            apply_engine_settings "Reverse-Proxy Cover Shield activated! (Non-MTProto probes forwarded to $(_probe_site_text))" || return 1
+            _warn_cover_site
             ;;
         off|disable)
             check_root
@@ -14572,6 +14637,7 @@ run_cover_shield() {
             engine_settings_begin
             _use_cover_target "$target" || return 1
             apply_engine_settings "Cover Shield fallback target updated to: ${COVER_FALLBACK_TARGET}" || return 1
+            _warn_cover_site
             ;;
         status|"")
             echo -e "\n  🕵️ ${BOLD}Suite 3: Reverse-Proxy Cover Shield & Active Probe Defense:${NC}"
@@ -14581,7 +14647,8 @@ run_cover_shield() {
                 echo -e "     Status:        ${YELLOW}DISABLED${NC}"
             fi
             echo -e "     Listen Port:   ${CYAN}${PROXY_PORT:-443}${NC}"
-            echo -e "     Fallback Site: ${CYAN}${COVER_FALLBACK_TARGET:-https://cloudflare.com}${NC}"
+            # When it is off: the site that "on" would take
+            echo -e "     Fallback Site: ${CYAN}$([ "${COVER_SHIELD_ENABLED:-false}" = true ] || _use_saved_cover_target >/dev/null 2>&1; COVER_SHIELD_ENABLED=true; _probe_site_text)${NC}"
             _show_probe_answer
             echo -e "  Usage: mtproxymax cover-shield [on|off|status|target <url>]\n"
             ;;
@@ -18607,7 +18674,7 @@ portal_serve() {
     log_info "Starting Self-Service Web Portal v2 on port ${port}..."
     _web_service_start portal "Self-Service Portal" || true
     if _web_server_wait "$PORTAL_PID_FILE" "http.server" "$port"; then
-        log_success "Portal running on http://${bind:-$(_server_address || true)}:${port} (PID $(cat "$PORTAL_PID_FILE" 2>/dev/null))"
+        log_success "Portal running on http://$(_url_host "${bind:-$(_server_address || true)}"):${port} (PID $(cat "$PORTAL_PID_FILE" 2>/dev/null))"
         case "$bind" in
         127.* | ::1) ;;
         *) log_warn "Plain HTTP: anybody on the way can read the links of your users. Better: 'mtproxymax portal serve --bind 127.0.0.1' with HTTPS from NGINX or Caddy in front." ;;
@@ -19332,7 +19399,7 @@ function logout() {
 }
 
 // ── Pages ──
-const LOADERS = { overview: () => loadDays(), users: () => {}, vouchers: loadVouchers, backups: loadBackups, system: loadSystem };
+const LOADERS = { overview: loadOverview, users: loadUsers, vouchers: loadVouchers, backups: loadBackups, system: loadSystem };
 
 function showTab(name) {
   TAB = LOADERS[name] ? name : 'overview';
@@ -19349,8 +19416,15 @@ async function loadTab() {
   try { await LOADERS[TAB](); } catch (e) { if (UNLOCKED) say(e.message, true); }
 }
 
+async function loadOverview() {
+  try { await loadUsers(); } finally { await loadDays(); }
+}
+
+let usersAsked = 0;
 async function loadUsers() {
+  const turn = ++usersAsked;
   const [sum, usr] = await Promise.all([getJson('/api/summary'), getJson('/api/users')]);
+  if (turn !== usersAsked) return; // a newer answer is on its way
   $('verPill').textContent = 'v' + sum.version + ' · Engine ' + sum.engine_version;
   $('kpis').innerHTML = `
     <div class="card"><div class="kpi-l">Server</div><div class="kpi-v">${esc(sum.server_label)}</div></div>
@@ -19373,7 +19447,9 @@ async function loadUsers() {
 async function refreshAll() {
   if (!UNLOCKED) return;
   $('refreshBtn').disabled = true;
-  try { await loadUsers(); } catch (e) { if (UNLOCKED) say(e.message, true); }
+  if (TAB !== 'overview' && TAB !== 'users') {
+    try { await loadUsers(); } catch (e) { if (UNLOCKED) say(e.message, true); }
+  }
   await loadTab();
   $('refreshBtn').disabled = false;
 }
@@ -19504,7 +19580,7 @@ function addLive(now, time) {
         point.down = (point.down || 0) + (b.out - a.out) / secs;
         point.up = (point.up || 0) + (b.in - a.in) / secs;
       }
-    } else if (lastLive && LIVE.length) {
+    } else if (secs === 0 && lastLive && LIVE.length) { // below 0: the server was restarted
       return; // the same answer as before, from the cache of the server
     }
   }
@@ -19702,8 +19778,9 @@ async function addUser() {
 async function doAction(action, user) {
   let ok = false;
   try {
-    await act(action, { user });
+    const note = ((await act(action, { user })).output || '').match(/No WEB user is left[^]*/);
     ok = true;
+    if (note) say(note[0], true); // the WEB endpoint is off now
   } catch (e) {
     if (UNLOCKED) say(e.message, true);
   }
@@ -19980,8 +20057,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if fmt not in ("html", "csv"):
                 self._send(400, json.dumps({"error": "Invalid format"}))
                 return
-            with tempfile.NamedTemporaryFile(suffix=f".{fmt}", delete=False) as tf:
-                tmp_path = tf.name
+            try:
+                with tempfile.NamedTemporaryFile(suffix=f".{fmt}", delete=False) as tf:
+                    tmp_path = tf.name
+            except OSError:
+                self._send(500, json.dumps({"error": "Could not write the report (is the disk full?)"}))
+                return
             try:
                 r = run_cli_action(env, ["export-report", fmt, tmp_path], 300)
                 if r.returncode != 0 or not os.path.isfile(tmp_path):
@@ -20177,20 +20258,20 @@ webui_start() {
 
     _web_service_start webui "Admin Web UI" || true
     if _web_server_wait "$WEBUI_PID_FILE" "webui_server.py" "$port"; then
-        log_success "Admin Web UI running at http://${bind}:${port} (PID $(cat "$WEBUI_PID_FILE" 2>/dev/null))"
+        log_success "Admin Web UI running at http://$(_url_host "$bind"):${port} (PID $(cat "$WEBUI_PID_FILE" 2>/dev/null))"
         log_info "Retrieve token: mtproxymax webui token"
-        if [ "$bind" = "127.0.0.1" ]; then
+        if [ "$bind" = "127.0.0.1" ] || [ "$bind" = "::1" ]; then
             local _host; _host=$(_server_address) || _host=""
-            log_info "Remote tunnel: ssh -N -L ${port}:127.0.0.1:${port} root@${_host:-<address of this server>}"
+            log_info "Remote tunnel: ssh -N -L ${port}:$(_url_host "$bind"):${port} root@${_host:-<address of this server>}"
         fi
     else
         webui_stop >/dev/null 2>&1 || true
-        log_error "Admin Web UI failed to start on ${bind}:${port}"
+        log_error "Admin Web UI failed to start on $(_url_host "$bind"):${port}"
         WEBUI_PORT="$old_port"
         WEBUI_BIND="$old_bind"
         WEBUI_ENABLED="$old_enabled"
         save_settings || return 1
-        [ "$was_running" = false ] || { _web_service_start webui "Admin Web UI" && log_info "Went back to ${old_bind}:${old_port}"; } || true
+        [ "$was_running" = false ] || { _web_service_start webui "Admin Web UI" && log_info "Went back to $(_url_host "$old_bind"):${old_port}"; } || true
         return 1
     fi
 }
@@ -20204,7 +20285,7 @@ webui_status() {
     else
         running="${YELLOW}STOPPED${NC}"
     fi
-    echo -e "  ${BOLD}Admin Web UI:${NC} ${running}${pid_info} (${WEBUI_BIND:-127.0.0.1}:${WEBUI_PORT:-8440})"
+    echo -e "  ${BOLD}Admin Web UI:${NC} ${running}${pid_info} ($(_url_host "${WEBUI_BIND:-127.0.0.1}"):${WEBUI_PORT:-8440})"
 }
 
 show_webui_menu() {
@@ -25636,6 +25717,8 @@ _cb_send_link() {
 _tg_button_bar() {
     local chat="$1"
     _UI_ROLE="$(_check_tg_role "$chat")"
+    # In an administrator group a member's taps are refused (see _cb_dispatch)
+    [ "$_UI_ROLE" != none ] || [[ "$chat" != -* ]] || [ "$(_tg_listed_role "$chat")" = none ] || return 0
     _kb_reset
     _kb_row "$(_cb_can u l && printf '👥 Users|u:l:0')" "$(_cb_can t && printf '📈 Traffic|t')"
     _ct menu
@@ -29180,7 +29263,7 @@ show_cli_help() {
     echo -e "    ${GREEN}client-mss${NC} [status|off|tspu|tspu-fast]  Packet size towards clients (off=normal TCP, tspu=tiny packets against DPI, slow)"
     echo -e "                               tspu-fast (experimental)=tiny packets only for the first answer, then full speed"
     echo -e "    ${GREEN}resources${NC} [status|clear|set <cpus|none> <mem|none>] Container CPU/memory limits"
-    echo -e "    ${GREEN}mask-backend${NC} [host:port]  Show or set mask backend for non-proxy traffic"
+    echo -e "    ${GREEN}mask-backend${NC} [host:port|default]  Show or set mask backend for non-proxy traffic"
     echo -e "    ${GREEN}mask-relay-bytes${NC} [N|0|clear]  Max bytes per direction on mask relay (0=unlimited)"
     echo -e "    ${GREEN}tg-urls${NC} [get|set <field> <url>|clear]  Custom Telegram infrastructure URLs (restricted regions)"
     echo -e "    ${GREEN}info${NC}                    Comprehensive server + proxy info"
@@ -30252,7 +30335,7 @@ cli_main() {
             load_settings
             local _mh="${1:-}" _mp="${2:-}"
             if [ -z "$_mh" ]; then
-                echo -e "  Mask backend: ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}"
+                echo -e "  Mask backend: $(_probe_site_text)"
                 return
             fi
             check_root
@@ -34133,7 +34216,7 @@ show_settings_menu() {
         echo -e "  ${BOLD}Domain:${NC}      ${PROXY_DOMAIN}"
         echo -e "  ${BOLD}CPU:${NC}         ${PROXY_CPUS:-unlimited}"
         echo -e "  ${BOLD}Memory:${NC}      ${PROXY_MEMORY:-unlimited}"
-        echo -e "  ${BOLD}Masking:${NC}     $(_masking_on && echo "true → ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}" || echo false)"
+        echo -e "  ${BOLD}Masking:${NC}     $(_masking_on && echo "true → $(_probe_site_text)" || echo false)"
         echo -e "  ${BOLD}Ad-tag:${NC}      ${AD_TAG:-${DIM}not set${NC}}"
         echo -e "  ${BOLD}Update notice:${NC} $([ "$AUTO_UPDATE_ENABLED" = "true" ] && echo "on" || echo "off") ${DIM}(updates are installed only by 'mtproxymax update')${NC}"
         echo -e "  ${BOLD}PROXY proto:${NC} ${PROXY_PROTOCOL}$([ "$PROXY_PROTOCOL" = "true" ] && case "$PROXY_PROTOCOL_TRUSTED_CIDRS" in "") echo " (trusted: EVERYBODY, turn it off and on to set a list)" ;; none) echo " (trusted: nobody)" ;; *) echo " (trusted: ${PROXY_PROTOCOL_TRUSTED_CIDRS})" ;; esac)"
@@ -34339,7 +34422,7 @@ show_settings_menu() {
             9) show_engine_menu ;;
             m|M)
                 echo -e "  ${DIM}Non-proxy TLS traffic is forwarded to this backend.${NC}"
-                echo -e "  ${DIM}Current: ${MASKING_HOST:-${PROXY_DOMAIN}}:${MASKING_PORT:-443}${NC}"
+                echo -e "  ${DIM}Current: $(_probe_site_text)${NC}"
                 echo ""
                 echo -en "  ${BOLD}Host [${MASKING_HOST:-${PROXY_DOMAIN}}]:${NC} "
                 local _mh; read -r _mh || { _prompt_cancelled; continue; }

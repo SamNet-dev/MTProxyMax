@@ -341,7 +341,7 @@ Your proxy traffic looks like normal HTTPS traffic. The **Fake TLS V2** engine i
 - **Multi-Domain SNI Pool (`tls_domains`):** Accept several cover domains (e.g., `cloudflare.com,www.microsoft.com,www.google.com`) in one proxy: `mtproxymax domain-pool <d1,d2,...>` sets the whole list. New links use the first domain; links with another domain of the list keep working.
 - **Kernel SYN Shield:** Kernel rate limit that drops new connections from one IP above 25 per second (burst 60) before they reach the engine (`mtproxymax syn-shield on`).
 - **Anti-DPI Shield (`mtproxymax shield on`):** Lowers the TCP segment size (MSS) to `1360`, which makes packets smaller. It changes nothing in the TLS handshake.
-- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards HTTP requests and TLS handshakes without a valid secret to a real website (e.g., `https://cloudflare.com`) instead of closing the connection. Set another site with `mtproxymax cover-shield target <url>`; `cover-shield off` brings back the site from before, and `mtproxymax mask-backend default` goes back to your cover domain.
+- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards HTTP requests and TLS handshakes without a valid secret to your cover domain instead of closing the connection. Set another site with `mtproxymax cover-shield target <url>`; it must accept a TLS handshake for your cover domain, otherwise the proxy is easier to detect (`cover-shield status`, `verify` and `doctor` warn). `cover-shield off` brings back the site from before, and `mtproxymax mask-backend default` goes back to your cover domain. **Turned on with v1.5 or older?** That version used `https://cloudflare.com` for everybody, and an update does not change it: check `mtproxymax cover-shield status`.
 - **Stealth Presets (`normal` vs `ultra`):** Anti-replay hardening (`mtproxymax stealth ultra`, restarts the proxy). `ultra` tightens the replay window to 180 seconds, expands the nonce cache to 131,072 entries, and drops unknown SNI probes immediately.
 - **TCP MSS Clamping:** Prevents MTU black hole drops and packet fragmentation by aligning kernel TCP Maximum Segment Size `--clamp-mss-to-pmtu` (`mtproxymax clamp-mss on`).
 - **Telemt Client MSS Control:** Configure Telemt's internal anti-censorship segment sizing (`mtproxymax client-mss status|off|tspu|tspu-fast`). Defaults to `off` (normal TCP behavior for maximum throughput across WireGuard/policy-routed networks), with optional `tspu` mode for DPI evasion in heavily censored regions.
@@ -903,7 +903,7 @@ mtproxymax upstream test v2ray-tunnel
 - **Multi-Core IRQ Packet Spreading (`mtproxymax cpu-tune on`):** Distributes incoming encrypted packet processing across all available CPU cores via Linux Receive Packet Steering (RPS/RFS), with automatic containerization fallback detection for LXC/OpenVZ environments.
 - **TCP BBR Congestion Control & ECN Tuning (`mtproxymax bbr on`):** Activates the BBR version of your kernel (`bbr`), Fair Queueing (`fq`), Explicit Congestion Notification (`tcp_ecn=1`), and 16MB buffers, and keeps the settings after a reboot.
 - **Anti-DPI Shield (`mtproxymax shield on`):** Lowers the TCP MSS to `1360`, so packets are smaller.
-- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards connections without a valid secret to a real website (e.g., `https://cloudflare.com`) instead of closing them.
+- **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards connections without a valid secret to a real website (your cover domain, or the site you set) instead of closing them.
 
 The kernel boosters stay on after a reboot. `off` brings back the kernel values from before, except those that another booster still uses.
 
@@ -1614,7 +1614,7 @@ mtproxymax auto-rotate [N|off]          # Global policy: auto-rotate older than 
 mtproxymax port [get|<number>]          # Get/set proxy port
 mtproxymax ip [get|auto|<address>]      # Get/set custom IP for proxy links
 mtproxymax domain [get|clear|<host>]    # Get/set FakeTLS domain (clear = cloudflare.com)
-mtproxymax mask-backend [host:port]     # Set mask backend for non-proxy traffic
+mtproxymax mask-backend [host:port|default] # Set mask backend for non-proxy traffic (default = cover domain)
 mtproxymax mask-relay-bytes [N|0|clear] # Max bytes per dir on mask relay (0=unlimited)
 mtproxymax tg-urls [get|set <field> <url>|clear]  # Custom Telegram infra URLs
 mtproxymax adtag set <hex>              # Set ad-tag

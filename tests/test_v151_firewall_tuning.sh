@@ -29,6 +29,8 @@ check() {
     fi
 }
 
+_cover_site_problem() { return 1; } # asks the site itself
+
 # ── Models of the kernel tools ───────────────────────────────
 RULES="$TEST_ROOT/rules" # lines such as: filter -A INPUT -p tcp ...
 KERNEL="$TEST_ROOT/kernel" # lines such as: net.core.somaxconn=4096

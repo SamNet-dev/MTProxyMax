@@ -50,6 +50,7 @@ assert_contains() {
 is_proxy_running() { return 1; }
 restart_proxy_container() { return 0; }
 check_root() { return 0; }
+_cover_site_problem() { return 1; } # asks the site itself
 
 LAST_WARN=""
 log_warn() { LAST_WARN="$*"; }
