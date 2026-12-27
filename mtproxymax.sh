@@ -21609,15 +21609,18 @@ _background_service_current() {
     return 1
 }
 
-# The same, for a service that was started a moment ago
+# The same, for a service that was restarted a moment ago. systemd stops the old daemon at
+# once; OpenRC waits until it ends its present step, which can take 30 seconds.
 _wait_background_service() {
-    local _try
-    for _try in 1 2 3 4 5 6 7 8 9 10; do
-        ! _background_service_current || return 0
-        case "$(detect_init_system)" in none) return 1 ;; esac
+    local _end=$SECONDS
+    case "$(detect_init_system)" in
+        systemd) _end=$((_end + 5)) ;;
+        openrc) _end=$((_end + 40)) ;;
+    esac
+    until _background_service_current; do
+        [ "$SECONDS" -lt "$_end" ] || return 1
         sleep 0.5 2>/dev/null || sleep 1
     done
-    return 1
 }
 
 # Is it installed completely, and does it start at boot?
@@ -30258,7 +30261,7 @@ _migrate_old_data() {
 # files) holds how far it is for the script with this checksum:
 #   <version checksum>                 done: the service is enabled and runs the new code
 #   restart <time> <version checksum>  only the service is left. Its restart was asked for at
-#                                      <time> (0: not yet) and is tried again after 30 s.
+#                                      <time> (0: not yet) and is tried again after 60 s.
 #                                      Without systemd and OpenRC it stays like this.
 #   anything else                      nothing is certain: do every step
 _post_update_migrate() {
@@ -30320,7 +30323,7 @@ _post_update_migrate() {
         # It may still be starting
         read -r _ _asked _ <<< "$_state"
         _now=$(date +%s)
-        [ "$_now" -lt "$_asked" ] || [ $((_now - _asked)) -ge 30 ] || exit 1
+        [ "$_now" -lt "$_asked" ] || [ $((_now - _asked)) -ge 60 ] || exit 1
         _rc=1
         if [ "$_current" = true ]; then
             ( exec {_fd}>&-; ensure_background_service --no-restart ) || true
