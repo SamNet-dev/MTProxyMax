@@ -1480,7 +1480,7 @@ Master-Slave Replication (optional):
 | **telemt** | Rust MTProto engine running inside Docker |
 | **Background service** | Quotas, expiry, traffic counters, daily jobs and the Telegram bot (systemd or OpenRC). It runs on every install, also without a bot |
 | **Replication sync service** | systemd timer pushing config to slave servers |
-| **Prometheus endpoint** | `/metrics` on port 9090 (localhost only) |
+| **Prometheus endpoint** | `/metrics` on a local port (`mtproxymax metrics-port`; a random free one on new installations, 9090 on older ones) |
 
 </details>
 
@@ -1621,6 +1621,7 @@ mtproxymax auto-rotate [N|off]          # Global policy: auto-rotate older than 
 
 ```bash
 mtproxymax port [get|<number>]          # Get/set proxy port
+mtproxymax metrics-port [<number>|auto] # Show/set the local port of the engine's statistics (auto = random free one)
 mtproxymax ip [get|auto|<address>]      # Get/set custom IP for proxy links
 mtproxymax domain [get|clear|<host>]    # Get/set FakeTLS domain (clear = cloudflare.com)
 mtproxymax mask-backend [host:port|default] # Set mask backend for non-proxy traffic (default = cover domain)
@@ -1993,6 +1994,12 @@ Click a version to open its notes. Updating to v1.5.1? Open it and see *Read thi
 <summary><b>v1.5.1-LTS</b> — Reach Check, Traffic per Day, Customer Languages, Security Hardening</summary>
 
 New features, and many repairs after a full review of the script. The engine is unchanged (`3.5.17-66708d2`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
+
+- **Fix of 28 December 2026: "Address already in use".** The engine needs a second port for its statistics, open only on the server itself. It was always 9090, which Cockpit and Prometheus also use. The engine then stopped, and did not say which port it meant. **Do you have this problem?** Run `mtproxymax update`, then `mtproxymax restart`.
+  - New installations use a random free port (20000 to 29999). Existing servers keep theirs as long as it works, so a Prometheus that reads 9090 is not affected.
+  - If another program has the port, a start, restart or update chooses a free one and saves it. If a program takes it later, for example after a reboot, the regular check repairs the proxy within about 5 minutes. The same goes for extra port instances; on a replication slave, change those on the master.
+  - Setup names the program that has port 443 and suggests a free port: press Enter to take it, or enter your own.
+  - New: `mtproxymax metrics-port [<number>|auto]`, also in the settings menu, shows or changes the port of the statistics. Messages about a port in use name the port and the program, also in `mtproxymax status`.
 
 - **New features** (what contacts an outside service or writes to customers is off until you switch it on):
   - **`mtproxymax reach [ir|ru|tr|all|<country codes>]`** asks test servers of check-host.net in other countries whether they can open your proxy port, and compares with two more countries, so a closed firewall is not mistaken for a block. It sends the address and port of the proxy to check-host.net and asks before the first time (`--yes` for scripts). Also in the menu (Proxy Management → 6) and in the bot (`/mp_reach`, superadmin only).

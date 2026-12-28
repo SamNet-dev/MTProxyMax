@@ -2625,6 +2625,11 @@ _fetch_metrics() {
     if [ -z "$_METRICS_CACHE" ]; then
         _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://localhost:${mport}/metrics" 2>/dev/null) || _METRICS_CACHE=""
     fi
+    # metrics_port_set: the engine that still runs has the port from before
+    if [ -z "$_METRICS_CACHE" ] && [ -n "${_METRICS_PORT_BEFORE:-}" ]; then
+        _METRICS_CACHE=$(curl -s --noproxy '*' --max-time 2 "http://127.0.0.1:${_METRICS_PORT_BEFORE}/metrics" 2>/dev/null) || _METRICS_CACHE=""
+        [[ "$_METRICS_CACHE" == *telemt_uptime_seconds* ]] || _METRICS_CACHE=""
+    fi
     if [ -z "$_METRICS_CACHE" ] && [ "${ENGINE_MODE:-docker}" = "docker" ] && command -v docker &>/dev/null; then
         local _cip
         _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mtproxymax 2>/dev/null | head -1)
@@ -8403,7 +8408,7 @@ _mtproxymax_completion() {
 
     # Top-level commands
     if [ "$COMP_CWORD" -eq 1 ]; then
-        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score reach webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal language remind webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
+        local cmds="start stop restart status menu install uninstall secret upstream port ip domain mask-backend mask-relay-bytes tg-urls adtag traffic connections metrics metrics-port logs health doctor info maintenance ban unban bans migrate changelog backup restore backups config uptime notify port-check profile auto-rotate template sweep tune verify history completion speedtest telegram replication rebuild update engine geoblock sni-policy digest ping-dc shield stealth clamp-mss domain-pool dpi-inspect cover-watchdog lockdown port-pool qos happy-hours notify-expiry abuse-watch broadcast export-lb ddns diag-dump snapshot daily-report ssh-shield net-grade onboard tcp-boost leak-scan cert-check clone-link bootstrap heal auto-heal tcp-clean socket-boost tls-pad honeypot tcp-fastpath ram-tune port-hop cpu-tune top export-client export-report qr-sheet tag guest pool calendar geofence decoy auto-sni dc-optimize ip-score reach webhook failover eco-mode chaos-test evacuate speed-limit fleet ssl backup-cloud upload-test resources portal language remind webui web voucher admin rbac quota-mode instance bind client-mss syn-shield bbr cover-shield scanner-shield firewall portforward connlog version help"
         COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
         return 0
     fi
@@ -15182,11 +15187,139 @@ _port_blocked() {
         # shellcheck disable=SC2046,SC2183
         _hex=$(printf '%02X%02X%02X%02X' $(printf '%s' "$_bind" | awk -F. '{ print $4, $3, $2, $1 }'))
         awk -v p="$(printf '%04X' "$_p")" -v own="$_hex" '
-            $4 == "0A" { split($2, a, ":"); if (a[2] == p && (a[1] == own || a[1] ~ /^0+$/)) f = 1 }
+            $4 == "0A" { split($2, a, ":"); if (a[2] == p && (a[1] == own || a[1] == "0000000000000000FFFF0000" own || a[1] ~ /^0+$/)) f = 1 }
             END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
         return
     fi
     return 0
+}
+
+# The program that listens on TCP port $1, as "nginx (PID 123)". Nothing when unknown
+_port_holder() {
+    local _out=""
+    if command -v ss &>/dev/null; then
+        _out=$(ss -tlnp 2>/dev/null) || _out=""
+    elif command -v netstat &>/dev/null; then
+        _out=$(netstat -tlnp 2>/dev/null) || _out=""
+    fi
+    printf '%s\n' "$_out" | awk -v end=":$1" '
+        substr($4, length($4) - length(end) + 1) != end { next }
+        match($0, /\(\("[^"]*",pid=[0-9]+/) {
+            who = substr($0, RSTART + 3, RLENGTH - 3)
+            pid = who; sub(/.*pid=/, "", pid); sub(/".*/, "", who)
+        }
+        who == "" && $7 ~ /^[0-9]+\// { pid = who = $7; sub(/\/.*/, "", pid); sub(/^[0-9]+\//, "", who); sub(/:$/, "", who) }
+        who != "" { gsub(/[^A-Za-z0-9._ -]/, "", who); print who " (PID " pid ")"; exit }'
+}
+
+# "Port 443 is already in use by another process: nginx (PID 123)"
+_port_in_use_text() {
+    local _who
+    _who=$(_port_holder "$1") || _who=""
+    echo "Port ${1} is already in use by another process${_who:+: ${_who}}"
+}
+
+# ── The port for the engine's statistics. Every engine opens one on 127.0.0.1, and stops
+# with "Address already in use" when another program has it.
+
+# Would another program keep the engine in container $2 (default: the primary) from
+# opening 127.0.0.1:$1?
+_metrics_port_blocked() {
+    local PROXY_BIND_IPV4=127.0.0.1 CONTAINER_NAME="${2:-$CONTAINER_NAME}"
+    _port_blocked "$1"
+}
+
+# All ports that MTProxyMax itself uses, except the one for the primary's statistics
+_our_ports() {
+    [ ! -f "$INSTANCES_FILE" ] || load_instances
+    # shellcheck disable=SC2046
+    echo "" "${PROXY_PORT:-443}" "${PORTAL_PORT:-}" "${WEBUI_PORT:-}" "${PORT_POOL_PORTS//,/ }" \
+        "${INSTANCE_PORTS[*]}" "${INSTANCE_METRICS_PORTS[*]}" $(_primary_ports) ""
+}
+
+# Print a random free port for statistics. The range is below the ports that Linux gives to
+# outgoing connections.
+_random_metrics_port() {
+    local _p _try _ours
+    _ours=$(_our_ports)
+    for ((_try = 0; _try < 200; _try++)); do
+        _p=$((20000 + RANDOM % 10000))
+        if [ "$_p" = "${PROXY_METRICS_PORT:-}" ] || [[ "$_ours" == *" $_p "* ]] || _port_listening "$_p"; then continue; fi
+        echo "$_p"
+        return 0
+    done
+    log_error "No free port for the engine's statistics between 20000 and 29999"
+    return 1
+}
+
+# Before the primary engine starts: when another program took the port of its statistics
+# meanwhile, choose another one and save it
+_ensure_metrics_port() {
+    local _old="${PROXY_METRICS_PORT:-9090}" _new _who
+    [ "$_old" = "${PROXY_PORT:-443}" ] || _metrics_port_blocked "$_old" || return 0
+    _new=$(_random_metrics_port) || return 1
+    _who=$(_port_holder "$_old") || _who=""
+    PROXY_METRICS_PORT="$_new"
+    save_settings || { PROXY_METRICS_PORT="$_old"; return 1; }
+    log_warn "Port ${_old} for the engine's statistics is used by ${_who:-another program}. The proxy uses port ${_new} instead. Only programs on this server that read the statistics, such as Prometheus, need the new port."
+}
+
+# The same for the extra instance on port $1 with statistics port $2. Prints the port to use.
+_ensure_instance_metrics_port() (
+    _metrics_port_blocked "$2" "mtproxymax-${1}" || [ "$2" = "${PROXY_METRICS_PORT:-9090}" ] || { echo "$2"; return 0; }
+    if [ "${REPLICATION_ROLE:-}" = slave ]; then
+        # The next sync would bring the old port back
+        log_error "The extra instance on port ${1} needs port ${2} for its statistics. $(_port_in_use_text "$2"). Stop that program, or remove and add the instance on the master."
+        return 1
+    fi
+    _take_file_lock "${INSTANCES_FILE}.lock" 2 || { log_error "Another command is changing the instances. Try again."; return 1; }
+    _new=$(_random_metrics_port) || return 1
+    load_instances
+    for _i in "${!INSTANCE_PORTS[@]}"; do
+        [ "${INSTANCE_PORTS[$_i]}" != "$1" ] || INSTANCE_METRICS_PORTS[$_i]="$_new"
+    done
+    save_instances || return 1
+    log_warn "Port ${2} for the statistics of the extra instance on port ${1} is in use. It uses port ${_new} instead."
+    echo "$_new"
+)
+
+# Does the engine crash again and again because another program has its statistics port?
+# Usage: _engine_lacks_metrics_port [<port of an extra instance> <its statistics port>]
+_engine_lacks_metrics_port() {
+    local _cname="$CONTAINER_NAME"
+    [ -z "${1:-}" ] || _cname="mtproxymax-${1}"
+    [ "$(proxy_state "$_cname" "${1:-}")" = restarting ] || return 1
+    _metrics_port_blocked "${2:-${PROXY_METRICS_PORT:-9090}}" "$_cname"
+}
+
+# Can the statistics move to port $1? Prints the reason when not.
+_check_metrics_port() {
+    validate_port "$1" || { log_error "Port must be 1-65535"; return 1; }
+    if [[ "$(_our_ports)" == *" $1 "* ]]; then log_error "MTProxyMax uses port ${1} for something else already"; return 1; fi
+    _metrics_port_blocked "$1" || return 0
+    log_error "$(_port_in_use_text "$1")"
+    return 1
+}
+
+# Usage: metrics_port_set <port>|auto
+metrics_port_set() {
+    local _new="$1" _METRICS_PORT_BEFORE="${PROXY_METRICS_PORT:-9090}"
+    if [ "$_new" = auto ]; then
+        _new=$(_random_metrics_port) || return 1
+    fi
+    if [ "$_new" != "$_METRICS_PORT_BEFORE" ]; then _check_metrics_port "$_new" || return 1; fi
+    engine_settings_begin
+    PROXY_METRICS_PORT="$_new"
+    apply_engine_settings "The engine's statistics are on 127.0.0.1:${_new}"
+}
+
+# A free port to suggest for the proxy itself. The first ones look like HTTPS to a firewall.
+_free_proxy_port() {
+    local _p
+    for _p in 443 8443 2053 2083 2087 2096 $((10000 + RANDOM % 10000)) $((10000 + RANDOM % 10000)); do
+        if (_check_proxy_port "$_p") >/dev/null 2>&1; then echo "$_p"; return 0; fi
+    done
+    return 1
 }
 
 # Socket numbers that listen on TCP port $1, from the kernel's own tables
@@ -15281,6 +15414,29 @@ _engine_last_error() {
         tail -n 1 | _hide_secrets | cut -c1-300
 }
 
+# The statistics port in the config of engine container $1
+_config_metrics_port() {
+    local _cfg="${CONFIG_DIR}/config.toml"
+    [ "$1" = "$CONTAINER_NAME" ] || _cfg="${CONFIG_DIR}/config-${1##*-}.toml"
+    sed -n 's/^metrics_listen *= *"127\.0\.0\.1:\([0-9]*\)".*/\1/p' "$_cfg" 2>/dev/null || true
+}
+
+# "Address already in use" does not say which port the engine means. Say it, and who has it.
+# Usage: _explain_busy_port <last error of the engine> [container] [its ports]
+_explain_busy_port() {
+    local _cname="${2:-$CONTAINER_NAME}" _p
+    case "$1" in *AddrInUse* | *"in use"*) ;; *) return 0 ;; esac
+    for _p in ${3:-$(_primary_ports)}; do
+        if (CONTAINER_NAME="$_cname"; _port_blocked "$_p"); then
+            echo -e "  ${YELLOW}$(_port_in_use_text "$_p").${NC} Stop that program, or use another port for the proxy: mtproxymax port <number>"
+        fi
+    done
+    _p=$(_config_metrics_port "$_cname")
+    if [ -n "$_p" ] && _metrics_port_blocked "$_p" "$_cname"; then
+        echo -e "  ${YELLOW}$(_port_in_use_text "$_p").${NC} The engine needs it for its statistics. A restart chooses another one: mtproxymax restart"
+    fi
+}
+
 # Print why an engine container does not serve. $1: return code of _wait_proxy_healthy
 _explain_unhealthy() {
     local _cname="${2:-$CONTAINER_NAME}" _port="${3:-}" _err
@@ -15293,6 +15449,7 @@ _explain_unhealthy() {
         log_error "The engine does not stay up; port ${_port} is closed and nobody can connect"
     fi
     [ -z "$_err" ] || echo -e "  ${DIM}Engine: ${_err}${NC}" >&2
+    _explain_busy_port "$_err" "$_cname" "$_port" >&2
     echo -e "  ${DIM}Run: docker logs ${_cname}${NC}" >&2
 }
 
@@ -15328,7 +15485,7 @@ _check_proxy_port() {
     # The engine keeps its port for a moment while another command restarts it
     _wait_for_other_restart
     _port_blocked "$_p" || return 0
-    log_error "Port ${_p} is already in use by another process"
+    log_error "$(_port_in_use_text "$_p")"
     return 1
 }
 
@@ -15384,7 +15541,8 @@ _run_prepared_container() {
     if [ "$_ports" = "$PROXY_PORT" ] && _port_blocked "$PROXY_PORT"; then
         sleep 2
         if _port_blocked "$PROXY_PORT"; then
-            log_error "Port ${PROXY_PORT} is already in use by another process"
+            log_error "$(_port_in_use_text "$PROXY_PORT")"
+            echo -e "  ${DIM}Stop that program, or use another port: mtproxymax port <number>${NC}" >&2
             return 1
         fi
     fi
@@ -15548,6 +15706,8 @@ _prepare_proxy_start() {
         log_info "No secrets configured, generating default..."
         secret_add "default" "" "true" || return 1
     fi
+
+    _ensure_metrics_port || return 1
 
     # Generate config
     generate_telemt_config
@@ -15719,14 +15879,22 @@ _repair_instances() {
             return
         fi
     fi
+    # Docker would try it with the same port for ever
+    if _engine_lacks_metrics_port; then
+        _release_file_lock "$_lock"
+        restart_proxy_container
+        return
+    fi
     if [ ! -s "$INSTANCES_FILE" ] || [ "$(proxy_state)" != running ]; then
         _release_file_lock "$_lock"
         return 0
     fi
     load_instances
     for _i in "${!INSTANCE_PORTS[@]}"; do
-        [ "${INSTANCE_ENABLED[$_i]}" = true ] && [ "${INSTANCE_PORTS[$_i]}" != "${PROXY_PORT:-443}" ] &&
-            [ "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$_i]}" "${INSTANCE_PORTS[$_i]}")" = stopped ] || continue
+        [ "${INSTANCE_ENABLED[$_i]}" = true ] && [ "${INSTANCE_PORTS[$_i]}" != "${PROXY_PORT:-443}" ] || continue
+        [ "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$_i]}" "${INSTANCE_PORTS[$_i]}")" = stopped ] ||
+            { [ "${REPLICATION_ROLE:-}" != slave ] &&
+              _engine_lacks_metrics_port "${INSTANCE_PORTS[$_i]}" "${INSTANCE_METRICS_PORTS[$_i]}"; } || continue
         _down=true
     done
     [ "$_down" = false ] || apply_host_state
@@ -15748,7 +15916,7 @@ _start_all_instances() {
     [ -f "$INSTANCES_FILE" ] || return 0
     _drop_shadowed_instance
     load_instances 2>/dev/null
-    local i _failed=0
+    local i _failed=0 _mport
     for i in "${!INSTANCE_PORTS[@]}"; do
         [ "${INSTANCE_ENABLED[$i]}" = "true" ] || continue
         if [ "${INSTANCE_PORTS[$i]}" = "${PROXY_PORT:-443}" ]; then
@@ -15759,7 +15927,8 @@ _start_all_instances() {
         case "$(proxy_state "mtproxymax-${INSTANCE_PORTS[$i]}" "${INSTANCE_PORTS[$i]}")" in
             running | starting) continue ;;
         esac
-        _generate_instance_config "${INSTANCE_PORTS[$i]}" "${INSTANCE_METRICS_PORTS[$i]}" &&
+        _mport=$(_ensure_instance_metrics_port "${INSTANCE_PORTS[$i]}" "${INSTANCE_METRICS_PORTS[$i]}") &&
+            _generate_instance_config "${INSTANCE_PORTS[$i]}" "$_mport" &&
             _launch_instance_container "${INSTANCE_PORTS[$i]}" ||
             { log_warn "Instance on port ${INSTANCE_PORTS[$i]} could not be started"; _failed=1; }
     done
@@ -17017,6 +17186,11 @@ _finish_update() {
         log_warn "The background service is not running: quotas, expiry dates and the Telegram bot do not work"
     fi
     _update_engine || _rc=$?
+    # Older versions left it like this when another program had the port
+    if _engine_lacks_metrics_port; then
+        load_secrets
+        restart_proxy_container || _rc=$?
+    fi
     if is_proxy_running && _engine_restart_pending; then
         log_warn "The proxy still runs with its old configuration. Restart it when a short break is fine: mtproxymax restart"
     fi
@@ -28431,18 +28605,29 @@ run_installer() {
     draw_header "PROXY CONFIGURATION"
     echo ""
 
+    # The engine also needs a port for its statistics, on this server only. A random one: the
+    # usual 9090 often belongs to Cockpit or Prometheus.
+    PROXY_METRICS_PORT=$(_random_metrics_port) || exit 1
+
     # Port
     echo -e "  ${BOLD}Proxy port${NC} ${DIM}(default: 443)${NC}"
-    local port_input _eof=false
+    local port_input _eof=false _suggest=443
+    if ! _check_proxy_port 443; then
+        _suggest=$(_free_proxy_port) || _suggest=443
+        echo -e "  ${DIM}Press Enter for port ${_suggest}, or stop that program and enter 443.${NC}"
+    fi
     while :; do
-        echo -en "  ${DIM}Enter port [443]:${NC} "
+        echo -en "  ${DIM}Enter port [${_suggest}]:${NC} "
         read -r port_input || _eof=true
-        port_input="${port_input:-443}"
+        # Without anybody to ask, never a port that nobody chose
+        if [ "$_eof" = true ]; then port_input="${port_input:-443}"; else port_input="${port_input:-$_suggest}"; fi
         _check_proxy_port "$port_input" && break
         [ "$_eof" = false ] || { log_error "Installation stopped: no free port was given"; exit 1; }
-        echo -e "  ${DIM}Choose another port, or stop that program and enter the port again.${NC}"
+        _suggest=$(_free_proxy_port) || _suggest=443
+        echo -e "  ${DIM}Press Enter for port ${_suggest}, enter another one, or stop that program and enter ${port_input} again.${NC}"
     done
     PROXY_PORT="$port_input"
+    log_info "Port ${PROXY_PORT} for your users. Port ${PROXY_METRICS_PORT} for statistics, only on this server (to change it: mtproxymax metrics-port)"
 
     # Custom IP
     echo ""
@@ -29505,6 +29690,7 @@ show_cli_help() {
     echo -e "    ${GREEN}uptime${NC}                  One-line status (for scripts/monitoring)"
     echo -e "    ${GREEN}config${NC}                  Show current engine config"
     echo -e "    ${GREEN}notify${NC} <message>        Send custom Telegram notification"
+    echo -e "    ${GREEN}metrics-port${NC} [port]     Local port of the engine's statistics: show it, set it, or auto for a random free one"
     echo -e "    ${GREEN}port-check${NC}              Test if the proxy port answers, from this server itself (from outside: reach)"
     echo -e "    ${GREEN}profile${NC} save|load|list|delete <name>  Config profiles"
     echo -e "    ${GREEN}metrics live${NC} [seconds]  Auto-refresh metrics dashboard (default: 5s)"
@@ -29929,6 +30115,7 @@ show_status() {
     if [ "$state" = restarting ]; then
         local _err; _err=$(_engine_last_error)
         echo -e "  ${RED}The engine keeps crashing; nobody can connect.${NC}${_err:+ ${DIM}${_err}${NC}}"
+        _explain_busy_port "$_err"
     fi
     _warn_normal_port_closed 2>&1
     local _maint
@@ -31205,6 +31392,14 @@ cli_main() {
         notify)
             load_settings
             send_notify "$*"
+            ;;
+
+        metrics-port)
+            load_settings
+            case "${1:-get}" in
+                get) echo "${PROXY_METRICS_PORT:-9090}" ;;
+                *) check_root; metrics_port_set "$1" ;;
+            esac
             ;;
 
         port-check)
@@ -34465,6 +34660,7 @@ show_settings_menu() {
         echo -e "  ${DIM}[9]${NC} Engine Management"
         echo -e "  ${DIM}[v]${NC} View engine config"
         echo -e "  ${DIM}[k]${NC} Port reachability check"
+        echo -e "  ${DIM}[p]${NC} Statistics port, only on this server (current: ${PROXY_METRICS_PORT:-9090})"
         echo -e "  ${DIM}[r]${NC} Config profiles"
         echo -e "  ${DIM}[u]${NC} Custom Telegram URLs (restricted regions)"
         echo -e "  ${DIM}[A]${NC} Auto-rotate policy (current: ${SECRET_AUTO_ROTATE_DAYS:-0}d)"
@@ -34711,6 +34907,16 @@ show_settings_menu() {
                 ;;
             v|V) show_config; press_any_key ;;
             k|K) port_check; press_any_key ;;
+            p|P)
+                echo -en "  ${BOLD}New statistics port, or auto for a random free one [${PROXY_METRICS_PORT:-9090}]:${NC} "
+                local mp; read -r mp || { _prompt_cancelled; continue; }
+                if [ -z "$mp" ] || [ "$mp" = "${PROXY_METRICS_PORT:-9090}" ]; then
+                    log_info "Keeping port ${PROXY_METRICS_PORT:-9090}"
+                elif { [ "$mp" = auto ] || _check_metrics_port "$mp"; } && confirm_settings_restart "statistics port change"; then
+                    metrics_port_set "$mp" || true
+                fi
+                press_any_key
+                ;;
             r|R)
                 echo -e "  ${DIM}[1] Save current config  [2] Load profile  [3] List  [4] Delete${NC}"
                 local pc; pc=$(read_choice "Choice" "3")
