@@ -6903,7 +6903,7 @@ _prepare_for_state() {
 # other files of the save. Run it with _uninterrupted: cut off between the two, the settings
 # and links would name a port that the engine does not serve.
 _switch_to_state() {
-    _install_state_files "$1" || return 1
+    _note_rotate_since "$1" && _install_state_files "$1" || return 1
     [ -z "${2:-}" ] || "$2" "$1" || return 1
     _activate_restored_state
 }
@@ -7719,6 +7719,15 @@ _merge_periodic_since() {
     fi
     [ "$_SINCE" -gt 0 ] || return 0
     _replace_file_checked "${_stats}/${_PERIODIC_SINCE_FILE##*/}" "${_SINCE}"$'\n' ||
+        { log_error "Could not prepare the files (is the disk full?). Nothing was changed."; return 1; }
+}
+
+# The save in folder $1 turns auto-rotate on, and it never ran on this server: without this
+# the next sweep would rotate all old keys at once.
+_note_rotate_since() {
+    [ ! -e "$_AUTO_ROTATE_LOG" ] && [ ! -e "$_PERIODIC_SINCE_FILE" ] &&
+        grep -c "^SECRET_AUTO_ROTATE_DAYS='[1-9]" "$1/${SETTINGS_FILE##*/}" >/dev/null 2>&1 || return 0
+    mkdir -p "$STATS_DIR" && _replace_file_checked "$_PERIODIC_SINCE_FILE" "$(date +%s)"$'\n' ||
         { log_error "Could not prepare the files (is the disk full?). Nothing was changed."; return 1; }
 }
 
@@ -10248,7 +10257,8 @@ run_snapshot() {
     local action="${1:-create}"
     local snap_dir="${INSTALL_DIR}/snapshots"
     local -a _managed=(settings.conf secrets.conf upstreams.conf tunings.conf banlist.conf speed_limits.conf
-        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf secrets_disabled.conf)
+        ssl.conf cloud_backup.conf instances.conf secrets_tags.conf secrets_disabled.conf
+        secrets_quota_reset.conf pools.conf)
     mkdir -p "$snap_dir" 2>/dev/null && chmod 700 "$snap_dir" 2>/dev/null || true
     
     case "$action" in
@@ -11239,6 +11249,8 @@ _show_probe_answer() {
     fi
     local _problem
     ! _problem=$(_cover_site_problem) || echo -e "     ${YELLOW}Warning:${NC} ${_problem}"
+    ! _engine_restart_pending ||
+        echo -e "     ${YELLOW}Some engine settings wait for a restart, so this may not be true yet:${NC} mtproxymax restart"
 }
 
 run_decoy_web() {
@@ -14651,13 +14663,15 @@ _set_mask_backend() {
     MASKING_PORT="${_MB_PORT:-${MASKING_PORT:-443}}"
     local _host="${MASKING_HOST:-${PROXY_DOMAIN%%,*}}"
     [[ "$_host" != *:* ]] || _host="[${_host}]"
-    COVER_FALLBACK_TARGET="https://${_host}:${MASKING_PORT}"
+    # Only the port was given: the site is still the cover domain, or each of several
+    COVER_FALLBACK_TARGET=""
+    [ -z "$MASKING_HOST" ] || COVER_FALLBACK_TARGET="https://${_host}:${MASKING_PORT}"
     case "$MASKING_HOST" in
         127.0.0.1|localhost|::1|"${CUSTOM_IP:-127.0.0.1}")
             [ "$MASKING_PORT" != "${PROXY_PORT:-443}" ] ||
                 log_warn "Mask backend points to the proxy's own listen port (${PROXY_PORT:-443}). Non-proxy TLS probes may loop!" ;;
     esac
-    apply_engine_settings "Mask backend set to ${_host}:${MASKING_PORT}"
+    apply_engine_settings "Mask backend set to $(_probe_site_text)"
 }
 
 # ── Section 7l: Suite 3 — Reverse-Proxy Cover Shield & Active Probe Defense ──
@@ -21029,6 +21043,13 @@ _cloud_path_ok() {
     case "${1%%:*}" in *[,=\"]*) return 1 ;; esac
 }
 
+# A failure says nothing about new settings: the next sweep tries them at once
+_forget_cloud_failure() {
+    local _state=""
+    { IFS='|' read -r _ _state _ < "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
+    [ "$_state" != failed ] || rm -f "$_CLOUD_RESULT_FILE"
+}
+
 backup_cloud_toggle() {
     local mode="${1:-telegram}" target="$2"
     load_cloud_backup_config
@@ -21036,6 +21057,7 @@ backup_cloud_toggle() {
         CLOUD_BACKUP_ENABLED="false"
         save_cloud_backup_config
         rm -f "${INSTALL_DIR}/.cloud_alert_telegram" "${INSTALL_DIR}/.cloud_alert_webhooks"
+        _forget_cloud_failure
         log_success "Automated Cloud/Telegram Off-Site Backups disabled."
         return 0
     fi
@@ -21064,6 +21086,7 @@ backup_cloud_toggle() {
     CLOUD_BACKUP_MODE="$mode"
     CLOUD_BACKUP_TARGET="$target"
     save_cloud_backup_config
+    _forget_cloud_failure
     log_success "Cloud/Telegram Off-Site Backups enabled (${mode} -> ${target})."
     log_info "The background service sends a new backup once a day. Test it now: mtproxymax backup-cloud push"
 }
