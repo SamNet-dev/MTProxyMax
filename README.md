@@ -746,6 +746,8 @@ mtproxymax replication setup
 - Update the master, not the slaves: the next sync copies its version to them
 - The SSH user on the slaves is `root` by default. Another user needs `sudo` without a password on the slave, because `/opt/mtproxymax` is open to root only; `replication test` checks this
 - When you stop the proxy on a slave, it stays stopped and `replication list` on the master shows `stopped`
+- A slave sends a daily cloud backup only if you turn it on there (`mtproxymax backup-cloud ...` on the slave). Versions up to v1.5 copied this setting from the master; such a copy does not start it, and `backup-cloud status` says so
+- Webhooks that came from the master get the expiry alerts from the master only. Alerts that the proxy is down still come from each server
 - `replication promote` makes a slave the master and removes the SSH key of the old master, so the old one cannot overwrite it when it comes back
 
 ```bash
@@ -1038,6 +1040,7 @@ Loading a profile, restoring a snapshot or a backup, and importing a migration w
 - A safety backup of the current state is made first. If that fails, nothing is changed; add `--force` to go on without one.
 - Files that did not exist when the save was made are removed. Vouchers, admins and archived users are never deleted this way.
 - Saves from older versions do not know which files were missing, so newer files stay as they are.
+- `restore` also brings back the traffic counters of the backup. If a monthly quota reset is due this month and the backup is from before it, the reset runs again within 5 minutes. Traffic since a backup from v1.5 or older goes to the totals only, not to the days of `traffic daily`.
 - Only known data files are taken from a backup or migration archive. The program itself and unknown files are left out, and an archive with links is refused.
 - `migrate import` keeps the replication role of this server, and its own setting for `reach watch`: that check sends the address of the server to an outside service. The other commands take `reach watch` from the save only if you have already said yes to `reach` on this server. If it stays off, they name the command to turn it on.
 - Afterwards the proxy restarts by itself, except after `mtproxymax restore`: run `mtproxymax restart` then.
@@ -1078,6 +1081,8 @@ mtproxymax backup autoclean 30             # Delete backups older than 30 days
 ```
 
 The background service deletes backups after `BACKUP_RETENTION_DAYS` in settings.conf (30 by default, `0` keeps all). The 3 newest data backups always stay, whatever their age, and so do files that MTProxyMax did not name itself. On a server that ran v1.5 without the Telegram bot, ages count from the update: nothing is deleted in the first 30 days, and `mtproxymax backups` and `status` name the date.
+
+**Off-site copies** — `mtproxymax backup-cloud telegram|rclone|s3 <target>` sends a backup once a day and after every backup you make. A failed daily upload is tried again every hour. The Telegram admin and the webhooks get one alert when the daily backups start to fail and one when they work again. `mtproxymax backup-cloud status` shows the last result and the reason, and `doctor` and the daily briefing warn as long as it fails.
 
 **Server migration** — pack everything into a tarball and transfer:
 

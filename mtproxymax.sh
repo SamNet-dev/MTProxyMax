@@ -5565,10 +5565,15 @@ run_doctor() {
     if [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ]; then
         echo -e "  ${GREEN}${SYM_CHECK}${NC} QoS Bandwidth shaping configured (${#SPEED_LIMIT_TARGETS[@]} target(s))"
     fi
-    load_cloud_backup_config 2>/dev/null || true
-    if [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ]; then
-        echo -e "  ${GREEN}${SYM_CHECK}${NC} Cloud Backups enabled (${CLOUD_BACKUP_MODE:-telegram} -> ${CLOUD_BACKUP_TARGET:-admin})"
-    fi
+    _cloud_backup_state
+    case "$_CLOUD_STATE" in
+        off) ;;
+        ok) echo -e "  ${GREEN}${SYM_CHECK}${NC} Cloud Backups enabled (${CLOUD_BACKUP_MODE:-telegram} -> ${CLOUD_BACKUP_TARGET:-admin}), ${_CLOUD_NOTE}" ;;
+        *)
+            echo -e "  ${YELLOW}!${NC}  Cloud Backups (${CLOUD_BACKUP_MODE:-telegram} -> ${CLOUD_BACKUP_TARGET:-admin}): ${_CLOUD_NOTE} — see: mtproxymax backup-cloud status"
+            case "$_CLOUD_STATE" in failed | late) issues=$((issues + 1)) ;; esac
+            ;;
+    esac
     if [ "${REACH_WATCH_HOURS:-0}" != 0 ]; then
         _reach_watch_load
         # Green only after a check that worked and that saw nothing wrong
@@ -6732,6 +6737,28 @@ _keep_archive_data() {
     [ -z "$_left" ] || log_warn "Not part of a save, so not taken over from the archive:${_left}"
 }
 
+# The statistics of a restored archive (unpacked in folder $1) were copied over ours. What it
+# does not have would stay, although it speaks of counters that are gone. Every way to restore
+# calls this, with the traffic lock; an import replaces the whole folder instead.
+_drop_outdated_stats() {
+    local _theirs="$1/${STATS_DIR##*/}" _rows
+    [ -d "$_theirs" ] || return 0
+    # The old usage is back, so a monthly reset that is due has to come again
+    [ -e "${_theirs}/${_QUOTA_RESET_LOG##*/}" ] || rm -f "$_QUOTA_RESET_LOG" || return 1
+    if [ -e "${_theirs}/server_traffic_snapshot" ] || [ -e "${_theirs}/daily_traffic_now" ]; then
+        # It has its own days, and they can be the same ones as ours
+        [ -e "${_theirs}/daily_traffic" ] || rm -f "${STATS_DIR}/daily_traffic" || return 1
+        return 0
+    fi
+    # From a version that did not count days. Without the two files the next count goes to the
+    # totals only (see flush_traffic_to_disk). The days that we have counted stay.
+    if [ -s "${STATS_DIR}/daily_traffic_now" ]; then
+        _rows=$(cat "${STATS_DIR}/daily_traffic" "${STATS_DIR}/daily_traffic_now" 2>/dev/null) || true
+        _replace_files_checked "${STATS_DIR}/daily_traffic" "${_rows}"$'\n' "${STATS_DIR}/daily_traffic_now" "" || return 1
+    fi
+    rm -f "${STATS_DIR}/daily_traffic_now" "${STATS_DIR}/server_traffic_snapshot"
+}
+
 # Users, settings and WEB files, unchecked, as archive $1
 _copy_state_files() (
     umask 077
@@ -7136,7 +7163,12 @@ _apply_web_archive() (
     if [ "$mode" = migrate ] && is_proxy_running; then
         was_running=true
     fi
-    local last_written=-1
+    local last_written=-1 stats_lock=""
+    # The background service must not count in between. An import replaces the folder and the lock.
+    if [ "$merge_dirs" = true ] && [ -d "$STATS_DIR" ] && _take_file_lock "${STATS_DIR}/.traffic.lock"; then
+        stats_lock="$_LOCK_FD"
+        _finish_replacing "$STATS_DIR"
+    fi
     for i in "${!targets[@]}"; do
         last_written="$i"
         if ! _write_web_restore_entry "${sources[i]}" "${targets[i]}" "$merge_dirs"; then
@@ -7144,9 +7176,13 @@ _apply_web_archive() (
             break
         fi
     done
+    if [ "$failed" = false ] && [ "$merge_dirs" = true ]; then
+        _drop_outdated_stats "$stage" || failed=true
+    fi
     if [ "$failed" = false ] && [ -d "$STATS_DIR" ]; then
         echo "flush" >> "${STATS_DIR}/.traffic_reset_pending" 2>/dev/null || true
     fi
+    _release_file_lock "$stats_lock"
     if [ "$failed" = false ]; then
         load_settings && _drop_missing_bind_addresses || failed=true
     fi
@@ -7459,8 +7495,8 @@ show_server_info() {
     load_speed_limits 2>/dev/null || true
     [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && qos_st+="${qos_st:+, }${#SPEED_LIMIT_TARGETS[@]} speed limit(s)"
     local cb_st="disabled"
-    load_cloud_backup_config 2>/dev/null || true
-    [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && cb_st="active (${CLOUD_BACKUP_MODE:-telegram})"
+    _cloud_backup_state
+    [ "$_CLOUD_STATE" = off ] || cb_st="${CLOUD_BACKUP_MODE:-telegram}, ${_CLOUD_NOTE}"
 
     echo -e "  ${BOLD}Services${NC}"
     echo -e "    Proxy:        ${proxy_status}"
@@ -7703,8 +7739,11 @@ _periodic_notice() {
     fi
     _periodic_hint
     load_cloud_backup_config 2>/dev/null || true
-    [ "${CLOUD_BACKUP_ENABLED:-false}" != true ] ||
+    if _cloud_from_master; then
+        log_info "Cloud backup: this slave has the setting of its master and does not send a daily backup. To change that: mtproxymax backup-cloud status"
+    elif [ "${CLOUD_BACKUP_ENABLED:-false}" = true ]; then
         log_info "Cloud backup: a new backup is sent every day (${CLOUD_BACKUP_MODE:-telegram}), the first one in a few minutes. Turn it off: mtproxymax backup-cloud off"
+    fi
     ! _failover_enabled || _on+=", upstream failover"
     [ "${AUTO_HEAL_ENABLED:-false}" != true ] || _on+=", auto-heal"
     [ "${PORTAL_ENABLED:-false}" != true ] || _on+=", portal pages"
@@ -12739,8 +12778,10 @@ run_daily_report() {
             load_speed_limits 2>/dev/null || true
             local sl_brief="None"; [ "${#SPEED_LIMIT_TARGETS[@]}" -gt 0 ] && sl_brief="${#SPEED_LIMIT_TARGETS[@]} rule(s)"
             msg+="🚀 *HTB QoS:* ${sl_brief}\n"
-            load_cloud_backup_config 2>/dev/null || true
-            local cb_brief="Disabled"; [ "${CLOUD_BACKUP_ENABLED:-false}" = "true" ] && cb_brief="Active (${CLOUD_BACKUP_MODE:-telegram})"
+            _cloud_backup_state
+            local cb_brief="Disabled"
+            [ "$_CLOUD_STATE" = off ] || cb_brief="$(escape_md "${CLOUD_BACKUP_MODE:-telegram}"), ${_CLOUD_NOTE}"
+            case "$_CLOUD_STATE" in failed | late) cb_brief="⚠️ ${cb_brief}" ;; esac
             msg+="☁️ *Cloud Backup:* ${cb_brief}"
             tg_send "$msg" || { log_error "Telegram did not accept the briefing"; return 1; }
             log_success "Daily briefing sent to Telegram."
@@ -20910,8 +20951,48 @@ save_cloud_backup_config() {
 enabled=${CLOUD_BACKUP_ENABLED}
 mode=${CLOUD_BACKUP_MODE}
 target=${CLOUD_BACKUP_TARGET}
+set_here=true
 CLOUDBACKUP
     chmod 600 "$CLOUD_BACKUP_FILE"
+}
+
+# Up to v1.5-LTS a slave got this file from its master, and only its bot used it. So the daily
+# backup of a slave runs only when it was turned on there ("set_here"): with the setting of
+# the master, every slave would send its keys to the target of the master.
+_cloud_from_master() {
+    grep -c "^REPLICATION_ROLE='slave'" "$SETTINGS_FILE" >/dev/null 2>&1 && grep -c '^enabled=true' "$CLOUD_BACKUP_FILE" >/dev/null 2>&1 &&
+        ! grep -c '^set_here=true' "$CLOUD_BACKUP_FILE" >/dev/null 2>&1
+}
+
+# Call it before a slave becomes something else
+_hint_cloud_from_master() {
+    _cloud_from_master || return 0
+    load_cloud_backup_config
+    log_info "The daily cloud backup that its master had set (${CLOUD_BACKUP_MODE} -> ${CLOUD_BACKUP_TARGET}) runs on this server from now on. Turn it off: mtproxymax backup-cloud off"
+}
+
+# How the off-site backups are doing. Sets _CLOUD_STATE (off, slave, new, ok, failed or late)
+# and _CLOUD_NOTE, the words for it. The background service gets a copy.
+_CLOUD_STATE="" _CLOUD_NOTE=""
+_cloud_backup_state() {
+    local _at="" _state="" _text=""
+    load_cloud_backup_config
+    _CLOUD_STATE=off _CLOUD_NOTE="disabled"
+    [ "$CLOUD_BACKUP_ENABLED" = true ] || return 0
+    if _cloud_from_master; then
+        _CLOUD_STATE=slave _CLOUD_NOTE="not sent daily from this slave, because the setting is from its master"
+        return 0
+    fi
+    { IFS='|' read -r _at _state _text < "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
+    [[ "$_at" =~ ^[1-9][0-9]{0,11}$ ]] || _state=""
+    case "$_state" in
+        failed) _CLOUD_STATE=failed _CLOUD_NOTE="the last upload FAILED ($(_utc_from_epoch "$_at" '+%Y-%m-%d %H:%M UTC'))" ;;
+        ok)
+            _CLOUD_STATE=ok _CLOUD_NOTE="last one sent $(_utc_from_epoch "$_at" '+%Y-%m-%d %H:%M UTC')"
+            _is_recent "$_at" 172800 || _CLOUD_STATE=late
+            ;;
+        *) _CLOUD_STATE=new _CLOUD_NOTE="nothing sent yet" ;;
+    esac
 }
 
 # The target can come from an archive that somebody else made. No options, and no rclone
@@ -20927,6 +21008,7 @@ backup_cloud_toggle() {
     if [ "$1" = "off" ] || [ "$1" = "disable" ]; then
         CLOUD_BACKUP_ENABLED="false"
         save_cloud_backup_config
+        rm -f "${INSTALL_DIR}/.cloud_alert_telegram" "${INSTALL_DIR}/.cloud_alert_webhooks"
         log_success "Automated Cloud/Telegram Off-Site Backups disabled."
         return 0
     fi
@@ -20993,25 +21075,52 @@ _cloud_failed() {
     return 1
 }
 
+# One alert when the daily off-site copy starts to fail, and one when it works again. $1: failed
+# or ok. The files say that the failure was told there. They are empty, because a full disk can
+# be the reason. When Telegram does not take the message, the next sweep tries again.
+_cloud_tell() {
+    local _to _mark _msg
+    for _to in telegram webhooks; do
+        _mark="${INSTALL_DIR}/.cloud_alert_${_to}"
+        if [ "$1" = failed ]; then
+            [ ! -e "$_mark" ] && { : > "$_mark"; } 2>/dev/null || continue
+            _msg="🔴 *Cloud backup fails*\n\nThe daily off-site backup of $(escape_md "$(hostname 2>/dev/null || echo "this server")") could not be sent (${CLOUD_BACKUP_MODE}). It is tried again every hour. The next message comes when it works again. The reason: mtproxymax backup-cloud status"
+        else
+            [ -e "$_mark" ] && rm -f "$_mark" || continue
+            _msg="🟢 *Cloud backup works again*\n\nThe off-site backup of $(escape_md "$(hostname 2>/dev/null || echo "this server")") was sent (${CLOUD_BACKUP_MODE})."
+        fi
+        [ "${TELEGRAM_ALERTS_ENABLED:-true}" = true ] || continue
+        if [ "$_to" = webhooks ]; then
+            webhook_send "$(printf '%b' "$_msg")" 2>/dev/null || true
+        elif [ "${TELEGRAM_ENABLED:-false}" = true ] && ! telegram_send_message "$_msg" >/dev/null 2>&1; then
+            if [ "$1" = failed ]; then rm -f "$_mark"; else { : > "$_mark"; } 2>/dev/null || true; fi
+        fi
+    done
+}
+
 # The daily off-site copy, called by the maintenance sweep. A failed one is tried again
 # every hour, with the same backup.
 _backup_cloud_daily() {
     local now last=0 tried=0 state="" file=""
+    ! _cloud_from_master || return 0
     now=$(date +%s)
     { read -r last < "${INSTALL_DIR}/.last_cloud_backup_epoch"; } 2>/dev/null || true
     { IFS='|' read -r tried state _ < "$_CLOUD_RESULT_FILE"; } 2>/dev/null || true
     [[ "$last" =~ ^[0-9]+$ ]] || last=0
     [[ "$tried" =~ ^[0-9]+$ ]] || tried=0
-    ! _is_recent "$last" 86400 "$now" || return 0
+    if _is_recent "$last" 86400 "$now"; then
+        [ "$state" != ok ] || _cloud_tell ok
+        return 0
+    fi
     if [ "$state" = failed ]; then
-        ! _is_recent "$tried" 3600 "$now" || return 0
+        if _is_recent "$tried" 3600 "$now"; then _cloud_tell failed; return 0; fi
         local f
         for f in "$BACKUP_DIR"/mtproxymax-[0-9]*.tar.gz; do
             if [ -z "$file" ] || [ "$f" -nt "$file" ]; then file="$f"; fi
         done
         _file_is_recent "$file" 86400 || file=""
     fi
-    backup_cloud_push "$file"
+    if backup_cloud_push "$file"; then _cloud_tell ok; else _cloud_tell failed; return 1; fi
 }
 
 _backup_cloud_upload() {
@@ -21080,7 +21189,13 @@ backup_cloud_status() {
         echo -e "    Status:     ${GREEN}🟢 ENABLED${NC}"
         echo -e "    Mode:       ${BOLD}${CLOUD_BACKUP_MODE}${NC}"
         echo -e "    Target:     ${CLOUD_BACKUP_TARGET}"
-        echo -e "    Schedule:   once a day by the background service, and after every backup"
+        if _cloud_from_master; then
+            echo -e "    Schedule:   ${YELLOW}not daily on this slave${NC}, because the setting came from its master. Only after a backup that you make here."
+            echo -e "    To send one from here every day too:  ${GREEN}mtproxymax backup-cloud ${CLOUD_BACKUP_MODE} ${CLOUD_BACKUP_TARGET}${NC}"
+            echo -e "    To send none from here:               ${GREEN}mtproxymax backup-cloud off${NC}"
+        else
+            echo -e "    Schedule:   once a day by the background service, and after every backup"
+        fi
         local at state text
         if { IFS='|' read -r at state text < "$_CLOUD_RESULT_FILE"; } 2>/dev/null; then
             if [ "$state" = ok ]; then state="${GREEN}OK${NC}"; else state="${RED}FAILED${NC}"; fi
@@ -21967,6 +22082,9 @@ TELEGRAM_HDR
     # So must the traffic of the extra instances, and a write must work completely or not at all
     declare -f _write_file_checked _replace_files_checked _finish_replacing _instance_metrics _engine_start_time \
         _read_instance_traffic _instance_snapshot_text _daily_add _daily_now_text _server_traffic >> "$script_path"
+    # And the state of the off-site backups
+    { declare -f load_cloud_backup_config _cloud_from_master _cloud_backup_state _is_recent _utc_from_epoch _epoch_to_date
+      echo 'CLOUD_BACKUP_FILE="${INSTALL_DIR}/cloud_backup.conf" _CLOUD_RESULT_FILE="${INSTALL_DIR}/.cloud_backup_last"'; } >> "$script_path"
     # And the texts for customers, with the choice of the language
     { declare -f _customer_table _ct _customer_size _customer_date _customer_commands \
         _customer_language_code _customer_language _language_name _move_file_synced
@@ -22058,7 +22176,8 @@ load_tg_settings() {
                 TELEGRAM_INTERVAL|TELEGRAM_SERVER_LABEL|TELEGRAM_ALERTS_ENABLED|\
                 TELEGRAM_HISTORY_ENABLED|TELEGRAM_HISTORY_INTERVAL_MIN|TELEGRAM_HISTORY_RETENTION_DAYS|TELEGRAM_REPORT_DETAIL|\
                 CUSTOMER_LANGUAGE|REMIND_ENABLED|\
-                LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|REACH_CONSENT|DDNS_ENABLED|DDNS_RECORD_NAME)
+                LOCKDOWN_MODE|QOS_LIMIT_MBPS|HAPPY_HOURS_WINDOW|PORT_POOL_PORTS|STEALTH_PRESET|COVER_WATCHDOG_ENABLED|REACH_CONSENT|DDNS_ENABLED|DDNS_RECORD_NAME|\
+                REPLICATION_ROLE)
                     printf -v "$key" '%s' "$val" ;;
             esac
         fi
@@ -23954,7 +24073,12 @@ _process_cmd() {
             msg+="\n🔐 *SSL Shield*: ${ssl_d}"
             _rules=$(grep -cE '^[^#|]+\|' "${INSTALL_DIR}/speed_limits.conf" 2>/dev/null)
             [ "${_rules:-0}" -gt 0 ] && msg+="\n🚀 *HTB QoS*: ${_rules} rule(s)"
-            [ "$(_tg_conf_value cloud_backup.conf enabled)" = "true" ] && msg+="\n☁️ *Cloud Backup*: $(_esc "$(_tg_conf_value cloud_backup.conf mode)")"
+            _cloud_backup_state
+            case "$_CLOUD_STATE" in
+                off) ;;
+                failed | late) msg+="\n☁️ *Cloud Backup*: ⚠️ $(_esc "${CLOUD_BACKUP_MODE}, ${_CLOUD_NOTE}")" ;;
+                *) msg+="\n☁️ *Cloud Backup*: $(_esc "${CLOUD_BACKUP_MODE}, ${_CLOUD_NOTE}")" ;;
+            esac
             tg_send_to "$chat_id" "${hdr}$msg"
             ;;
         /reply|/reply\ *)
@@ -26652,6 +26776,11 @@ while true; do
             _expiry_file="${INSTALL_DIR}/relay_stats/.expiry_alerts_sent"
             # Kept in memory too: on a full disk the file cannot be written
             _expiry_known="${_expiry_sent:-}" _expiry_sent="" _expiry_ok=true
+            # The master of a slave tells its webhooks, and they are the same ones here. Only
+            # noted, so that nothing old is sent when this server takes over.
+            _expiry_by_master=false
+            if [ "${REPLICATION_ROLE:-}" = slave ] && [ "$TELEGRAM_ENABLED" != true ] &&
+               grep -qxF webhooks.conf "${INSTALL_DIR}/.replicated_files" 2>/dev/null; then _expiry_by_master=true; fi
             [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
                 [[ "$label" =~ ^# ]] && continue
                 [ -z "$label" ] && continue
@@ -26665,7 +26794,7 @@ while true; do
                 else continue; fi
                 _key="${label}:${_step}:${_ex}"
                 # Long over (for example before the bot was set up): no news
-                if [ "$_left" -ge -172800 ] && ! grep -qxF -- "$_key" "$_expiry_file" 2>/dev/null &&
+                if [ "$_expiry_by_master" = false ] && [ "$_left" -ge -172800 ] && ! grep -qxF -- "$_key" "$_expiry_file" 2>/dev/null &&
                    [[ $'\n'"$_expiry_known" != *$'\n'"$_key"$'\n'* ]]; then
                     case "$_step" in
                         expired) _text="🔴 *Secret Expired*\n\nSecret *${label}* expired on ${_ex}" ;;
@@ -27689,6 +27818,11 @@ replication_setup_wizard() {
     case "$role_choice" in
         1) ;;
         2)
+            # Its own daily cloud backup goes on
+            if [ "$REPLICATION_ROLE" != slave ] && [ -f "$CLOUD_BACKUP_FILE" ]; then
+                load_cloud_backup_config
+                save_cloud_backup_config
+            fi
             REPLICATION_ROLE="slave"
             REPLICATION_ENABLED="false"
             save_settings || return 1
@@ -27711,6 +27845,7 @@ replication_setup_wizard() {
             return 0
             ;;
         3)
+            _hint_cloud_from_master
             REPLICATION_ROLE="standalone"
             REPLICATION_ENABLED="false"
             save_settings || return 1
@@ -27867,6 +28002,7 @@ replication_setup_wizard() {
     fi
 
     REPLICATION_ENABLED="true"
+    _hint_cloud_from_master
     save_settings || return 1
     setup_replication_service || log_warn "The automatic sync is not running yet (see above)"
 
@@ -28042,6 +28178,7 @@ replication_reset() {
     [[ "$confirm" =~ ^[Yy]$ ]] || { log_info "Cancelled"; return 0; }
 
     remove_replication_service
+    _hint_cloud_from_master
     REPLICATION_ENABLED="false"
     REPLICATION_ROLE="standalone"
     save_settings || return 1
@@ -28084,6 +28221,7 @@ replication_promote() {
     local confirm; read -r confirm || { echo ""; log_info "Cancelled"; return 1; }
     [[ "$confirm" =~ ^[Yy]$ ]] || { log_info "Cancelled"; return 0; }
 
+    _hint_cloud_from_master
     REPLICATION_ROLE="master"
     save_settings || return 1
     log_success "Role changed to: Master"
@@ -29129,13 +29267,22 @@ restore_backup() {
     fi
     for _mf in "${MIGRATION_FILES[@]}"; do rm -f "${rtmp}/${_mf##*/}"; done
     rm -f "${rtmp}/MANAGED_FILES" "${rtmp}/MIGRATE_VERSION"
-    if ! cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null && ! cp -r "${rtmp}/." "$INSTALL_DIR/"; then
+    # The background service must not count in between
+    local _lock=""
+    if [ -d "$STATS_DIR" ] && _take_file_lock "${STATS_DIR}/.traffic.lock"; then
+        _lock="$_LOCK_FD"
+        _finish_replacing "$STATS_DIR"
+    fi
+    if { ! cp -a "${rtmp}/." "$INSTALL_DIR/" 2>/dev/null && ! cp -r "${rtmp}/." "$INSTALL_DIR/"; } ||
+       ! _drop_outdated_stats "$rtmp"; then
+        _release_file_lock "$_lock"
         rm -rf "$rtmp"
         log_error "Users and settings are restored, but some other files (statistics, certificates) are not"
         return 1
     fi
     rm -rf "$rtmp"
     [ -d "$STATS_DIR" ] && echo "flush" >> "${STATS_DIR}/.traffic_reset_pending"
+    _release_file_lock "$_lock"
     # A restart adds the restored bans, but does not know which ones are gone
     _ipt_delete_by_comment 'mtproxymax-ban' || true
     apply_firewall_rules bans_reapply || true
@@ -29151,7 +29298,7 @@ restore_backup() {
 
 list_backups() {
     mkdir -p "$BACKUP_DIR"
-    local files; files=$(ls -1t "${BACKUP_DIR}"/mtproxymax-*.tar.gz 2>/dev/null) || true
+    local files; files=$(ls -1t "${BACKUP_DIR}"/mtproxymax-*.tar.gz "${BACKUP_DIR}"/mtproxymax-*.tar.gz.enc 2>/dev/null) || true
     if [ -z "$files" ]; then
         log_info "No backups found in ${BACKUP_DIR}"
         return
@@ -29161,8 +29308,10 @@ list_backups() {
     echo ""
     echo "$files" | while read -r f; do
         local size; size=$(du -h "$f" 2>/dev/null | awk '{print $1}')
-        echo -e "  ${BOLD}$(basename "$f")${NC}  ${DIM}(${size})${NC}"
+        echo -e "  ${BOLD}$(basename "$f")${NC}  ${DIM}(${size}$([[ "$f" != *.enc ]] || echo ', encrypted'))${NC}"
     done
+    [[ "$files"$'\n' != *.enc$'\n'* ]] ||
+        echo -e "\n  ${DIM}Encrypted ones: mtproxymax backup restore-encrypted ${BACKUP_DIR}/<file>${NC}"
     _periodic_hint backup
     echo ""
 }
@@ -35940,6 +36089,10 @@ _post_update_migrate() {
 }
 
 main() {
+    # The updater of v1.5 and older sends the errors of its menu to /dev/null, and the new menu
+    # inherits that. Prompts would be missing too. Only the menu: whoever adds 2>/dev/null to
+    # another command wants it.
+    case "${1:-menu}" in menu) [ ! -t 1 ] || [ ! /dev/stderr -ef /dev/null ] || exec 2>&1 ;; esac
     _wants_help "$@" || _post_update_migrate "$@"
     if [ "$_PERIODIC_NEW" = true ]; then
         # Not to stdout: scripts read that
