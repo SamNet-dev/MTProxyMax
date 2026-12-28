@@ -62,10 +62,13 @@ settings() {
     load_settings
 }
 cli() { OUT=$(set -eo pipefail; cli_main "$@" 2>&1 </dev/null | sed 's/\x1b\[[0-9;]*m//g'; exit "${PIPESTATUS[0]}"); RC=$?; }
-# mask_host:mask_port of the engine
+# The site and port for a probe with the name of the first cover domain: mask_host, or
+# without it the engine uses the domain itself
 engine() {
     quiet load_settings; quiet _render_telemt_config "$T/engine.toml"
-    sed -n 's/^mask_host = "\(.*\)"/\1/p' "$T/engine.toml" | tr '\n' ' '; sed -n 's/^mask_port = //p' "$T/engine.toml"
+    local _site; _site=$(sed -n 's/^mask_host = "\(.*\)"/\1/p' "$T/engine.toml")
+    [ -n "$_site" ] || _site=$(sed -n 's/^tls_domain = "\(.*\)"/\1/p' "$T/engine.toml")
+    printf '%s ' "$_site"; sed -n 's/^mask_port = //p' "$T/engine.toml"
 }
 OLD_ON="COVER_SHIELD_ENABLED='true'" # as v1.5 left it: no MASKING_HOST, target cloudflare.com
 

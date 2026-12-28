@@ -2165,9 +2165,11 @@ _render_user_tables() {
     }
 }
 
-# Where the engine sends connections that are no proxy clients: _PROBE_HOST and _PROBE_PORT
-_PROBE_HOST="" _PROBE_PORT=""
+# Where the engine sends connections that are no proxy clients: _PROBE_HOST and _PROBE_PORT.
+# _PROBE_BY_NAME=true: to the cover domain that they ask for, and to _PROBE_HOST without one.
+_PROBE_HOST="" _PROBE_PORT="" _PROBE_BY_NAME=false
 _probe_site() {
+    _PROBE_BY_NAME=false
     _PROBE_HOST="${MASKING_HOST:-}" _PROBE_PORT="${MASKING_PORT:-443}"
     # The site of the cover shield counts only without a site from mask-backend
     if [ -z "$_PROBE_HOST" ] && [ "${COVER_SHIELD_ENABLED:-false}" = "true" ] && [ -n "${COVER_FALLBACK_TARGET:-}" ]; then
@@ -2184,13 +2186,16 @@ _probe_site() {
         _PROBE_HOST="${PROXY_DOMAIN:-cloudflare.com}"
         _PROBE_HOST="${_PROBE_HOST%%,*}"
         _PROBE_HOST="${_PROBE_HOST// /}"
+        [[ "${PROXY_DOMAIN:-}" != *,* ]] || _PROBE_BY_NAME=true
     fi
 }
 
-# The same as host:port
+# The same as host:port, for people
 _probe_site_text() {
     _probe_site
-    printf '%s:%s\n' "$(_url_host "$_PROBE_HOST")" "$_PROBE_PORT"
+    local _more=""
+    [ "$_PROBE_BY_NAME" = false ] || _more=", or the cover domain that the probe asks for"
+    printf '%s:%s%s\n' "$(_url_host "$_PROBE_HOST")" "$_PROBE_PORT" "$_more"
 }
 
 # Host $1 as it stands in an address: IPv6 in brackets
@@ -2213,6 +2218,11 @@ _render_telemt_config() {
     fi
     _probe_site
     local mask_host="$_PROBE_HOST" mask_port="$_PROBE_PORT"
+    # With mask_host the engine sends the probes for every cover domain to that one site.
+    # Without it each probe goes to the domain that it asks for, all others to the first.
+    local mask_host_line=""
+    [ "$mask_enabled" != "true" ] || [ -z "$mask_host" ] || [ "$_PROBE_BY_NAME" = true ] ||
+        mask_host_line="mask_host = \"$(_toml_escape "$mask_host")\""
     local ad_tag="${AD_TAG:-}"
     ad_tag=$(echo "$ad_tag" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     [[ "$ad_tag" =~ ^[0-9a-f]{32}$ ]] || ad_tag=""
@@ -2303,7 +2313,7 @@ $([ -n "${domains_toml}" ] && echo "${domains_toml}")
 unknown_sni_action = "${unknown_sni}"
 mask = ${mask_enabled}
 mask_port = ${mask_port}
-$([ "$mask_enabled" = "true" ] && [ -n "$mask_host" ] && echo "mask_host = \"$(_toml_escape "$mask_host")\"")
+${mask_host_line}
 $([ -n "${MASKING_RELAY_MAX_BYTES:-}" ] && echo "mask_relay_max_bytes = ${MASKING_RELAY_MAX_BYTES}")
 fake_cert_len = ${FAKE_CERT_LEN:-2048}
 # Note: geo-blocking is enforced at the host firewall level (iptables/nftables),
@@ -3984,6 +3994,7 @@ _show_new_secret() {
     full_secret=$(build_faketls_secret "$2")
 
     log_success "Secret '${label}' created"
+    _warn_if_expired "$label" "${_LIM_EXPIRES:-}"
     audit_log "secret add ${label}"
     [ -n "$server_ip" ] || { _no_address_hint "$label"; return 0; }
     echo ""
@@ -4482,6 +4493,12 @@ get_proxy_link_https() {
     echo "$link" | sed 's|^tg://proxy|https://t.me/proxy|'
 }
 
+# Say it when expiry $2 of user $1 is over already: usually a mistake
+_warn_if_expired() {
+    [ -n "$2" ] && _expiry_passed "$2" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || return 0
+    log_warn "The expiry date ${2%%T*} is in the past: '${1}' is off now. ${3:-For 30 days from today: mtproxymax secret extend ${1} 30}"
+}
+
 # Set per-user limits for a secret
 secret_set_limits() {
     [ ${#SECRETS_LABELS[@]} -eq 0 ] && load_secrets
@@ -4527,6 +4544,7 @@ secret_set_limits() {
     fi
 
     log_success "Limits updated for '${label}'"
+    _warn_if_expired "$label" "$expires"
     secret_show_limits "$label"
 }
 
@@ -6140,7 +6158,8 @@ send_notify() {
     fi
 }
 
-# Check if proxy port is reachable from outside
+# Check if the proxy port answers on the address of this server. The connection never leaves
+# the server, so this says nothing about a firewall in front of it.
 port_check() {
     local ip; ip=$(get_public_ip) || ip=""
     [ -z "$ip" ] && { log_error "The address of this server is not known. Set it with: mtproxymax ip <address>"; return 1; }
@@ -6156,14 +6175,16 @@ port_check() {
         return 1
     fi
 
-    # Test 2: external reachability via TLS handshake to self
+    # Test 2: connect to the public address
     local result
-    result=$(curl -sv --connect-timeout 5 --max-time 10 "https://${ip}:${PROXY_PORT}" 2>&1) || true
+    result=$(curl -sv --connect-timeout 5 --max-time 10 "https://$(_url_host "$ip"):${PROXY_PORT}" 2>&1) || true
     if echo "$result" | grep -c "Connected to.*${PROXY_PORT}" >/dev/null; then
-        echo -e "  ${GREEN}${SYM_CHECK}${NC} Port ${PROXY_PORT} is reachable from outside"
+        echo -e "  ${GREEN}${SYM_CHECK}${NC} Port ${PROXY_PORT} answers on ${ip}, tested from this server itself"
+        echo -e "  ${DIM}A cloud firewall or a block in a country does not show here. To test from outside: mtproxymax reach${NC}"
     else
-        echo -e "  ${RED}${SYM_CROSS}${NC} Port ${PROXY_PORT} is NOT reachable from outside"
-        echo -e "  ${DIM}Check: firewall rules, cloud security groups, ISP blocking${NC}"
+        echo -e "  ${RED}${SYM_CROSS}${NC} Port ${PROXY_PORT} does not answer on ${ip}, tested from this server itself"
+        echo -e "  ${DIM}Check the address and the firewall rules. Behind NAT the port can still be open for others.${NC}"
+        echo -e "  ${DIM}To test from outside: mtproxymax reach${NC}"
         echo ""
         return 1
     fi
@@ -7246,7 +7267,7 @@ _restore_archived_web() (
         apply_firewall_rules geoblock_reapply_all || true
         apply_firewall_rules 2>/dev/null || true
     fi
-    log_success "WEB configuration restored from $file"
+    log_success "WEB configuration restored from the archive"
     [ "$mode" != restore ] || log_info "Run 'mtproxymax restart' to apply changes"
 )
 
@@ -7313,7 +7334,7 @@ migrate_import() {
     rm -rf "$tmp"
     # The settings say which kernel tuning is on; the files for it are not in the archive
     _host_tuning on
-    log_success "Imported ${_RESTORED_COUNT} file(s) from ${file}"
+    log_success "Imported ${_RESTORED_COUNT} file(s) from the archive"
     _hint_web_services
 }
 
@@ -8635,6 +8656,16 @@ run_digest() {
     echo ""
 }
 
+# Connect time to Telegram address $1, port $2, in seconds. Returns 1 without a connection and
+# 2 when it opens but no answer comes. Telegram answers a web request on both ports.
+_dc_connect_time() {
+    local _time _rc=0
+    _time=$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 4 --max-time 5 "http://${1}:${2}" 2>/dev/null) || _rc=$?
+    [[ "$_time" == *[1-9]* ]] || return 1
+    printf '%s\n' "$_time"
+    [ "$_rc" -eq 0 ] || return 2
+}
+
 run_ping_dc() {
     echo ""
     draw_header "TELEGRAM DC BENCHMARK"
@@ -8649,9 +8680,11 @@ run_ping_dc() {
     for i in "${!dc_ips[@]}"; do
         local name="${dc_names[$i]}" ip="${dc_ips[$i]}"
         printf "  ${BOLD}%-12s (%-15s)${NC}  " "$name" "$ip"
-        local time_s
-        time_s=$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 4 "http://${ip}:80" 2>/dev/null) || { echo -e "${RED}TIMEOUT / BLOCKED${NC}"; continue; }
-        if [ -n "$time_s" ] && [ "$time_s" != "0.000000" ]; then
+        local time_s rc=0
+        time_s=$(_dc_connect_time "$ip" 80) || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            echo -e "${RED}NO ANSWER (the connection opens, but no data comes back)${NC}"
+        elif [ "$rc" -eq 0 ]; then
             local time_ms
             time_ms=$(awk -v t="$time_s" 'BEGIN { printf "%.1f", t * 1000 }')
             printf "${GREEN}%s ms${NC}\n" "$time_ms"
@@ -8660,7 +8693,7 @@ run_ping_dc() {
                 best_dc="$name"
             fi
         else
-            echo -e "${RED}FAILED${NC}"
+            echo -e "${RED}TIMEOUT / BLOCKED${NC}"
         fi
     done
     echo ""
@@ -8742,9 +8775,12 @@ run_upload_test() {
     for i in "${!dc_ips[@]}"; do
         local name="${dc_names[$i]}" ip="${dc_ips[$i]}"
         printf "    %-12s (%-15s:443)  " "$name" "$ip"
-        local time_s
-        time_s=$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 4 "http://${ip}:443" 2>/dev/null || echo "")
-        if [ -n "$time_s" ] && [ "$time_s" != "0.000000" ]; then
+        local time_s rc=0
+        time_s=$(_dc_connect_time "$ip" 443) || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            echo -e "${RED}NO ANSWER (the connection opens, but no data comes back)${NC}"
+            dc_failed=$((dc_failed + 1))
+        elif [ "$rc" -eq 0 ]; then
             local time_ms
             time_ms=$(awk -v t="$time_s" 'BEGIN { printf "%.1f", t * 1000 }')
             printf "${GREEN}%s ms${NC}\n" "$time_ms"
@@ -8754,7 +8790,7 @@ run_upload_test() {
         fi
     done
     if [ "$dc_failed" -gt 0 ]; then
-        echo -e "    ${YELLOW}! Note:${NC} ${dc_failed} DC(s) blocked on port 443. Outbound uploads to those DCs may fail."
+        echo -e "    ${YELLOW}! Note:${NC} ${dc_failed} DC(s) blocked or silent on port 443. Outbound uploads to those DCs may fail."
         issues=$((issues + 1))
     fi
 
@@ -9278,7 +9314,7 @@ run_dpi_inspect() {
     printf "  [1/5] Cover Domain Status (${CYAN}%s${NC}): " "${primary_dom:-none}"
     if [ -n "${primary_dom:-}" ]; then
         local time_s
-        time_s=$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 4 "https://${primary_dom}:443" 2>/dev/null) || time_s=""
+        time_s=$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 4 --max-time 20 "https://${primary_dom}:443" 2>/dev/null) || time_s=""
         if [ -n "$time_s" ] && [ "$time_s" != "0.000000" ]; then
             local time_ms
             time_ms=$(awk -v t="$time_s" 'BEGIN { printf "%.1f", t * 1000 }')
@@ -9381,7 +9417,7 @@ run_cover_watchdog() {
             for _d in "${domains[@]}"; do
                 printf "  %-26s  " "${_d}"
                 local time_s code
-                read -r code time_s <<< "$(curl -o /dev/null -s -w "%{http_code} %{time_connect}" --connect-timeout 4 "https://${_d}:443" 2>/dev/null || echo "000 0")"
+                read -r code time_s <<< "$(curl -o /dev/null -s -w "%{http_code} %{time_connect}" --connect-timeout 4 --max-time 20 "https://${_d}:443" 2>/dev/null || echo "000 0")"
                 if [ "$code" != "000" ] && [ "$time_s" != "0" ]; then
                     local time_ms
                     time_ms=$(awk -v t="$time_s" 'BEGIN { printf "%.1f", t * 1000 }')
@@ -9401,7 +9437,7 @@ run_cover_watchdog() {
             local primary="${PROXY_DOMAIN%%,*}"
             primary="${primary// /}"
             # Test primary domain
-            if ! curl -o /dev/null -s --connect-timeout 4 "https://${primary}:443" 2>/dev/null; then
+            if ! curl -o /dev/null -s --connect-timeout 4 --max-time 20 "https://${primary}:443" 2>/dev/null; then
                 log_warn "Primary domain '${primary}' failed watchdog probe. Attempting rotation..."
                 local pool_str="${PROXY_DOMAIN:-}"
                 if [ -n "${PROXY_TLS_DOMAINS:-}" ]; then
@@ -9411,7 +9447,7 @@ run_cover_watchdog() {
                 for _cand in "${_candidates[@]}"; do
                     _cand="${_cand// /}"
                     [ -z "$_cand" ] || [ "$_cand" = "$primary" ] && continue
-                    if curl -o /dev/null -s --connect-timeout 4 "https://${_cand}:443" 2>/dev/null; then
+                    if curl -o /dev/null -s --connect-timeout 4 --max-time 20 "https://${_cand}:443" 2>/dev/null; then
                         # Put healthy candidate at the front of the pool string
                         local new_pool="${_cand}"
                         for _rem in "${_candidates[@]}"; do
@@ -9912,8 +9948,12 @@ run_export_lb() {
     local port="${PROXY_PORT:-443}"
     local proto_flag=""
     [ "${PROXY_PROTOCOL:-false}" = "true" ] && proto_flag=" send-proxy-v2"
-    
+    local backend; backend=$(get_public_ip) || backend=""
+    backend="$(_url_host "${backend:-ADDRESS_OF_THIS_SERVER}"):${port}"
+
     echo -e "\n  ── 📦 ${BOLD}Load Balancer Configuration Export${NC} ──\n"
+    echo -e "  ${DIM}For a separate load balancer machine: here port ${port} is taken by the proxy.${NC}"
+    echo -e "  ${DIM}It forwards to ${backend}. Adjust address and port if it reaches this server another way.${NC}\n"
     if [ "$target" = "haproxy" ] || [ "$target" = "all" ]; then
         echo -e "  ${CYAN}${BOLD}HAProxy Configuration Snippet (/etc/haproxy/haproxy.cfg):${NC}"
         cat <<EOF
@@ -9937,12 +9977,12 @@ EOF
         fi
         cat <<EOF
 
-# Backend routing to local MTProxyMax instance
+# The MTProxyMax server
 backend bk_mtproxymax
     mode tcp
     timeout server 1h
     timeout connect 5s
-    server local_mtproxy 127.0.0.1:${port}${proto_flag} check inter 10s
+    server mtproxymax1 ${backend}${proto_flag} check inter 10s
 EOF
         echo ""
     fi
@@ -9953,7 +9993,7 @@ EOF
         cat <<EOF
 stream {
     upstream mtproxymax_backend {
-        server 127.0.0.1:${port};
+        server ${backend};
     }
 
     server {
@@ -10338,8 +10378,12 @@ run_tag() {
 
 run_export_client() {
     local target="${1:-all}"
-    local format="${2:-clash}"
-    case "${format,,}" in clash|singbox|sing-box|tg) ;; *) log_error "Usage: mtproxymax export-client [label|all] [clash|singbox|tg]"; return 1 ;; esac
+    local format="${2:-tg}"
+    case "${format,,}" in
+        tg) ;;
+        clash|singbox|sing-box) log_error "Clash and sing-box cannot connect to MTProto proxies, so there is no configuration for them. Use the tg:// link in Telegram: mtproxymax export-client ${target} tg"; return 1 ;;
+        *) log_error "Usage: mtproxymax export-client [label|all] [tg]"; return 1 ;;
+    esac
     load_settings
     load_secrets
     
@@ -10366,32 +10410,11 @@ run_export_client() {
         
         echo -e "  ${BOLD}Client:${NC} ${CYAN}${label}${NC}"
         echo "  ─────────────────────────────────────────────────────────────────"
-        case "${format,,}" in
-            clash)
-                echo "  proxies:"
-                echo "    - name: \"MTProxyMax - ${label}\""
-                echo "      type: mtproto"
-                echo "      server: \"${ip}\""
-                echo "      port: ${port}"
-                echo "      secret: \"${sec}\""
-                ;;
-            singbox|sing-box)
-                echo "  {"
-                echo "    \"type\": \"mtproto\","
-                echo "    \"tag\": \"MTProxyMax-${label}\","
-                echo "    \"server\": \"${ip}\","
-                echo "    \"server_port\": ${port},"
-                echo "    \"secret\": \"${sec}\""
-                echo "  }"
-                ;;
-            *)
-                echo "  tg://proxy?server=${ip}&port=${port}&secret=${sec}"
-                ;;
-        esac
+        echo "  tg://proxy?server=${ip}&port=${port}&secret=${sec}"
         echo ""
     done
     _warn_normal_port_closed
-    echo -e "  ${DIM}Usage: mtproxymax export-client [label|all] [clash|singbox|tg]${NC}\n"
+    echo -e "  ${DIM}Usage: mtproxymax export-client [label|all] [tg]${NC}\n"
 }
 
 run_export_report() {
@@ -11282,7 +11305,8 @@ run_auto_sni() {
         status)
             load_settings
             echo -e "\n  ── 🔬 ${BOLD}Smart SNI Cover Domain Status${NC} ──\n"
-            echo -e "  ${BOLD}Current Cover Domain:${NC} ${CYAN}${PROXY_DOMAIN:-none}${NC}"
+            echo -e "  ${BOLD}Current Cover Domain:${NC} ${CYAN}${PROXY_DOMAIN%%,*}${NC}"
+            [[ "$PROXY_DOMAIN" != *,* ]] || echo -e "  ${BOLD}Accepted in old links:${NC} ${CYAN}${PROXY_DOMAIN#*,}${NC}"
             echo -e "  ${DIM}Run 'mtproxymax auto-sni test' to benchmark alternative domains.${NC}\n"
             ;;
         *)
@@ -12915,13 +12939,10 @@ run_net_grade() {
     if [ "$cf_ms" -eq 999 ]; then points=$((points - 30)); cf_ms="Timeout"; else cf_ms="${cf_ms} ms"; fi
 
     log_info "Testing Telegram Datacenter reachability..."
-    local dc1_ok="❌" dc2_ok="❌" dc4_ok="❌" rc
-    rc=0; curl -s --connect-timeout 2 "https://149.154.175.50" >/dev/null 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc1_ok="✅"; else points=$((points - 15)); fi
-    rc=0; curl -s --connect-timeout 2 "https://149.154.167.50" >/dev/null 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc2_ok="✅"; else points=$((points - 15)); fi
-    rc=0; curl -s --connect-timeout 2 "https://149.154.167.91" >/dev/null 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 60 ]; then dc4_ok="✅"; else points=$((points - 15)); fi
+    local dc1_ok="❌" dc2_ok="❌" dc4_ok="❌"
+    if _dc_connect_time 149.154.175.50 80 >/dev/null; then dc1_ok="✅"; else points=$((points - 15)); fi
+    if _dc_connect_time 149.154.167.50 80 >/dev/null; then dc2_ok="✅"; else points=$((points - 15)); fi
+    if _dc_connect_time 149.154.167.91 80 >/dev/null; then dc4_ok="✅"; else points=$((points - 15)); fi
 
     if [ "$points" -ge 90 ]; then grade="${GREEN}${BOLD}A+ (Excellent Routing)${NC}"
     elif [ "$points" -ge 75 ]; then grade="${CYAN}${BOLD}A (Good Routing)${NC}"
@@ -12930,9 +12951,9 @@ run_net_grade() {
 
     echo -e "  ┌────────────────────────────────────────────────────────┐"
     echo -e "  │  Cloudflare Backbone Ping:  $(printf "%-26s" "${cf_ms}") │"
-    echo -e "  │  Telegram DC1 (Europe):     $(printf "%-26s" "${dc1_ok}") │"
-    echo -e "  │  Telegram DC2 (Europe):     $(printf "%-26s" "${dc2_ok}") │"
-    echo -e "  │  Telegram DC4 (Europe):     $(printf "%-26s" "${dc4_ok}") │"
+    echo -e "  │  Telegram DC1 (Miami):      $(printf "%-26s" "${dc1_ok}") │"
+    echo -e "  │  Telegram DC2 (Amsterdam):  $(printf "%-26s" "${dc2_ok}") │"
+    echo -e "  │  Telegram DC4 (Amsterdam):  $(printf "%-26s" "${dc4_ok}") │"
     echo -e "  ├────────────────────────────────────────────────────────┤"
     echo -e "  │  Network Quality Grade:     $(printf "%-35s" "${grade}") │"
     echo -e "  └────────────────────────────────────────────────────────┘\n"
@@ -14508,25 +14529,31 @@ _use_saved_cover_target() {
 }
 
 # Print what is wrong with the site that gets the probes, if it is not the cover domain:
-# a censor sends the domain name from the links. Returns 1 when nothing is wrong or known.
+# a censor sends a domain name from the links. Returns 1 when nothing is wrong or known.
 _cover_site_problem() {
-    local _name="${PROXY_DOMAIN:-cloudflare.com}" _site _out _what
-    _name="${_name%%,*}"
-    _name="${_name// /}"
+    local _name _site _out _what
+    local -a _names=()
     _masking_on && command -v openssl >/dev/null 2>&1 || return 1
     _probe_site
-    [ "${_PROBE_HOST,,}" != "${_name,,}" ] || return 1
+    [ "$_PROBE_BY_NAME" = false ] || return 1
     _site=$(_probe_site_text)
-    _out=$(echo | timeout 8 openssl s_client -connect "$_site" -servername "$_name" -verify_hostname "$_name" 2>&1) || true
-    case "$_out" in
-        *verify_hostname*) return 1 ;; # an old openssl does not know the option
-        *"BEGIN CERTIFICATE"*)
-            [[ "$_out" == *[Hh]"ostname mismatch"* ]] || return 1
-            _what="shows the certificate of another site" ;;
-        *CONNECTED*) _what="refuses the TLS handshake" ;;
-        *) _what="does not answer" ;;
-    esac
-    printf 'Probes go to %s, which %s when a censor asks for %s. That gives the proxy away. To send them to your cover domain: mtproxymax mask-backend default\n' "$_site" "$_what" "$_name"
+    IFS=',' read -ra _names <<< "${PROXY_DOMAIN:-cloudflare.com}"
+    for _name in "${_names[@]}"; do
+        _name="${_name// /}"
+        [ -n "$_name" ] && [ "${_PROBE_HOST,,}" != "${_name,,}" ] || continue
+        _out=$(echo | timeout 8 openssl s_client -connect "$_site" -servername "$_name" -verify_hostname "$_name" 2>&1) || true
+        case "$_out" in
+            *verify_hostname*) return 1 ;; # an old openssl does not know the option
+            *"BEGIN CERTIFICATE"*)
+                [[ "$_out" == *[Hh]"ostname mismatch"* ]] || continue
+                _what="shows the certificate of another site" ;;
+            *CONNECTED*) _what="refuses the TLS handshake" ;;
+            *) _what="does not answer" ;;
+        esac
+        printf 'Probes go to %s, which %s when a censor asks for %s. That gives the proxy away. To send them to your cover domain: mtproxymax mask-backend default\n' "$_site" "$_what" "$_name"
+        return 0
+    done
+    return 1
 }
 _warn_cover_site() {
     local _problem
@@ -14627,7 +14654,7 @@ run_cover_shield() {
                 # Turned on by an older version, which did not note the earlier site
                 log_info "Probes still go to ${MASKING_HOST}. To use the cover domain again: mtproxymax mask-backend default"
             fi
-            local _probes="Probes are forwarded to ${MASKING_HOST:-${PROXY_DOMAIN%%,*}}:${MASKING_PORT:-443}."
+            local _probes; _probes="Probes are forwarded to $(_probe_site_text)."
             [ "${MASKING_ENABLED:-true}" = true ] || _probes="Traffic masking is off again, as before: send your users their new links."
             apply_engine_settings "Reverse-Proxy Cover Shield disabled. ${_probes}" || return 1
             ;;
@@ -23854,7 +23881,7 @@ _process_cmd() {
         /mp_setlimit|/mp_setlimit\ *)
             local sl_label sl_conns sl_ips sl_quota sl_exp
             read -r sl_label sl_conns sl_ips sl_quota sl_exp _ <<< "$rest"
-            [ -z "$sl_label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_setlimit <label> <conns> <ips> <quota> [expires]\nExample: /mp\\_setlimit alice 100 5 5G 2026-12-31\n_Leave a field out to keep it as it is._"; return; }
+            [ -z "$sl_label" ] && { tg_send_to "$chat_id" "${hdr}❌ Usage: /mp\\_setlimit <label> <conns> <ips> <quota> [expires]\nExample: /mp\\_setlimit alice 100 5 5G 2030-12-31\n_Leave a field out to keep it as it is._"; return; }
             [[ "$sl_label" =~ ^[a-zA-Z0-9_-]+$ ]] || { tg_send_to "$chat_id" "${hdr}❌ Invalid label"; return; }
 
             # Only the fields actually given are written. `secret setlimits`
@@ -23875,6 +23902,7 @@ _process_cmd() {
             fi
 
             if _err=$("${INSTALL_DIR}/mtproxymax" secret setlimit "$sl_label" "${_sl_changes[@]}" 2>&1 >/dev/null); then
+                [[ "$_err" != *"is in the past"* ]] || _shown+=" (this date is in the past: the user is off now)"
                 tg_send_to "$chat_id" "${hdr}✅ Limits updated for *${sl_label}*\n$(_esc "$_shown")"
             else
                 tg_send_to "$chat_id" "${hdr}❌ Failed to set limits for *${sl_label}*: $(_tg_reason "$_err")"
@@ -25245,7 +25273,9 @@ _cb_apply_limit() {
                     && { _CB_TOAST="Expiry cleared"; return 0; }
             elif [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
                 "${INSTALL_DIR}/mtproxymax" secret setlimit "$label" expires "$value" &>/dev/null \
-                    && { _CB_TOAST="Expiry set to ${value}"; return 0; }
+                    && { _CB_TOAST="Expiry set to ${value}"
+                         [[ ! "$value" < "$(date -u +%Y-%m-%d)" ]] || _CB_TOAST+=". This date is in the past: the user is off now"
+                         return 0; }
             elif [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -le 3650 ]; then
                 # Relative dates are the CLI's job: it already does the calendar
                 # arithmetic, including the short-month and timezone handling.
@@ -29303,7 +29333,7 @@ show_cli_help() {
     echo -e "    ${GREEN}uptime${NC}                  One-line status (for scripts/monitoring)"
     echo -e "    ${GREEN}config${NC}                  Show current engine config"
     echo -e "    ${GREEN}notify${NC} <message>        Send custom Telegram notification"
-    echo -e "    ${GREEN}port-check${NC}              Test if proxy port is reachable from outside"
+    echo -e "    ${GREEN}port-check${NC}              Test if the proxy port answers, from this server itself (from outside: reach)"
     echo -e "    ${GREEN}profile${NC} save|load|list|delete <name>  Config profiles"
     echo -e "    ${GREEN}metrics live${NC} [seconds]  Auto-refresh metrics dashboard (default: 5s)"
     echo -e "    ${GREEN}logs${NC}                    Stream container logs"
@@ -29367,7 +29397,7 @@ show_cli_help() {
     echo ""
     echo -e "  ${BOLD}Operational & Analytics Suite:${NC}"
     echo -e "    ${GREEN}top${NC} [loop|once]           Live ASCII terminal traffic leaderboard & real-time radar"
-    echo -e "    ${GREEN}export-client${NC} [label|all] [clash|singbox|tg]  Print a user as Clash, Sing-Box or tg:// entry"
+    echo -e "    ${GREEN}export-client${NC} [label|all] [tg]  Print the tg:// link of a user"
     echo -e "    ${GREEN}export-report${NC} [html|csv]  Export standalone HTML dashboard & CSV spreadsheets"
     echo -e "    ${GREEN}qr-sheet${NC} [output.html]    Generate printable HTML voucher cards & QR grid"
     echo -e "    ${GREEN}tag${NC} <label> <note|clear>  Attach custom tags (VIP, USDT) & contact organization"
@@ -29881,6 +29911,7 @@ cli_main() {
                     ;;
                 'info '*)
                     [ "$#" -eq 2 ] || { log_error "Usage: mtproxymax web info <user>"; return 1; }
+                    if [ -t 1 ]; then show_web_info "$2" || return 1; return 0; fi
                     _telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$2"
                     ;;
                 'setlimit '*)
@@ -32511,7 +32542,7 @@ show_web_menu() {
                 local wuser
                 wuser=$(read_choice "WEB username" "") || { _prompt_cancelled; continue; }
                 [ -n "$wuser" ] || continue
-                _telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
+                show_web_info "$wuser" || true
                 _telemt_web_config link "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$wuser" || true
                 press_any_key
                 ;;
@@ -32576,6 +32607,20 @@ show_web_status() {
     _warn_normal_port_closed
 }
 
+# The limits of WEB user $1 for people. Scripts and the bot read the line of "web info" itself.
+show_web_info() {
+    local _line _on _conns _ips _quota _expires
+    _line=$(_telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$1") || return 1
+    IFS='|' read -r _ _ _ _on _conns _ips _quota _expires _ <<< "$_line"
+    [ "$_on" = true ] && _on="enabled" || _on="disabled"
+    [ "$_conns" != 0 ] || _conns="unlimited"
+    [ "$_ips" != 0 ] || _ips="unlimited"
+    if [ "$_quota" = 0 ]; then _quota="unlimited"; else _quota=$(format_bytes "$_quota"); fi
+    [ "$_expires" != 0 ] || _expires="never"
+    printf '  WEB user:    %s (%s)\n  Connections: %s\n  IPs:         %s\n  Quota:       %s\n  Expires:     %s\n' \
+        "$1" "$_on" "$_conns" "$_ips" "$_quota" "$_expires"
+}
+
 list_web_users() {
     _telemt_web_config users "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE"
 }
@@ -32618,10 +32663,15 @@ change_web_access() (
     fi
     audit_log "web $action $user"
     _refresh_portal
+    local done_text="saved for"
+    [ "$action" != remove ] || done_text="removed for"
     if [ "$running" = true ]; then
-        printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
+        printf 'WEB access %s %s. Telemt reload requested.\n' "$done_text" "$user"
     else
-        printf 'WEB access saved for %s. The proxy does not run; to start it: mtproxymax start\n' "$user"
+        printf 'WEB access %s %s. The proxy does not run; to start it: mtproxymax start\n' "$done_text" "$user"
+    fi
+    if [ "$action ${3:-}" = "setlimit expires" ] && [[ "${4:-}" == ????-??-?? ]]; then
+        _warn_if_expired "$user" "$4" "For 30 days from today: mtproxymax web setlimit ${user} expires 30"
     fi
     if [ "$action" = remove ] && [ -z "$(list_web_users 2>/dev/null)" ] && ! _web_enabled "$config"; then
         load_settings
@@ -33500,6 +33550,14 @@ def run(action, config_path, *args):
                 raise ConfigError("A native configuration change conflicts with a WEB username.")
             for field in fields:
                 set_web_user_value(merged_access, field, user, current_access.get(field, {}).get(user))
+        # The manager writes its default site only with a single cover domain. A change of that
+        # is no order to replace a site that only the imported config names.
+        before, now = baseline.get("censorship", {}), config.get("censorship", {})
+        default = (None, before.get("tls_domain"))
+        site = imported.get("censorship", {}).get("mask_host")
+        if (now.get("mask") and before.get("mask_host") in default and now.get("mask_host") in default
+                and site not in (None, before.get("mask_host"))):
+            merged["censorship"]["mask_host"] = site
         follow_native_settings(merged, baseline, config)
         # The engine API has no password and shows every key. An imported config may have it on.
         merged.setdefault("server", {})["api"] = {**merged["server"].get("api", {}), "enabled": False}
@@ -35076,7 +35134,7 @@ show_info_userlimits() {
     echo -e "  ${CYAN}4. Expiration Date${NC}"
     echo -e "     Auto-disables a secret after the given date."
     echo -e "     Useful for time-limited access (trials, guests)."
-    echo -e "     ${DIM}Format: YYYY-MM-DD (e.g. 2026-06-30)${NC}"
+    echo -e "     ${DIM}Format: YYYY-MM-DD (e.g. 2030-12-31)${NC}"
     echo ""
     draw_line 60 '─'
     echo ""
@@ -35088,10 +35146,10 @@ show_info_userlimits() {
     echo -e "    mtproxymax secret setlimit alice conns 100"
     echo -e "    mtproxymax secret setlimit alice ips 5"
     echo -e "    mtproxymax secret setlimit alice quota 10G"
-    echo -e "    mtproxymax secret setlimit alice expires 2026-06-30"
+    echo -e "    mtproxymax secret setlimit alice expires 2030-12-31"
     echo ""
     echo -e "  ${GREEN}Telegram:${NC}"
-    echo -e "    /mp_setlimit alice 100 5 10G 2026-06-30"
+    echo -e "    /mp_setlimit alice 100 5 10G 2030-12-31"
     echo ""
     draw_line 60 '─'
     echo ""
