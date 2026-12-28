@@ -1987,7 +1987,10 @@ mtproxymax update --check               # Only report whether there is an update
 
 ## 📋 Changelog
 
-### v1.5.1-LTS — Reach Check, Traffic per Day, Customer Languages, Security Hardening
+Click a version to open its notes. Updating to v1.5.1? Open it and see *Read this first* before you run `mtproxymax update`.
+
+<details>
+<summary><b>v1.5.1-LTS</b> — Reach Check, Traffic per Day, Customer Languages, Security Hardening</summary>
 
 New features, and many repairs after a full review of the script. The engine is unchanged (`3.5.17-66708d2`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
 
@@ -2074,7 +2077,10 @@ New features, and many repairs after a full review of the script. The engine is 
 - **Commands that promised too much now say what they do:** `ssl` makes a self-signed certificate only. `geofence` controls the real geo-blocking. `decoy` has no website of its own, and `honeypot` is traffic masking. `shield` only makes packets smaller, and `tls-pad` sets the fallback certificate length. `leak-scan` counts IP addresses, and `scanner-shield` uses a built-in list.
 - **Tests:** New suites for the new features, quotas, firewall, Telegram, replication, WEB and the install life cycle. CI also starts the pinned engine and makes a real FakeTLS handshake.
 
-### v1.5-LTS — Telemt 3.5.17, Admin Web UI, Portal v2, Telemt WEB Proxy & Full-Codebase Hardening
+</details>
+
+<details>
+<summary><b>v1.5-LTS</b> — Telemt 3.5.17, Admin Web UI, Portal v2, Telemt WEB Proxy &amp; Full-Codebase Hardening</summary>
 
 - **Admin Web UI (`mtproxymax webui`) & Reporting Overhaul:**
   - Added self-contained Python 3 **Admin Web UI** (`127.0.0.1:8440` default, constant-time `X-MTProxyMax-Token` auth) with unified MTProto + Telemt WEB user tables, search/filter, user lifecycle controls, WEB status viewer, `audit.log` tail, and one-click HTML/CSV exports.
@@ -2095,10 +2101,15 @@ New features, and many repairs after a full review of the script. The engine is 
   - Restored Telegram bot confirmation callback routing (#160), user link generation + accompanying URL with QR (#161), and `_fetch_metrics` resolution in `upload-test` (#163).
 - **Full-Codebase Audit Hardening & 4-Suite CI:** Resolved edge cases across core/locking, secrets, portal, webui, telegram, replication, `clamp-mss`/`dpi-inspect` `grep -c` handling, `evacuate` archive guards & SSH TOFU (`accept-new`), `_save_traffic_locked` mktemp checks, and expanded automated regression coverage (`4` dedicated bash suites across an 8-job Debian/Alpine/Ubuntu/Fedora matrix).
 
-### v1.4.2-LTS — Telemt 3.5.9, Safe Self-Healing & Alpine Matrix CI
+</details>
+
+<details>
+<summary><b>v1.4.2-LTS</b> — Telemt 3.5.9, Safe Self-Healing &amp; Alpine Matrix CI</summary>
 
 - **Telemt Engine 3.5.9 / 3.5.8:** Multi-call firewall binary `argv[0]` support (`xtables-nft-multi`), transactional conntrack reconciler with rollback, fenced ME lifecycle, per-incarnation user admission authority, and the `direct_relay_buffer_budget_max_bytes` tunable.
 - **Self-Healing & Portability ([#146](https://github.com/SamNet-dev/MTProxyMax/pull/146)–[#156](https://github.com/SamNet-dev/MTProxyMax/pull/156)):** Non-destructive retryable `run_heal` liveness probes (#152), BusyBox FD `flock` locking & 100% green Alpine Linux support (#146), atomic voucher state transitions & aliases (#155/#156), `SIGPIPE` pipeline hardening (#151), pure-bash civil calendar arithmetic (#148/#150), Prometheus `telemt_user_octets_*_total` scraper fix (#149), accurate init detection (#147), multi-distro CI matrix (#153), and native Telegram `setMyCommands` inline menus (#140–#143).
+
+</details>
 
 <details>
 <summary><b>Older Releases (v1.0.0 – v1.4.1-LTS)</b></summary>
