@@ -173,10 +173,11 @@ case "$(uname -s 2>/dev/null)" in
         assert_eq "webui token file enforces 0600 mode" "600" "$(stat -c '%a' "$WEBUI_TOKEN_FILE" 2>/dev/null)"
         if command -v python3 >/dev/null 2>&1; then
             TEST_WEBUI_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+            echo "9.8.7-abcdef0" > "${INSTALL_DIR}/.telemt_version"
             webui_start --port "$TEST_WEBUI_PORT" --bind 127.0.0.1 >/dev/null 2>&1
             assert_ok "webui_start leaves running server" "$(webui_is_running && echo 0 || echo 1)"
             HTTP_RES=$(python3 - "$TEST_WEBUI_PORT" "$TOK2" <<'PY'
-import urllib.request, urllib.error, sys
+import json, urllib.request, urllib.error, sys
 port, tok = sys.argv[1], sys.argv[2]
 base = f"http://127.0.0.1:{port}"
 with urllib.request.urlopen(base + "/") as r:
@@ -190,10 +191,11 @@ req = urllib.request.Request(base + "/api/summary", headers={"X-MTProxyMax-Token
 with urllib.request.urlopen(req) as r:
     c_auth = r.status
     body = r.read().decode()
-print(f"{c_home}|{c_unauth}|{c_auth}|{'server_label' in body}")
+print(f"{c_home}|{c_unauth}|{c_auth}|{'server_label' in body}|{json.loads(body)['engine_version']}")
 PY
 )
-            assert_eq "webui enforces 200 HTML / 401 unauth API / 200 token API" "200|401|200|True" "$HTTP_RES"
+            assert_eq "webui enforces 200 HTML / 401 unauth API / 200 token API" "200|401|200|True" "${HTTP_RES%|*}"
+            assert_eq "webui shows the installed engine version" "9.8.7" "${HTTP_RES##*|}"
             webui_stop >/dev/null
             assert_ok "webui_stop cleanly terminates server" "$(! webui_is_running && echo 0 || echo 1)"
         fi

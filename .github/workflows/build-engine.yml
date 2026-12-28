@@ -6,11 +6,11 @@ on:
       telemt_commit:
         description: 'Telemt commit hash to build from (7-char or full SHA)'
         required: true
-        default: '66708d2'
+        default: '70e3ecc'
       version_tag:
-        description: 'Version tag (e.g. 3.5.17-66708d2)'
+        description: 'Version tag (e.g. 3.5.18-70e3ecc)'
         required: true
-        default: '3.5.17-66708d2'
+        default: '3.5.18-70e3ecc'
 
 concurrency:
   group: build-telemt-engine-${{ github.ref }}

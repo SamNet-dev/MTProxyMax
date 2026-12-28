@@ -102,17 +102,17 @@ checkout_cmd=$(grep '^RUN git checkout' "$tmp/Dockerfile")
 checkout_cmd=${checkout_cmd#RUN }
 git() {
     case "$*" in
-        "checkout --detach 66708d2") return 0 ;;
-        "checkout --detach 66708d2866f3f3a4541c4fa67984d408e71a8af4") return 0 ;;
+        "checkout --detach 70e3ecc") return 0 ;;
+        "checkout --detach 70e3eccf4f67c69ff7c43c59b5d8000c1a14c046") return 0 ;;
         "checkout --detach mismatch") return 0 ;;
-        "rev-parse HEAD") echo "66708d2866f3f3a4541c4fa67984d408e71a8af4" ;;
+        "rev-parse HEAD") echo "70e3eccf4f67c69ff7c43c59b5d8000c1a14c046" ;;
         *) return 1 ;;
     esac
 }
-TELEMT_COMMIT="66708d2"
+TELEMT_COMMIT="70e3ecc"
 if ! eval "$checkout_cmd"; then echo 'FAIL: checkout validation failed with short commit'; exit 1; fi
 
-TELEMT_COMMIT="66708d2866f3f3a4541c4fa67984d408e71a8af4"
+TELEMT_COMMIT="70e3eccf4f67c69ff7c43c59b5d8000c1a14c046"
 if ! eval "$checkout_cmd"; then echo 'FAIL: checkout validation failed with full commit'; exit 1; fi
 
 TELEMT_COMMIT="mismatch"

@@ -133,7 +133,7 @@ sudo ./mtproxymax install
 MTProxyMax is powered by pre-compiled multi-architecture (`linux/amd64`, `linux/arm64`) Docker images hosted on GitHub Container Registry (GHCR):
 
 ```bash
-docker pull ghcr.io/samnet-dev/mtproxymax-telemt:3.5.17-66708d2
+docker pull ghcr.io/samnet-dev/mtproxymax-telemt:3.5.18-70e3ecc
 ```
 
 #### How it Works:
@@ -1993,8 +1993,13 @@ Click a version to open its notes. Updating to v1.5.1? Open it and see *Read thi
 <details>
 <summary><b>v1.5.1-LTS</b> — Reach Check, Traffic per Day, Customer Languages, Security Hardening</summary>
 
-New features, and many repairs after a full review of the script. The engine is unchanged (`3.5.17-66708d2`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
+New features, and many repairs after a full review of the script. The engine is Telemt 3.5.18 (`3.5.18-70e3ecc`). It contains security hardening, so please update: `mtproxymax update`, then `mtproxymax restart`. Existing links keep working.
 
+- **Engine update of 28 December 2026: Telemt 3.5.18.** Already on v1.5.1? Run `mtproxymax update`: it downloads the new engine and restarts the proxy once, which drops connections for a few seconds. Links and settings stay the same. If the proxy does not start with the new engine, the old one comes back.
+  - The imitated TLS records of the engine no longer contain a byte with a fixed value, which a censor could have looked for.
+  - If the engine cannot read the TLS profile of the cover domain at start, it tries again soon instead of waiting for the next regular refresh.
+  - Many repairs in the connection to Telegram through its middle servers, in user limits after a user is deleted, and in the memory limit inside containers. Full list: [Telemt 3.5.18](https://github.com/telemt/telemt/releases/tag/3.5.18).
+  - The Admin Web UI shows the engine version that is really installed. It always said 3.5.17.
 - **Fix of 28 December 2026: "Address already in use".** The engine needs a second port for its statistics, open only on the server itself. It was always 9090, which Cockpit and Prometheus also use. The engine then stopped, and did not say which port it meant. **Do you have this problem?** Run `mtproxymax update`, then `mtproxymax restart`.
   - New installations use a random free port (20000 to 29999). Existing servers keep theirs as long as it works, so a Prometheus that reads 9090 is not affected.
   - If another program has the port, a start, restart or update chooses a free one and saves it. If a program takes it later, for example after a reboot, the regular check repairs the proxy within about 5 minutes. The same goes for extra port instances; on a replication slave, change those on the master.

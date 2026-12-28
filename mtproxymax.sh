@@ -51,8 +51,8 @@ RUNLEVELS_DIR="${RUNLEVELS_DIR:-/etc/runlevels}"
 SCANNER_SHIELD_SET="mtp_scanners"
 CONTAINER_NAME="mtproxymax"
 DOCKER_IMAGE_BASE="mtproxymax-telemt"
-TELEMT_MIN_VERSION="3.5.17"
-TELEMT_COMMIT="66708d2"  # Pinned: v3.5.17 (66708d2) — API capabilities/schema discovery, dry-run validation, scoped DNS overrides (#970)
+TELEMT_MIN_VERSION="3.5.18"
+TELEMT_COMMIT="70e3ecc"  # Pinned: v3.5.18 (70e3ecc) — no fixed byte in the emulated TLS records, retry of missing TLS profiles, relay and memory fixes
 GITHUB_REPO="SamNet-dev/MTProxyMax"
 _SCRIPT_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/main/mtproxymax.sh"
 REGISTRY_IMAGE="ghcr.io/samnet-dev/mtproxymax-telemt"
@@ -19061,6 +19061,15 @@ def read_settings(path):
     return res
 
 
+def engine_version(env):
+    """The release of the installed engine; the file holds "<release>-<commit>"."""
+    try:
+        text = (env["install_dir"] / ".telemt_version").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        text = ""
+    return text.partition("-")[0] or "unknown"
+
+
 def load_cum_stats(install_dir):
     stats = {}
     ut = install_dir / "relay_stats" / "user_traffic"
@@ -20264,7 +20273,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 port_num = 443
             self._send(200, json.dumps({
                 "version": env["version"],
-                "engine_version": settings.get("TELEMT_VERSION", "3.5.17"),
+                "engine_version": engine_version(env),
                 "server_label": settings.get("TELEGRAM_SERVER_LABEL", "MTProxyMax"),
                 "port": port_num,
                 "domain": settings.get("PROXY_DOMAIN", "cloudflare.com"),
