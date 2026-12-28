@@ -169,6 +169,8 @@ check "a master with the old file goes on" ok "$(state)"
 check "and has nothing to say" 0 "$(_hint_cloud_from_master 2>&1 | grep -c .)"
 press_any_key() { :; }
 stop_replication_service() { :; }
+# The wizard wants these tools, but the choice "slave" does not use them
+rsync() { :; }; ssh() { :; }; ssh-keygen() { :; }
 read_choice() { echo 2; }
 quiet replication_setup_wizard; load_settings
 check "its own daily backup goes on when it becomes a slave" "slave ok" "$REPLICATION_ROLE $(state)"
