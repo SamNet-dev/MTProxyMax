@@ -279,6 +279,8 @@ In MTProxyMax, Telemt WEB is **100% opt-in**: classic MTProto setups stay comple
 
 ### How to Enable & Use It
 
+**Before you start:** `web prepare`, `web import` and changes to WEB users need Python 3.11+ (or `tomli`) and `tomli-w`: `sudo apt install python3-tomli-w` on Debian/Ubuntu, `apk add py3-tomli-w` on Alpine.
+
 #### Option A: Stage a Brand-New Telemt WEB Endpoint
 
 1. Open the interactive menu via **`mtproxymax menu` → `[w] WEB Proxy` → `Prepare a new WEB endpoint`**, or stage one from the CLI:
@@ -338,7 +340,7 @@ MTProxyMax ships with full anti-DPI defenses, multi-user governance, enterprise 
 
 Your proxy traffic looks like normal HTTPS traffic. The **Fake TLS V2** engine imitates the TLS 1.3 session of your cover domain: its cipher suites, its certificate length, and its record sizes.
 
-- **Multi-Domain SNI Pool (`tls_domains`):** Accept several cover domains (e.g., `cloudflare.com,www.microsoft.com,www.google.com`) in one proxy: `mtproxymax domain-pool <d1,d2,...>` sets the whole list. New links use the first domain; links with another domain of the list keep working.
+- **Multi-Domain SNI Pool (`tls_domains`):** Accept several cover domains (e.g., `cloudflare.com,www.microsoft.com,www.google.com`) in one proxy: `mtproxymax domain-pool <d1,d2,...>` sets the whole list. New links use the first domain; links with another domain of the list keep working. A probe that asks for one of these domains is forwarded to that domain, unless you set one site for all with `mask-backend` or `cover-shield target`.
 - **Kernel SYN Shield:** Kernel rate limit that drops new connections from one IP above 25 per second (burst 60) before they reach the engine (`mtproxymax syn-shield on`).
 - **Anti-DPI Shield (`mtproxymax shield on`):** Lowers the TCP segment size (MSS) to `1360`, which makes packets smaller. It changes nothing in the TLS handshake.
 - **Reverse-Proxy Cover Shield (`mtproxymax cover-shield on`):** Forwards HTTP requests and TLS handshakes without a valid secret to your cover domain instead of closing the connection. Set another site with `mtproxymax cover-shield target <url>`; it must accept a TLS handshake for your cover domain, otherwise the proxy is easier to detect (`cover-shield status`, `verify` and `doctor` warn). `cover-shield off` brings back the site from before, and `mtproxymax mask-backend default` goes back to your cover domain. **Turned on with v1.5 or older?** That version used `https://cloudflare.com` for everybody, and an update does not change it: check `mtproxymax cover-shield status`.
@@ -524,14 +526,14 @@ A user who was stopped by a quota, a shared pool or the expiry date comes back b
 | **Max Connections** | Concurrent TCP connections (~3 per device) | `15` | **Device limiting** |
 | **Max IPs** | Unique IP addresses allowed | `5` | Anti-sharing / abuse |
 | **Data Quota** | Lifetime bandwidth cap | `10G`, `500M` | Fair usage |
-| **Expiry Date** | Auto-disable after date | `2026-12-31` | Temporary access |
+| **Expiry Date** | Auto-disable after date | `2030-12-31` | Temporary access |
 
 > **Tip:** Each Telegram app opens **~3 TCP connections** (one per DC). So for device limiting, multiply by 3: `conns 15` ≈ max 5 devices. Setting below 5 will likely break even a single device. IP limits are less reliable because mobile users roam between cell towers (briefly showing 2 IPs for 1 device), and multiple devices behind the same WiFi share 1 IP. Use `ips` as a secondary anti-sharing measure.
 >
 > **Traffic and quotas are cumulative by default.** Use `mtproxymax secret quota-reset <label> <day>` for a recurring monthly quota period, or `mtproxymax secret reset-traffic <label>` to start a new period manually. `mtproxymax traffic` shows usage since each counter's most recent reset; its server-wide `Total` is independent from per-user resets.
 
 ```bash
-mtproxymax secret setlimits alice 100 5 10G 2026-12-31
+mtproxymax secret setlimits alice 100 5 10G 2030-12-31
 ```
 
 ---
@@ -563,7 +565,8 @@ Each Telegram app opens ~3 TCP connections. Setting `conns 5` allows one device 
 
 ```bash
 mtproxymax secret add shared-link
-mtproxymax secret setlimits shared-link 50 30 10G 2026-06-01
+mtproxymax secret setlimits shared-link 50 30 10G
+mtproxymax secret extend shared-link 30    # ends 30 days from now
 ```
 
 When the expiry date hits, the link stops working automatically.
@@ -706,7 +709,7 @@ In v1.5 only the Telegram bot did this work. If `auto-rotate` was set on a serve
 
 ### 🌐 DevOps Clustering & Load Balancing Export
 
-- **Layer-4 Load Balancer Exporter (`mtproxymax export-lb [haproxy|nginx]`):** Generates production-ready HAProxy (`haproxy.cfg`) and Nginx Stream (`nginx.conf`) configuration snippets with TCP pass-through, plus PROXY protocol headers if you switched them on. With the PROXY protocol on, set the addresses of your load balancer as trusted (Settings menu): an empty list there means that nobody can connect.
+- **Layer-4 Load Balancer Exporter (`mtproxymax export-lb [haproxy|nginx]`):** Prints HAProxy (`haproxy.cfg`) and Nginx Stream (`nginx.conf`) snippets with TCP pass-through for a **separate** load balancer machine, plus PROXY protocol headers if you switched them on. They forward to the public address of this server; adjust address and port to your network. With the PROXY protocol on, set the addresses of your load balancer as trusted (Settings menu): an empty list there means that nobody can connect.
 - **Cloudflare Dynamic DNS (`mtproxymax ddns set <token> <zone_id> <record>`):** Automatically detects server public IP changes and updates Cloudflare DNS A records via API v4. The background service checks it about every 5 minutes; `ddns run` checks it now, `ddns status` shows the last result. v1.5 never checked by itself: if the record points to another address after the update, it stays so until you run `ddns run` once.
 - **Forensic Diagnostics Dump (`mtproxymax diag-dump`):** Bundles kernel networking state, routing tables, active iptables rules, container inspect logs, and a redacted settings archive into a clean `.tar.gz` diagnostic package.
 - **Configuration Snapshots (`mtproxymax snapshot create <name>`):** Creates self-contained point-in-time tarball snapshots of all proxy settings, secrets, upstreams, domain pools, and geoblocks with one-click restoration (`mtproxymax snapshot restore <name>`, see [Config Profiles](#-config-profiles) for what a restore does).
@@ -1016,7 +1019,7 @@ mtproxymax doctor
 More targeted checks:
 
 ```bash
-mtproxymax port-check     # Test if port is reachable from outside
+mtproxymax port-check     # Test if the port answers, from this server itself (from outside: reach)
 mtproxymax connections    # Live active connections per user
 mtproxymax uptime         # One-line status (scriptable)
 mtproxymax config         # Display current engine config
@@ -1168,7 +1171,7 @@ mtproxymax speedtest
 mtproxymax digest
 ```
 
-**`ping-dc`** benchmarks TCP handshake latency to global Telegram datacenters (DC1–DC5):
+**`ping-dc`** benchmarks TCP handshake latency to global Telegram datacenters (DC1–DC5) and shows which ones open a connection but send no answer:
 
 ```bash
 mtproxymax ping-dc
@@ -1501,7 +1504,7 @@ mtproxymax menu                 # Open interactive TUI
 
 **Prepare a new Telemt WEB endpoint**
 
-From an installed MTProxyMax instance, use **[w] WEB Proxy → Prepare a new WEB endpoint** or run the command below with your domain and addresses.
+From an installed MTProxyMax instance, use **[w] WEB Proxy → Prepare a new WEB endpoint** or run the command below with your domain and addresses. This needs `tomli-w` (`python3-tomli-w` on Debian/Ubuntu, `py3-tomli-w` on Alpine).
 
 ~~~bash
 sudo mtproxymax web prepare proxy.example.com PUBLIC_IP 127.0.0.1 127.0.0.1 http://127.0.0.1:18081 web-user --base-path /telegram/web
@@ -1881,7 +1884,7 @@ mtproxymax evacuate [ip] [user]         # Encrypted archive of everything, copie
 mtproxymax webhook [add|remove|list|test] [url]       # JSON alerts for Discord/Slack/DingTalk
 mtproxymax qr-sheet [output.html]       # Printable HTML page with all QR codes
 mtproxymax export-report [html|csv]     # Report of users, traffic and quotas
-mtproxymax export-client [label|all] [clash|singbox|tg]  # Print a user as client config or tg:// link
+mtproxymax export-client [label|all]    # Print the tg:// link of one or all users
 mtproxymax dc-optimize [benchmark|apply|status]       # Latency to the Telegram datacenters
 mtproxymax auto-sni [test|apply|status] # Measure cover domains; apply = use the fastest
 mtproxymax failover [on|off|status]     # Switch to a working upstream after 3 failed checks
@@ -1908,7 +1911,7 @@ mtproxymax health                       # Quick health check (exit code 1 = a pr
 mtproxymax doctor                       # Comprehensive diagnostics (exit code 1 = a problem)
 mtproxymax upload-test                  # Audit proxy upload mechanisms, socket write buffers & DC egress
 mtproxymax verify                       # End-to-end install check (exit code 0 = all passed)
-mtproxymax port-check                   # Test if proxy port is reachable from outside
+mtproxymax port-check                   # Test if the port answers, from this server itself (from outside: reach)
 mtproxymax speedtest                    # Outbound bandwidth/latency test from server
 mtproxymax uptime                       # One-line status (scriptable)
 mtproxymax <command> --help             # Help for one command; never runs it
